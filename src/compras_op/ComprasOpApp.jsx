@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'react'
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { supabase, signOut } from '../supabase'
 import { preloadCaps, canSync } from '../core/permisos'
 import { deepLink } from '../core/deeplink'
@@ -288,6 +288,7 @@ export function ComprasOpApp({ cu, setAppActual }) {
     { key: 'id', label: 'Solicitud', width: 100, render: r => <b style={{ fontFamily: 'ui-monospace,monospace', fontSize: 12, color: INK }}>{r.id}</b> },
     { key: 'oc_numero', label: 'OC / CA', width: 110, render: r => r.oc_numero ? <span style={{ fontFamily: 'ui-monospace,monospace', fontSize: 12, color: NAVY, fontWeight: 700 }}>{r.oc_numero}</span> : '—' },
     { key: 'estado', label: 'Estado', width: 200, render: r => <Estado e={r.estado} l={etiquetaDe(r)} />, value: r => etiquetaDe(r) },
+    { key: 'etapas', label: 'Etapas', width: 120, render: r => <EtapasMini s={r} cat={cat} />, value: r => progresoEtapas(r, cat) },
     { key: 'le_toca', label: 'Le toca a', width: 160, value: r => turno(r).paso === 'fin' ? '' : leTocaA(r),
       render: r => turno(r).paso === 'fin' || !leTocaA(r) ? <span style={{ color: '#98A2B3' }}>—</span>
         : esMiTurno(r, cu.id) ? <b style={{ color: NAVY }}>Tú</b> : <span>{leTocaA(r)}</span> },
@@ -531,10 +532,11 @@ function Inicio({ cu, can, irA, nueva, mias, misAbiertas, porFirmar, esperaOtros
         <div style={st.seccion}>Mis últimas solicitudes</div>
         <div style={{ background: '#fff', border: `1px solid ${BORDE}`, borderRadius: 8 }}>
           {recientes.length === 0 && <div style={{ padding: '14px 16px', fontSize: 12.5, color: SLATE }}>Aún no tienes solicitudes. {can('cop.solicitar') && <button onClick={nueva} style={{ border: 'none', background: 'none', color: NAVY, fontWeight: 700, cursor: 'pointer', padding: 0, fontSize: 12.5 }}>Crear la primera →</button>}</div>}
-          {recientes.map((s, i) => <button key={s.id} onClick={() => abrir(s.id)} style={{ display: 'grid', gridTemplateColumns: '92px 1fr auto auto', gap: 10, alignItems: 'center', width: '100%', textAlign: 'left', padding: '10px 14px', background: 'none', border: 'none', borderBottom: i < recientes.length - 1 ? `1px solid ${BORDE}` : 'none', cursor: 'pointer', fontFamily: 'inherit' }}>
+          {recientes.map((s, i) => <button key={s.id} onClick={() => abrir(s.id)} style={{ display: 'grid', gridTemplateColumns: '92px 1fr auto auto auto', gap: 10, alignItems: 'center', width: '100%', textAlign: 'left', padding: '10px 14px', background: 'none', border: 'none', borderBottom: i < recientes.length - 1 ? `1px solid ${BORDE}` : 'none', cursor: 'pointer', fontFamily: 'inherit' }}>
             <span style={{ fontFamily: 'ui-monospace,monospace', fontSize: 12, fontWeight: 700, color: INK }}>{s.id}</span>
             <span style={{ fontSize: 12.5, color: INK, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.titulo}</span>
             <span style={{ fontSize: 12, fontFamily: 'ui-monospace,monospace', color: SLATE }}>{fmt(s.total_neto)}</span>
+            <EtapasMini s={s} cat={{ reglas, firmantes }} />
             <Estado e={s.estado} l={etiquetaDe(s)} />
           </button>)}
         </div>
@@ -1045,6 +1047,7 @@ function Detalle({ s, sols, cu, cat, can, pago, puedeFirmar, puedeReemplazar, re
     </div>
 
     <AvisoTurno s={s} cu={cu} puedeReemplazar={puedeReemplazar} reemplazoRecepcion={s.estado === 'OC emitida' && !esMia && receptor} />
+    <EtapasBar s={s} cat={cat} ev={{ evs, evsCiclo, firmasCiclo }} />
 
     <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr auto 1fr', gap: '4px 10px', fontSize: 12, marginTop: 10 }}>
       <span style={{ color: '#6E6E73' }}>Solicitante</span><span>{s.solicitante_nombre}</span>
@@ -1067,8 +1070,6 @@ function Detalle({ s, sols, cu, cat, can, pago, puedeFirmar, puedeReemplazar, re
         {pago && <> · total {fmt(pago.monto_total)} · {pago.movimiento_id || pago.conciliado_at ? <b style={{ color: '#1E7A44' }}>Pagada{pago.conciliado_at ? ` (conciliada ${fFecha(pago.conciliado_at)})` : ''}</b> : <b style={{ color: pago.fecha_vencimiento && pago.fecha_vencimiento < hoy() ? '#B42318' : '#B25E09' }}>Por pagar{pago.fecha_vencimiento ? ` · vence ${fFecha(pago.fecha_vencimiento)}` : ''}</b>}</>}
       </span></>}
     </div>
-
-    <PasoAPaso s={s} evs={evs} evsCiclo={evsCiclo} firmasCiclo={firmasCiclo} cat={cat} regla={regla} provNom={provNom} />
 
     {ev && <div style={{ marginTop: 10, padding: 8, background: '#FEF3F2', borderRadius: 6, fontSize: 12, color: '#912018' }}>Rechazada por {ev.usuario_nombre}: {ev.comentario}</div>}
 
@@ -1251,79 +1252,130 @@ function AvisoTurno({ s, cu, puedeReemplazar, reemplazoRecepcion }) {
   const bg = d > 7 ? '#FEF3F2' : d > 2 ? '#FEF3C7' : '#E8EBF3'
   return <div style={caja(col, bg)}>
     <div><b style={{ color: col }}>{mio ? 'Te toca a ti' : `Le toca a ${leTocaA(s) || 'nadie asignado'}`}</b> · {t.accion}</div>
-    <div style={{ fontSize: 11.5, color: SLATE }}>Esperando desde el {fDia(t.desde)}{d != null ? ` (${d} ${d === 1 ? 'día' : 'días'})` : ''}</div>
+    <div style={{ fontSize: 11.5, color: SLATE }}>Esperando desde el {fDia(t.desde)}{d != null ? ` (${d === 0 ? 'hoy' : `${d} ${d === 1 ? 'día' : 'días'}`})` : ''}</div>
     {!mio && puedeReemplazar && <div style={{ fontSize: 11.5, color: SLATE }}>Puedes firmar en su reemplazo, indicando el motivo.</div>}
     {!mio && reemplazoRecepcion && <div style={{ fontSize: 11.5, color: SLATE }}>Puedes registrarla en su reemplazo, indicando el motivo.</div>}
     {t.paso === 'autorizacion' && !(t.responsables || []).length && <div style={{ fontSize: 11.5, color: ROJO, fontWeight: 700 }}>No hay quién pueda dar esta firma: revisa titulares y suplentes en Configuración.</div>}
   </div>
 }
 
-/* Paso a paso de la solicitud: 5 pasos con quién y cuándo, y los hitos Autorizada / Cerrada */
-const PASO_COLOR = {
-  ok: { bg: '#ECFDF3', bd: VERDE, fg: VERDE, ic: '✓' },
-  actual: { bg: '#FEF3C7', bd: AMBAR, fg: '#92400E' },
-  rechazada: { bg: '#FEF3F2', bd: ROJO, fg: ROJO, ic: '✕' },
-  na: { bg: '#F9FAFB', bd: '#D0D5DD', fg: '#98A2B3', ic: '–' },
-  pendiente: { bg: '#fff', bd: '#D0D5DD', fg: '#98A2B3' },
-}
-function PasoAPaso({ s, evs, evsCiclo, firmasCiclo, cat, regla, provNom }) {
-  const t = turno(s), est = s.estado, quien = leTocaA(s)
+/* ═══ ETAPAS: cuáles aplican a cada solicitud (las firmas dependen del monto) y en cuál va ═══ */
+// "Juan Pablo Reyes" → "Juan Pablo R." · "Claudia Anabalon" → "Claudia A."
+const nombreCorto = n => { const t = String(n || '').trim().split(/\s+/).filter(Boolean); if (!t.length) return ''; if (t.length === 1) return t[0]
+  return t.length >= 3 ? `${t[0]} ${t[1]} ${t[2][0]}.` : `${t[0]} ${t[1][0]}.` }
+const nombresCortos = arr => (arr || []).map(nombreCorto).filter(Boolean).join(' o ')
+const nivelPorMonto = (neto, reglas) => Math.max(0, ...(reglas || []).filter(r => r.activo !== false && Number(neto || 0) > Number(r.monto_desde)).map(r => r.nivel))
+const isoStgo = d => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Santiago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(d))
+const diaCorto = d => d ? fFecha(isoStgo(d)).slice(0, 5) : ''                      // dd-mm, hora de Chile
+const MOD_CORTO = { reemplazo: 'reemplazo', suplente: 'suplente' }
+const DIA_SEM = ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb']
+const diaSem = f => f ? `${DIA_SEM[new Date(String(f).slice(0, 10) + 'T12:00:00').getDay()]} ${fFecha(f).slice(0, 5)}` : ''
+// st: ok · actual · rechazada · pendiente · na (no aplica) · anulada
+function etapasDe(s, cat, ev = {}) {
+  const est = s.estado, t = turno(s), an = est === 'Anulada', reemb = !!s.es_reembolso
+  const { evs = [], evsCiclo = [], firmasCiclo = [] } = ev
   const ult = acc => [...evs].reverse().find(e => e.accion === acc)
-  const env = evsCiclo.find(e => e.accion === 'enviar')
-  const rech = est === 'Rechazada' ? ult('rechazar') : null
-  const recEv = ult('recibir'), cierreEv = ult('cerrar')
+  const nivelReq = est === 'Borrador' ? nivelPorMonto(s.total_neto, cat?.reglas) : Number(s.nivel_requerido || 0)
+  const aprob = Number(s.nivel_aprobado || 0)
   const postAut = ['Aprobada', 'OC emitida', 'Recibida', 'Recibida con obs.', 'Cerrada'].includes(est)
-  const nivelReq = est === 'Borrador' ? Math.max(0, ...(cat.reglas || []).filter(r => r.activo && Number(s.total_neto) > Number(r.monto_desde)).map(r => r.nivel)) : Number(s.nivel_requerido || 0)
-  const enCierre = ['Recibida', 'Recibida con obs.'].includes(est) || (est === 'Aprobada' && s.es_reembolso)
-
-  const firmas = []
-  if (nivelReq === 0) firmas.push(`No requiere firma (hasta ${fmt(regla(1)?.monto_desde ?? 20000)})`)
-  for (let n = 1; n <= nivelReq; n++) {
-    const e = firmasCiclo.find(x => x.nivel === n), r = regla(n)
-    if (e && est !== 'Borrador') firmas.push({ ok: true, txt: `Firma ${n} · ${r?.nombre || ''}: ${e.usuario_nombre} · ${fDia(e.created_at)}${e.modalidad && e.modalidad !== 'titular' ? ` (${MODALIDAD_TXT[e.modalidad] || e.modalidad})` : ''}` })
-    else if (est === 'Pend. aprobación' && Number(s.nivel_aprobado) + 1 === n) firmas.push({ cur: true, txt: `Firma ${n} · ${r?.nombre || ''}: le toca a ${quien || '—'}` })
-    else firmas.push(`Firma ${n} · ${r?.nombre || ''}: ${titularesTxt(cat.firmantes, r) || '—'}`)
+  const resp = nombresCortos((t.responsables || []).map(r => r.nombre))
+  const espera = t.dias == null ? 'en curso' : t.dias === 0 ? 'desde hoy' : `${t.dias} ${t.dias === 1 ? 'día' : 'días'} esperando`
+  const gest = nombresCortos(cat?.firmantes?.gestores) || 'Finanzas'
+  const sol = nombreCorto(s.solicitante_nombre)
+  const E = []
+  const env = evsCiclo.find(e => e.accion === 'enviar')
+  E.push({ k: 'solicitud', l: 'Solicitud', st: ['Borrador', 'Rechazada'].includes(est) ? 'actual' : (an && !aprob && !s.oc_numero) ? 'anulada' : 'ok',
+    quien: sol, full: s.solicitante_nombre,
+    cuando: est === 'Borrador' ? 'borrador' : est === 'Rechazada' ? 'corregir y reenviar' : diaCorto(env?.created_at || s.created_at) })
+  if (nivelReq === 0) {
+    const tope = (cat?.reglas || []).find(r => r.nivel === 1)?.monto_desde ?? 20000
+    E.push({ k: 'firma0', l: 'Firma', g: 'aut', st: 'na', quien: 'No requiere', full: `Hasta ${fmt(tope)} no requiere firma`, cuando: `hasta ${fmt(tope)}` })
+  } else for (let n = 1; n <= nivelReq; n++) {
+    const e = firmasCiclo.find(x => x.nivel === n), r = (cat?.reglas || []).find(x => x.nivel === n)
+    const hecha = postAut || (n <= aprob && ['Pend. aprobación', 'Rechazada', 'Anulada'].includes(est))
+    const st = hecha ? 'ok' : est === 'Rechazada' && n === aprob + 1 ? 'rechazada' : est === 'Pend. aprobación' && n === aprob + 1 ? 'actual' : an ? 'anulada' : 'pendiente'
+    const tit = titularesTxt(cat?.firmantes, r), rech = st === 'rechazada' ? ult('rechazar') : null
+    E.push({ k: 'firma' + n, l: `Firma ${n}`, g: 'aut', st, rol: r?.nombre,
+      quien: hecha ? (e ? nombreCorto(e.usuario_nombre) : 'firmada')
+        : st === 'actual' ? resp : rech ? nombreCorto(rech.usuario_nombre) : nombresCortos(tit ? tit.split(' o ') : []),
+      full: hecha ? (e ? `${e.usuario_nombre}${e.modalidad && e.modalidad !== 'titular' ? ` (${MODALIDAD_TXT[e.modalidad] || e.modalidad})` : ''}` : 'Firmada') : st === 'actual' ? `Le toca a ${leTocaA(s)}` : rech ? `Rechazó ${rech.usuario_nombre}: ${rech.comentario || ''}` : tit,
+      cuando: hecha ? [diaCorto(e?.created_at), MOD_CORTO[e?.modalidad]].filter(Boolean).join(' · ') : st === 'actual' ? espera : st === 'rechazada' ? 'rechazó' : '' })
   }
-  const pasos = [
-    { k: 'solicitud', t: 'Solicitud', st: ['Borrador', 'Rechazada'].includes(est) ? 'actual' : 'ok',
-      lineas: est === 'Borrador' ? [`Borrador de ${s.solicitante_nombre}: falta enviar a autorización`]
-        : est === 'Rechazada' ? [{ cur: true, txt: `Rechazada${rech ? ` por ${rech.usuario_nombre} el ${fDia(rech.created_at)}` : ''}: ${s.solicitante_nombre} debe corregir y reenviar` }]
-        : [`Enviada por ${s.solicitante_nombre}${env ? ` el ${fDia(env.created_at)}` : ''}`] },
-    { k: 'autorizacion', t: 'Autorización', st: est === 'Pend. aprobación' ? 'actual' : est === 'Rechazada' ? 'rechazada' : postAut ? 'ok' : 'pendiente',
-      lineas: firmas, hito: postAut ? 'Autorizada: ya se puede comprar' : null },
-    { k: 'compra', t: 'Compra', st: s.es_reembolso ? (postAut ? 'na' : 'pendiente') : s.oc_numero ? 'ok' : est === 'Aprobada' ? 'actual' : 'pendiente',
-      lineas: s.es_reembolso ? ['Reembolso directo: ya compró quien pidió']
-        : s.oc_numero ? [`${s.oc_numero} · ${provNom[s.proveedor_id] || '—'}`, `Registrada por ${s.oc_emitida_por || '—'} el ${fDia(s.oc_emitida_at)}`]
-        : est === 'Aprobada' ? [{ cur: true, txt: `Le toca a ${quien || 'Finanzas'}: ${t.accion || 'registrar la compra'}` }]
-        : [`Finanzas ${tramoDe(s.total_neto, cat.tramos)?.genera_oc ? 'emite la OC formal' : 'registra la compra (orden interna CA)'}`] },
-    { k: 'recepcion', t: 'Recepción', st: s.es_reembolso ? (postAut ? 'na' : 'pendiente') : s.recepcion_fecha ? 'ok' : est === 'OC emitida' ? 'actual' : 'pendiente',
-      lineas: s.es_reembolso ? ['Reembolso directo: no requiere recepción']
-        : s.recepcion_fecha ? [`${s.recepcion_por} · ${fFecha(s.recepcion_fecha)} · ${s.recepcion_conforme ? 'conforme' : 'con observaciones'}${recEv?.modalidad === 'reemplazo' ? ' (en reemplazo)' : ''}`]
-        : est === 'OC emitida' ? [{ cur: true, txt: `Le toca a ${s.solicitante_nombre}: confirmar que llegó${s.fecha_entrega_comprometida ? ` (entrega comprometida ${fFecha(s.fecha_entrega_comprometida)})` : ''}` }]
-        : [`${s.solicitante_nombre} confirma cuando llegue`] },
-    { k: 'cierre', t: 'Cierre', st: est === 'Cerrada' ? 'ok' : enCierre ? 'actual' : 'pendiente',
-      lineas: est === 'Cerrada' ? [`${DOCS[s.documento_tipo] || 'Factura'} ${s.factura_folio || ''}${cierreEv ? ` · ${cierreEv.usuario_nombre} el ${fDia(cierreEv.created_at)}` : ''}`, s.fecha_pago_programada ? `Pago programado el viernes ${fFecha(s.fecha_pago_programada)}` : null].filter(Boolean)
-        : enCierre ? [{ cur: true, txt: `Le toca a ${quien || 'Finanzas'}: ${t.accion || 'cerrar con factura'}` }]
-        : ['Finanzas asocia la factura; el pago queda para el viernes'],
-      hito: est === 'Cerrada' ? 'Cerrada: lista' : null },
-  ]
-  return <div style={{ marginTop: 12, border: `1px solid ${BORDE}`, borderRadius: 8, padding: '10px 12px' }}>
-    <div style={st.seccion}>Paso a paso</div>
-    {pasos.map((p, i) => { const c = PASO_COLOR[p.st]
-      return <div key={p.k} style={{ display: 'grid', gridTemplateColumns: '22px 1fr', gap: 8 }}>
-        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-          <div style={{ width: 20, height: 20, borderRadius: 999, background: c.bg, border: `2px solid ${c.bd}`, color: c.fg, fontSize: 10.5, fontWeight: 800, display: 'flex', alignItems: 'center', justifyContent: 'center', boxSizing: 'border-box' }}>{c.ic || i + 1}</div>
-          {i < pasos.length - 1 && <div style={{ flex: 1, width: 2, minHeight: 8, background: p.st === 'ok' ? '#A6F4C5' : BORDE, margin: '2px 0' }} />}
-        </div>
-        <div style={{ paddingBottom: i < pasos.length - 1 ? 8 : 0 }}>
-          <div style={{ fontSize: 12.5, fontWeight: 700, color: p.st === 'actual' ? '#92400E' : p.st === 'rechazada' ? ROJO : p.st === 'ok' ? INK : SLATE }}>{p.t}{p.st === 'actual' ? ' · en curso' : p.st === 'na' ? ' · no aplica' : ''}</div>
-          {p.lineas.map((l, j) => { const o = typeof l === 'string' ? { txt: l } : l
-            return <div key={j} style={{ fontSize: 12, color: o.ok ? VERDE : o.cur ? '#92400E' : '#475467', fontWeight: o.cur ? 700 : 400, lineHeight: 1.45 }}>{o.ok ? '✓ ' : o.cur ? '● ' : ''}{o.txt}</div> })}
-          {p.hito && <div style={{ display: 'inline-block', marginTop: 3, fontSize: 11, fontWeight: 700, color: VERDE, background: '#ECFDF3', padding: '1px 8px', borderRadius: 999 }}>✓ {p.hito}</div>}
-        </div>
-      </div> })}
+  E.push({ k: 'compra', l: 'Compra', st: reemb ? 'na' : s.oc_numero ? 'ok' : est === 'Aprobada' ? 'actual' : an ? 'anulada' : 'pendiente',
+    quien: reemb ? 'No aplica' : s.oc_numero ? nombreCorto(s.oc_emitida_por) : est === 'Aprobada' ? resp : gest,
+    full: reemb ? 'Reembolso directo: ya compró quien pidió' : s.oc_numero ? `${s.oc_numero} · ${s.oc_emitida_por || ''}` : est === 'Aprobada' ? `Le toca a ${leTocaA(s)}` : 'Finanzas registra la compra',
+    cuando: reemb ? 'reembolso' : s.oc_numero ? diaCorto(s.oc_emitida_at) : est === 'Aprobada' ? espera : '' })
+  const recEv = ult('recibir')
+  E.push({ k: 'recepcion', l: 'Recepción', st: reemb ? 'na' : s.recepcion_fecha ? 'ok' : est === 'OC emitida' ? 'actual' : an ? 'anulada' : 'pendiente',
+    quien: reemb ? 'No aplica' : s.recepcion_fecha ? nombreCorto(s.recepcion_por) : sol,
+    full: reemb ? 'Reembolso directo: no requiere recepción' : s.recepcion_fecha ? `${s.recepcion_por} · ${s.recepcion_conforme ? 'conforme' : 'con observaciones'}` : `La confirma ${s.solicitante_nombre}`,
+    cuando: reemb ? 'reembolso' : s.recepcion_fecha ? [fFecha(s.recepcion_fecha).slice(0, 5), MOD_CORTO[recEv?.modalidad]].filter(Boolean).join(' · ') : est === 'OC emitida' ? espera : '' })
+  const enCierre = ['Recibida', 'Recibida con obs.'].includes(est) || (est === 'Aprobada' && reemb), cieEv = ult('cerrar')
+  E.push({ k: 'cierre', l: 'Cierre', st: est === 'Cerrada' ? 'ok' : enCierre ? 'actual' : an ? 'anulada' : 'pendiente',
+    quien: est === 'Cerrada' ? (nombreCorto(cieEv?.usuario_nombre) || gest) : enCierre ? resp : gest,
+    full: est === 'Cerrada' ? `${DOCS[s.documento_tipo] || 'Factura'} ${s.factura_folio || ''}` : 'Finanzas asocia la factura',
+    cuando: est === 'Cerrada' ? (s.fecha_pago_programada ? `pago ${diaSem(s.fecha_pago_programada)}` : diaCorto(cieEv?.created_at)) : enCierre ? espera : '' })
+  return { etapas: E, nivelReq, postAut, rechazada: est === 'Rechazada' }
+}
+const ETAPA_COLOR = {
+  ok: { bg: VERDE, bd: VERDE, fg: '#fff', ic: '✓', tx: INK },
+  actual: { bg: '#FEF3C7', bd: AMBAR, fg: '#92400E', tx: '#92400E' },
+  rechazada: { bg: ROJO, bd: ROJO, fg: '#fff', ic: '✕', tx: ROJO },
+  pendiente: { bg: '#fff', bd: '#D0D5DD', fg: '#98A2B3', tx: SLATE },
+  na: { bg: '#F9FAFB', bd: '#D0D5DD', fg: '#98A2B3', ic: '–', tx: '#98A2B3', dash: true },
+  anulada: { bg: '#F2F4F7', bd: '#D0D5DD', fg: '#98A2B3', ic: '✕', tx: '#98A2B3' },
+}
+// Tramo entre dos etapas: verde si la anterior se cumplió (o no aplicaba y el flujo ya pasó por ahí)
+const tramoVerde = (a, b) => a.st === 'ok' || (a.st === 'na' && !['pendiente', 'anulada'].includes(b.st))
+const etapaTip = e => `${e.l}${e.rol ? ` · ${e.rol}` : ''}: ${e.full || e.quien || '—'}${e.cuando ? ` · ${e.cuando}` : ''}`
+
+/* Barra horizontal de etapas (detalle). Las firmas que aplican van bajo la banda "Autorización". */
+function EtapasBar({ s, cat, ev }) {
+  const { etapas, nivelReq, postAut, rechazada } = etapasDe(s, cat, ev)
+  const n = etapas.length, ref = useRef(null)
+  // En pantallas angostas la barra se desplaza: deja visible la etapa en curso
+  useEffect(() => { const c = ref.current, el = c?.querySelector('[data-st="actual"],[data-st="rechazada"]')
+    if (c && el && c.scrollWidth > c.clientWidth) c.scrollLeft = el.offsetLeft - (c.clientWidth - el.offsetWidth) / 2 }, [s.id, s.estado])
+  const i0 = etapas.findIndex(e => e.g === 'aut'), i1 = etapas.map(e => e.g).lastIndexOf('aut')
+  const firmas = `${nivelReq} ${nivelReq === 1 ? 'firma' : 'firmas'}`
+  const banda = nivelReq === 0 ? { t: 'Autorización: no requiere', c: '#98A2B3' }
+    : rechazada ? { t: '✕ Rechazada', c: ROJO }
+    : postAut ? { t: `✓ Autorizada · ${firmas}`, c: VERDE }
+    : s.estado === 'Pend. aprobación' ? { t: `Autorización · ${firmas}`, c: AMBAR }
+    : { t: `Autorización · ${firmas}`, c: '#98A2B3' }
+  return <div ref={ref} style={{ marginTop: 10, border: `1px solid ${BORDE}`, borderRadius: 8, padding: '8px 6px 10px', overflowX: 'auto' }}>
+    <div style={{ display: 'grid', gridTemplateColumns: `repeat(${n}, minmax(84px, 1fr))`, minWidth: n * 84, position: 'relative' }}>
+      <div style={{ gridColumn: `${i0 + 1} / ${i1 + 2}`, gridRow: 1, margin: '0 8px 6px', height: 6, position: 'relative', ...(i1 > i0 ? { borderTop: `2px solid ${banda.c}`, borderLeft: `2px solid ${banda.c}`, borderRight: `2px solid ${banda.c}` } : {}) }}>
+        <span style={{ position: 'absolute', top: -9, left: '50%', transform: 'translateX(-50%)', background: '#fff', padding: '0 6px', fontSize: 10.5, fontWeight: 800, color: banda.c, whiteSpace: 'nowrap' }}>{banda.t}</span>
+      </div>
+      {etapas.map((e, i) => { const c = ETAPA_COLOR[e.st]
+        return <div key={e.k} title={etapaTip(e)} data-etapa={e.k} data-st={e.st} style={{ gridColumn: i + 1, gridRow: 2, display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', position: 'relative', minWidth: 0, paddingTop: 2 }}>
+          {i > 0 && <div style={{ position: 'absolute', top: 13, right: '50%', width: '100%', height: 2, background: tramoVerde(etapas[i - 1], e) ? VERDE : '#E4E7EC' }} />}
+          <div style={{ position: 'relative', zIndex: 1, width: 24, height: 24, borderRadius: 999, background: c.bg, border: `2px ${c.dash ? 'dashed' : 'solid'} ${c.bd}`, color: c.fg, fontSize: 11, fontWeight: 800, display: 'flex', alignItems: 'center', justifyContent: 'center', boxSizing: 'border-box', boxShadow: e.st === 'actual' ? '0 0 0 4px #FEF3C7' : 'none' }}>{c.ic || i + 1}</div>
+          <div style={{ marginTop: 6, fontSize: 11.5, fontWeight: 700, color: c.tx, textDecoration: e.st === 'anulada' ? 'line-through' : 'none' }}>{e.l}</div>
+          <div style={{ fontSize: 11, color: e.st === 'actual' ? '#92400E' : e.st === 'rechazada' ? ROJO : '#475467', fontWeight: e.st === 'actual' ? 700 : 400, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', padding: '0 3px', boxSizing: 'border-box' }}>{e.quien || '—'}</div>
+          <div style={{ fontSize: 10.5, color: e.st === 'actual' ? '#92400E' : SLATE, whiteSpace: 'nowrap' }}>{e.cuando || ' '}</div>
+        </div> })}
+    </div>
   </div>
 }
+
+/* Mini barra de etapas para grillas y listas: un punto por etapa (la actual más grande) */
+const MINI = { ok: [VERDE, VERDE], actual: [AMBAR, AMBAR], rechazada: [ROJO, ROJO], pendiente: ['#fff', '#D0D5DD'], na: ['#F2F4F7', '#D0D5DD'], anulada: ['#D0D5DD', '#D0D5DD'] }
+function EtapasMini({ s, cat }) {
+  const { etapas } = etapasDe(s, cat)
+  const cur = etapas.find(e => ['actual', 'rechazada'].includes(e.st))
+  const tip = etapas.map(e => `${e.st === 'ok' ? '✓' : e.st === 'actual' ? '●' : e.st === 'rechazada' ? '✕' : e.st === 'na' ? '–' : '○'} ${e.l}`).join('   ') + (cur ? `\n${etapaTip(cur)}` : '')
+  const out = []
+  etapas.forEach((e, i) => {
+    if (i > 0) out.push(<span key={'l' + i} style={{ width: 7, height: 2, flexShrink: 0, background: tramoVerde(etapas[i - 1], e) ? VERDE : '#E4E7EC' }} />)
+    const [bg, bd] = MINI[e.st], big = e.st === 'actual' || e.st === 'rechazada'
+    out.push(<span key={e.k} style={{ width: big ? 11 : 8, height: big ? 11 : 8, flexShrink: 0, borderRadius: 999, background: bg, border: `1.5px ${e.st === 'na' ? 'dashed' : 'solid'} ${bd}`, boxSizing: 'border-box' }} />)
+  })
+  return <span title={tip} data-etapas={etapas.map(e => e.st).join(',')} style={{ display: 'inline-flex', alignItems: 'center', verticalAlign: 'middle' }}>{out}</span>
+}
+const progresoEtapas = (s, cat) => { const { etapas } = etapasDe(s, cat); const c = etapas.findIndex(e => ['actual', 'rechazada'].includes(e.st)); const cur = etapas[c]
+  return cur ? `${c + 1}/${etapas.length} · ${cur.l}` : etapas.every(e => ['ok', 'na'].includes(e.st)) ? `${etapas.length}/${etapas.length} · Lista` : s.estado }
 
 function Caja({ titulo, children, onCancel }) {
   return <div style={{ marginTop: 10, padding: 10, border: `1px solid ${BORDE}`, borderLeft: `4px solid ${NAVY}`, background: '#F8F9FB', borderRadius: 8, display: 'grid', gap: 8 }}>
