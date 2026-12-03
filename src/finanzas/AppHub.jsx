@@ -67,7 +67,7 @@ const chk = r => { if (r?.error) throw r.error; return r }
 /* ═══ Paleta corporativa por app ═══ */
 const APPS_CATALOG = {
   compras:    { l: "Abastecimiento", desc: "Planificación, reposición, OC e importaciones", ic: "ti-package", c1: "#d28a4a", c2: "#a8551b", bg: "#faf6ef", bgBadge: "#fcecde", txt: "#a8551b", tabs: ["Monitor","Órdenes","Reposición","Forecast","Tránsito"] },
-  compras_op: { l: "Compras Operación", desc: "Insumos, herramientas, aseo y servicios", ic: "ti-tools", c1: "#14b8a6", c2: "#0f766e", bg: "#f0fdfa", bgBadge: "#ccfbf1", txt: "#0f766e", tabs: ["Solicitudes","Aprobar","Gestión","Recepción","Panel"] },
+  compras_op: { l: "Compras Operación", desc: "Insumos, herramientas, aseo y servicios", ic: "ti-tools", c1: "#14b8a6", c2: "#0f766e", bg: "#f0fdfa", bgBadge: "#ccfbf1", txt: "#0f766e", tabs: ["Solicitudes","Autorizar","Gestión","Recepción","Panel"] },
   finanzas:   { l: "Finanzas", desc: "Tesorería, conciliación, EERR", ic: "ti-coin", c1: "#5dcaa5", c2: "#1f6e54", bg: "#f3faf7", bgBadge: "#dff3ec", txt: "#1f6e54", tabs: ["Dashboard","Conciliación","Tesorería","Presupuesto"] },
   postventa:  { l: "Postventa", desc: "Reclamos, NC, escalados", ic: "ti-tool", c1: "#9d7fff", c2: "#5847a3", bg: "#f8f5ff", bgBadge: "#f0e8ff", txt: "#5847a3", tabs: ["Dashboard","Casos","Escalados","Finanzas"] },
   rrhh:       { l: "Personas", desc: "Remuneraciones, asistencia", ic: "ti-users", c1: "#e8728c", c2: "#a32d3f", bg: "#fcf5f6", bgBadge: "#fde8ec", txt: "#a32d3f", tabs: ["Remuneraciones","Asistencia"] },
@@ -90,13 +90,20 @@ function appsLegado(rol) {
 
 /* ═══ LOADERS — uno por app. Cada uno lanza error si su query falla ═══ */
 const LOADERS = {
-  // Compras Operación: RLS ya limita a lo que el usuario puede ver
-  compras_op: async () => {
-    const r = await supabase.from('cop_solicitudes').select('estado').is('deleted_at', null)
-      .in('estado', ['Pend. aprobación', 'Aprobada', 'OC emitida', 'Recibida', 'Recibida con obs.']).limit(5000).then(chk)
-    const e = (r.data || []).map(x => x.estado)
-    return { pend: e.filter(x => x === 'Pend. aprobación').length, porComprar: e.filter(x => x === 'Aprobada').length,
-      enCurso: e.filter(x => x === 'OC emitida').length, sinFactura: e.filter(x => x.startsWith('Recibida')).length }
+  // Compras Operación: RLS ya limita a lo que el usuario puede ver. "Te toca" sale del turno que
+  // calcula la BD (columna cop_turno), el mismo que usan la app y los correos.
+  compras_op: async (cu) => {
+    const q = cols => supabase.from('cop_solicitudes').select(cols).is('deleted_at', null)
+      .in('estado', ['Borrador', 'Rechazada', 'Pend. aprobación', 'Aprobada', 'OC emitida', 'Recibida', 'Recibida con obs.']).limit(5000)
+    let r = await q('estado,cop_turno')
+    if (r.error) r = await q('estado')
+    chk(r)
+    const rows = r.data || []
+    const mio = x => (x.cop_turno?.responsables || []).some(p => p.id === cu?.id)
+    const abiertas = rows.filter(x => !['Borrador', 'Rechazada'].includes(x.estado))
+    return { miTurno: rows.filter(mio).length, autorizar: rows.filter(x => x.estado === 'Pend. aprobación' && mio(x)).length,
+      pend: abiertas.filter(x => x.estado === 'Pend. aprobación').length, porComprar: abiertas.filter(x => x.estado === 'Aprobada').length,
+      enCurso: abiertas.filter(x => x.estado === 'OC emitida').length, sinFactura: abiertas.filter(x => x.estado.startsWith('Recibida')).length }
   },
 
   compras: async () => {
@@ -414,9 +421,9 @@ export function AppHub({ cu, onSelect, onLogout }) {
   const CO2 = kpis.compras_op
   const kpisByApp = {
     compras_op: [
-      { v: V('compras_op', c => fmtNum(c.pend)), l: 'Por aprobar', highlight: true, danger: CO2?.pend > 0 },
-      { v: V('compras_op', c => fmtNum(c.porComprar)), l: 'Por comprar' },
-      { v: V('compras_op', c => fmtNum(c.enCurso)), l: 'OC en curso' }
+      { v: V('compras_op', c => fmtNum(c.miTurno)), l: 'Te toca', highlight: true, danger: CO2?.miTurno > 0 },
+      { v: V('compras_op', c => fmtNum(c.pend)), l: 'Por autorizar' },
+      { v: V('compras_op', c => fmtNum(c.porComprar)), l: 'Por comprar' }
     ],
     compras: [
       { v: V('compras', c => fmtNum(c.ocActivas)), l: 'OC activas', highlight: true },
@@ -470,7 +477,7 @@ export function AppHub({ cu, onSelect, onLogout }) {
   const badgeForApp = (k) => {
     if (errs[k]) return { txt: 'Sin datos', dot: true, warn: true }
     if (kpis[k] === undefined) return null
-    if (k === 'compras_op') return CO2?.pend > 0 ? { txt: `${CO2.pend} por aprobar`, dot: true, warn: true } : { txt: 'Al día', dot: true }
+    if (k === 'compras_op') return CO2?.miTurno > 0 ? { txt: `Te toca${CO2.miTurno > 1 ? 'n' : ''} ${CO2.miTurno}`, dot: true, warn: true } : { txt: 'Al día', dot: true }
     if (k === 'compras') return C?.porAprobar > 0 ? { txt: `${C.porAprobar} por aprobar`, dot: true, warn: true } : { txt: 'Al día', dot: true }
     if (k === 'finanzas') {
       if (!F?.cierresEsp) return { txt: 'Tesorería', dot: false }

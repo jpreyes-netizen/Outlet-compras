@@ -9,8 +9,16 @@ import { LayoutDashboard, ClipboardList, CheckSquare, ShoppingCart, BarChart3, F
 
 /* ═══════════════════════════════════════════════════════════════════════════
    COMPRAS OPERACIÓN — compras indirectas (insumos, aseo, herramientas, servicios)
-   Flujo: Borrador → Pend. aprobación (N1 valida / N2 autoriza) → Aprobada → OC emitida
-          → Recibida / Recibida con obs. → Cerrada (match con factura del libro)
+   Flujo (dic-2026): 4 pasos, cada uno con un verbo, un responsable y un estado visible
+     1. Autorización  "Autorizar"  firma 1 (Jefa Adm. y Finanzas, > $20.000) + firma 2 (Director
+        General, > $300.000). Nadie firma lo propio ni dos firmas. Suplentes cuando el titular no
+        puede; firma 1 admite "firma en reemplazo" con motivo.         → hito: Autorizada
+     2. Compra        "Registrar compra" (CA, ≤ $300.000) / "Emitir OC" (> $300.000) · Finanzas
+     3. Recepción     "Confirmar recepción" · quien pidió (Finanzas solo en reemplazo con motivo)
+     4. Cierre        "Cerrar con factura" · Finanzas                   → hito: Cerrada (lista)
+   Estados internos (sin cambio): Borrador → Pend. aprobación → Aprobada → OC emitida
+          → Recibida / Recibida con obs. → Cerrada. El turno (paso, a quién le toca, días) lo
+          calcula la BD en la columna cop_turno: la app, el AppHub y los correos usan la misma.
    Todo cambio de estado va por RPC fn_cop_* (SECURITY DEFINER): el cliente solo
    edita borradores. Triggers en BD bloquean saltos de flujo y la bitácora es
    inmutable. Tablas propias cop_*; maestros compartidos: proveedores,
@@ -45,6 +53,7 @@ const fN = n => Math.round(Number(n) || 0).toLocaleString('es-CL')
 const hoy = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Santiago' })
 const fFecha = s => { if (!s) return '—'; const d = String(s).slice(0, 10).split('-'); return d.length === 3 ? `${d[2]}-${d[1]}-${d[0]}` : s }
 const fFechaHora = s => s ? new Date(s).toLocaleString('es-CL', { timeZone: 'America/Santiago', day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—'
+const fDia = s => s ? new Date(s).toLocaleDateString('es-CL', { timeZone: 'America/Santiago', day: '2-digit', month: '2-digit', year: 'numeric' }) : '—'
 const diasEntre = (a, b) => (a && b) ? Math.max(0, Math.round((new Date(b) - new Date(a)) / 86400000)) : null
 const errMsg = e => String(e?.message || e || 'Error').replace(/^COP:\s*/, '')
 
@@ -72,10 +81,28 @@ const TIPOS_COMPRA = {
 const DOCS = { factura: 'Factura', factura_exenta: 'Factura exenta', boleta: 'Boleta', boleta_honorarios: 'Boleta de honorarios' }
 // Tramo del manual 4.1 para un neto dado
 const tramoDe = (neto, tramos) => (tramos || []).find(t => t.monto_hasta == null || Number(neto) <= Number(t.monto_hasta)) || null
-// "OC emitida" con folio CA- es una compra autorizada sin OC formal (tramos hasta $300.000)
+// "OC emitida" con folio CA- es una compra registrada con orden interna, sin OC formal (hasta $300.000)
 const esCA = s => String(s?.oc_numero || '').startsWith('CA-')
-const estadoTxt = s => s.estado === 'OC emitida' && esCA(s) ? 'Compra autorizada' : s.estado
-const ACCION_TXT = { enviar: 'Envió a aprobación', aprobar: 'Aprobó', rechazar: 'Rechazó', emitir_oc: 'Autorizó la compra / emitió OC', recibir: 'Registró recepción', cerrar: 'Cerró con factura', anular: 'Anuló', reabrir: 'Reabrió', reaprobacion: 'Volvió a aprobación' }
+// Nombres visibles de los estados internos: un solo verbo por acto ("autorizar" solo para las firmas)
+const ESTADO_TXT = { 'Borrador': 'Borrador', 'Pend. aprobación': 'Por autorizar', 'Aprobada': 'Autorizada', 'OC emitida': 'OC emitida', 'Recibida': 'Recibida', 'Recibida con obs.': 'Recibida con obs.', 'Cerrada': 'Cerrada', 'Rechazada': 'Rechazada', 'Anulada': 'Anulada' }
+const estadoCorto = (e, ca) => e === 'OC emitida' && ca ? 'Comprada' : (ESTADO_TXT[e] || e)
+const estadoTxt = s => estadoCorto(s.estado, esCA(s))
+const ACCION_TXT = { enviar: 'Envió a autorización', aprobar: 'Autorizó', rechazar: 'Rechazó', emitir_oc: 'Registró la compra', recibir: 'Confirmó la recepción', cerrar: 'Cerró con factura', anular: 'Anuló', reabrir: 'Reabrió para corregir', reaprobacion: 'Volvió a autorización (precio final mayor)', corregir: 'Corrigió' }
+const accionTxt = e => e.accion === 'emitir_oc' ? (String(e.comentario || '').startsWith('CA-') ? 'Registró la compra' : 'Emitió la OC') : (ACCION_TXT[e.accion] || e.accion)
+const MODALIDAD_TXT = { reemplazo: 'en reemplazo', suplente: 'como suplente', correccion: 'corrección administrativa' }
+
+// Turno de la solicitud: lo calcula la BD (columna cop_turno) → paso, acción, etiqueta, responsables,
+// reemplazo (quién puede actuar con motivo) y días esperando. Sin cop_turno se cae a la lógica antigua.
+const TURNO0 = { paso: null, accion: null, etiqueta: null, responsables: [], reemplazo: [], dias: null }
+const turno = s => s?.cop_turno || TURNO0
+const etiquetaDe = s => turno(s).etiqueta || estadoTxt(s)
+const leTocaA = s => (turno(s).responsables || []).map(r => r.nombre).join(' o ')
+const esMiTurno = (s, uid) => (turno(s).responsables || []).some(r => r.id === uid)
+const puedoReemplazar = (s, uid) => (turno(s).reemplazo || []).some(r => r.id === uid)
+// Nombres de quienes firman un nivel según la configuración vigente (fn_cop_firmantes_resumen)
+const firmaDe = (firmantes, nivel) => (firmantes?.firmas || []).find(f => f.nivel === nivel)
+const titularesTxt = (firmantes, regla) => { const f = firmaDe(firmantes, regla?.nivel); return f?.titulares?.length ? f.titulares.join(' o ') : (regla?.nombre || '') }
+const cadenaFirmas = (reglas, firmantes, nivel) => nivel === 0 ? 'No requiere firma' : (reglas || []).filter(r => r.activo !== false && r.nivel <= nivel).map(r => titularesTxt(firmantes, r)).join(' → ')
 // Sucursal → sufijo del centro de costo (tabla centros_costo: 10X01 CD, 02 Maipú, 03 LA, 04 LG)
 const SUF_CECO = { 'suc-mp': '01', 'suc-maipu': '02', 'suc-la': '03', 'suc-lg': '04' }
 
@@ -132,7 +159,7 @@ export function ComprasOpApp({ cu, setAppActual }) {
     try { return localStorage.getItem('cop_tab') || 'inicio' } catch (e) { return 'inicio' }
   })
   const [sols, setSols] = useState([])
-  const [cat, setCat] = useState({ categorias: [], reglas: [], sucursales: [], cecos: [], proveedores: [], cuentas: [], tramos: [] })
+  const [cat, setCat] = useState({ categorias: [], reglas: [], sucursales: [], cecos: [], proveedores: [], cuentas: [], tramos: [], firmantes: null })
   const [cargando, setCargando] = useState(true)
   const [err, setErr] = useState(null)
   const [selId, setSelId] = useState(() => (deepLink?.app === APP && deepLink.params?.sol) || null)
@@ -155,8 +182,10 @@ export function ComprasOpApp({ cu, setAppActual }) {
   const cargar = useCallback(async () => {
     setErr(null)
     try {
-      const [s, c, r, su, cc, pr, pc, tr, ad] = await Promise.all([
-        supabase.from('cop_solicitudes').select('*').is('deleted_at', null).order('created_at', { ascending: false }).limit(3000),
+      // cop_turno = columna calculada en la BD (paso, a quién le toca, días). Si aún no existe, se carga sin ella.
+      const qSol = cols => supabase.from('cop_solicitudes').select(cols).is('deleted_at', null).order('created_at', { ascending: false }).limit(3000)
+      let [s, c, r, su, cc, pr, pc, tr, ad] = await Promise.all([
+        qSol('*,cop_turno'),
         supabase.from('cop_categorias').select('*').order('orden'),
         supabase.from('cop_reglas_aprobacion').select('*').order('nivel'),
         supabase.from('sucursales').select('id,nombre,activo,orden').order('orden'),
@@ -166,7 +195,9 @@ export function ComprasOpApp({ cu, setAppActual }) {
         supabase.from('cop_tramos').select('*').order('orden'),
         supabase.from('cop_adjuntos').select('solicitud_id,tipo').limit(20000),
       ])
+      if (s.error && /cop_turno/i.test(`${s.error.message || ''} ${s.error.details || ''} ${s.error.hint || ''}`)) s = await qSol('*')
       for (const x of [s, c, r, su, cc, pr, pc, tr, ad]) if (x.error) throw x.error
+      const fr = await supabase.rpc('fn_cop_firmantes_resumen')   // quién firma cada nivel (nombres); tolera error
       const cnt = {}; (ad.data || []).forEach(a => { cnt[a.solicitud_id] = cnt[a.solicitud_id] || {}; cnt[a.solicitud_id][a.tipo] = (cnt[a.solicitud_id][a.tipo] || 0) + 1 })
       setAdjCnt(cnt)
       // Estado de pago de las facturas asociadas (libro de compras: movimiento_id / conciliado_at)
@@ -182,7 +213,7 @@ export function ComprasOpApp({ cu, setAppActual }) {
       const d = await supabase.from('cop_usuario_defaults').select('sucursal_id,centro_costo_codigo').eq('usuario_id', cu.id).maybeSingle()
       setMiDefault(d.data || null)
       setSols(s.data || [])
-      setCat({ categorias: c.data || [], reglas: r.data || [], sucursales: (su.data || []).filter(x => x.activo !== false), cecos: cc.data || [], proveedores: pr.data || [], cuentas: pc.data || [], tramos: tr.data || [] })
+      setCat({ categorias: c.data || [], reglas: r.data || [], sucursales: (su.data || []).filter(x => x.activo !== false), cecos: cc.data || [], proveedores: pr.data || [], cuentas: pc.data || [], tramos: tr.data || [], firmantes: fr.error ? null : (fr.data || null) })
     } catch (e) { setErr(errMsg(e)) } finally { setCargando(false) }
   }, [cu.id])
   useEffect(() => { cargar() }, [cargar])
@@ -193,20 +224,27 @@ export function ComprasOpApp({ cu, setAppActual }) {
   const cecoNom = useMemo(() => Object.fromEntries(cat.cecos.map(p => [p.codigo, p.nombre])), [cat.cecos])
   const regla = n => cat.reglas.find(r => r.nivel === n)
 
-  // ¿Puede este usuario firmar el siguiente nivel de s?
+  // ¿Le toca a este usuario la firma pendiente de s? (el turno lo calcula la BD: titular o suplente)
   const puedeFirmar = s => {
     if (s.estado !== 'Pend. aprobación') return false
-    const r = regla(s.nivel_aprobado + 1)
-    if (!r || !can(r.capability_id)) return false
-    return s.solicitante_id !== cu.id || cu.rol === 'admin'
+    if (s.cop_turno) return esMiTurno(s, cu.id)
+    const r = regla(s.nivel_aprobado + 1)             // respaldo si la BD aún no entrega cop_turno
+    return !!r && can(r.capability_id) && s.solicitante_id !== cu.id
   }
+  // ¿Puede firmar en reemplazo del titular (con motivo)?
+  const puedeReemplazarFirma = s => s.estado === 'Pend. aprobación' && !puedeFirmar(s) && puedoReemplazar(s, cu.id)
+  const firmante = can('cop.aprobar_n1') || can('cop.aprobar_n2') || can('cop.suplente_n1') || can('cop.suplente_n2')
+  const gestor = can('cop.gestionar')
+  const receptor = can('cop.recibir') || gestor
 
   const mias = sols.filter(s => s.solicitante_id === cu.id)
   const misAbiertas = mias.filter(s => ABIERTAS.includes(s.estado))
   const porFirmar = sols.filter(puedeFirmar)
+  const esperaOtros = sols.filter(s => s.estado === 'Pend. aprobación' && !puedeFirmar(s))
   const porComprar = sols.filter(s => s.estado === 'Aprobada' && !s.es_reembolso)
   const ocCurso = sols.filter(s => s.estado === 'OC emitida')
-  const porRecibir = sols.filter(s => s.estado === 'OC emitida' && (s.solicitante_id === cu.id || can('cop.recibir') || can('cop.gestionar')))
+  const porRecibir = ocCurso.filter(s => s.solicitante_id === cu.id)                 // te toca confirmar
+  const porRecibirOtros = ocCurso.filter(s => s.solicitante_id !== cu.id)            // solo en reemplazo
   const porCerrar = sols.filter(s => ['Recibida', 'Recibida con obs.'].includes(s.estado) || (s.estado === 'Aprobada' && s.es_reembolso))
 
   /* ── Navegación por dominios (misma arquitectura que Finanzas) ── */
@@ -216,12 +254,12 @@ export function ComprasOpApp({ cu, setAppActual }) {
       { k: 'solicitudes', l: 'Mis solicitudes', n: misAbiertas.length, show: true },
       { k: 'todas', l: 'Todas las solicitudes', show: can('cop.ver_todo') },
     ]},
-    { k: 'dom_apr', l: 'Aprobaciones', Icono: CheckSquare, hojas: [
-      { k: 'aprobar', l: 'Por aprobar', n: porFirmar.length, warn: true, show: can('cop.aprobar_n1') || can('cop.aprobar_n2') },
+    { k: 'dom_apr', l: 'Autorizaciones', Icono: CheckSquare, hojas: [
+      { k: 'aprobar', l: 'Por autorizar', n: porFirmar.length, warn: true, show: firmante || porFirmar.length > 0 },
     ]},
     { k: 'dom_com', l: 'Compras', Icono: ShoppingCart, hojas: [
-      { k: 'gestion', l: 'Gestión de compras', n: porComprar.length + porCerrar.length, warn: true, show: can('cop.gestionar') },
-      { k: 'recepcion', l: 'Recepción', n: porRecibir.length, show: porRecibir.length > 0 || can('cop.recibir') },
+      { k: 'gestion', l: 'Gestión de compras', n: porComprar.length + porCerrar.length, warn: true, show: gestor },
+      { k: 'recepcion', l: 'Recepción', n: porRecibir.length, warn: true, show: porRecibir.length > 0 || receptor },
     ]},
     { k: 'dom_ctrl', l: 'Control de gasto', Icono: BarChart3, hojas: [{ k: 'panel', l: 'Panel de gasto', show: can('cop.ver_todo') }] },
     { k: 'dom_gest', l: 'Gestión', Icono: FolderKanban, hojas: [{ k: 'pmo', l: 'Tareas y reuniones', show: can('cop.ver_todo') || can('cop.gestionar') }] },
@@ -241,12 +279,20 @@ export function ComprasOpApp({ cu, setAppActual }) {
     window.location.reload()
   }
   const nueva = () => { setEditando('nueva'); setSelId(null); if (['inicio', 'pmo', 'config', 'panel'].includes(tabValido)) setTab('solicitudes') }
-  const rolNombre = cu.rol === 'admin' ? 'Administrador' : can('cop.aprobar_n1') ? 'Valida y gestiona' : can('cop.aprobar_n2') ? 'Autoriza' : can('cop.gestionar') ? 'Gestor de compras' : 'Solicitante'
+  const rolNombre = cu.rol === 'admin' ? 'Administrador'
+    : can('cop.aprobar_n1') && gestor ? 'Autoriza (firma 1) y compra'
+    : can('cop.aprobar_n1') ? 'Autoriza (firma 1)' : can('cop.aprobar_n2') ? 'Autoriza (firma 2)'
+    : can('cop.suplente_n2') ? 'Firma 2 suplente' : gestor ? 'Gestor de compras' : 'Solicitante'
 
   const colsBase = [
     { key: 'id', label: 'Solicitud', width: 100, render: r => <b style={{ fontFamily: 'ui-monospace,monospace', fontSize: 12, color: INK }}>{r.id}</b> },
     { key: 'oc_numero', label: 'OC / CA', width: 110, render: r => r.oc_numero ? <span style={{ fontFamily: 'ui-monospace,monospace', fontSize: 12, color: NAVY, fontWeight: 700 }}>{r.oc_numero}</span> : '—' },
-    { key: 'estado', label: 'Estado', width: 140, render: r => <Estado e={r.estado} l={estadoTxt(r)} />, value: r => estadoTxt(r) },
+    { key: 'estado', label: 'Estado', width: 200, render: r => <Estado e={r.estado} l={etiquetaDe(r)} />, value: r => etiquetaDe(r) },
+    { key: 'le_toca', label: 'Le toca a', width: 160, value: r => turno(r).paso === 'fin' ? '' : leTocaA(r),
+      render: r => turno(r).paso === 'fin' || !leTocaA(r) ? <span style={{ color: '#98A2B3' }}>—</span>
+        : esMiTurno(r, cu.id) ? <b style={{ color: NAVY }}>Tú</b> : <span>{leTocaA(r)}</span> },
+    { key: 'dias', label: 'Espera', align: 'right', width: 92, value: r => turno(r).dias ?? -1,
+      render: r => { const d = turno(r).dias; return d == null ? <span style={{ color: '#98A2B3' }}>—</span> : <span style={{ fontFamily: 'ui-monospace,monospace', fontWeight: d > 2 ? 700 : 400, color: d > 7 ? ROJO : d > 2 ? AMBAR : SLATE }}>{d} d</span> } },
     { key: 'titulo', label: 'Título', width: 240 },
     { key: 'tipo_compra', label: 'Tipo de compra', width: 130, value: r => TIPOS_COMPRA[r.tipo_compra]?.l || r.tipo_compra, render: r => <span style={{ color: r.tipo_compra === 'urgente' ? ROJO : INK, fontWeight: r.tipo_compra === 'urgente' ? 700 : 400 }}>{TIPOS_COMPRA[r.tipo_compra]?.l || r.tipo_compra}{r.es_reembolso ? ' · reembolso' : ''}</span> },
     { key: 'cot', label: 'Cotiz.', width: 70, value: r => `${adjCnt[r.id]?.cotizacion || 0}/${r.cotizaciones_requeridas || tramoDe(r.total_neto, cat.tramos)?.cotizaciones || 0}`, render: r => { const n = adjCnt[r.id]?.cotizacion || 0, q = r.cotizaciones_requeridas || tramoDe(r.total_neto, cat.tramos)?.cotizaciones || 0; return <span style={{ color: n < q ? AMBAR : SLATE, fontWeight: n < q ? 700 : 400 }}>{n}/{q}</span> } },
@@ -270,25 +316,32 @@ export function ComprasOpApp({ cu, setAppActual }) {
   const lateral = <>
     {editando && <Editor key={editando} id={editando === 'nueva' ? null : editando} cu={cu} cat={cat} umbral={umbral} def={miDefault} sols={sols}
       onClose={() => setEditando(null)} onSaved={async (id) => { await cargar(); setEditando(null); setSelId(id); toast.success(`Solicitud ${id} guardada`) }} />}
-    {!editando && sel && <Detalle key={sel.id} s={sel} sols={sols} cu={cu} cat={cat} can={can} pago={sel.libro_compras_id ? pagos[sel.libro_compras_id] : null} puedeFirmar={puedeFirmar(sel)} regla={regla}
+    {!editando && sel && <Detalle key={sel.id} s={sel} sols={sols} cu={cu} cat={cat} can={can} pago={sel.libro_compras_id ? pagos[sel.libro_compras_id] : null} puedeFirmar={puedeFirmar(sel)} puedeReemplazar={puedeReemplazarFirma(sel)} regla={regla}
       provNom={provNom} sucNom={sucNom} catNom={catNom} cecoNom={cecoNom}
       onClose={() => setSelId(null)} onEditar={() => setEditando(sel.id)} onChanged={cargar} />}
   </>
 
   const vista = <>
     {err && <div style={{ ...st.card, borderColor: '#FDA29B', borderLeft: `4px solid ${ROJO}`, color: ROJO, marginBottom: 12, display: 'flex', alignItems: 'center', gap: 10 }}>No se pudo cargar: {err} <Btn small kind="sec" onClick={cargar}>Reintentar</Btn></div>}
-    {capsOk && !can('cop.solicitar') && !can('cop.ver_todo') && !can('cop.gestionar') && !can('cop.recibir') && !can('cop.aprobar_n1') && !can('cop.aprobar_n2') &&
+    {capsOk && !can('cop.solicitar') && !can('cop.ver_todo') && !gestor && !receptor && !firmante &&
       <div style={{ ...st.card, borderLeft: `4px solid ${AMBAR}`, marginBottom: 12 }}>No tienes atribuciones en Compras Operación. Pide a Administración que te asigne un rol.</div>}
-    {tabValido === 'inicio' && <Inicio cu={cu} can={can} irA={irA} nueva={nueva} mias={mias} misAbiertas={misAbiertas} porFirmar={porFirmar} porComprar={porComprar}
-      ocCurso={ocCurso} porRecibir={porRecibir} porCerrar={porCerrar} reglas={cat.reglas} tramos={cat.tramos} umbral={umbral} abrir={id => { const s0 = sols.find(x => x.id === id); setTab(s0?.solicitante_id === cu.id ? 'solicitudes' : (can('cop.ver_todo') ? 'todas' : 'solicitudes')); setSelId(id); setEditando(null) }} />}
+    {tabValido === 'inicio' && <Inicio cu={cu} can={can} irA={irA} nueva={nueva} mias={mias} misAbiertas={misAbiertas} porFirmar={porFirmar} esperaOtros={esperaOtros} porComprar={porComprar}
+      ocCurso={ocCurso} porRecibir={porRecibir} porCerrar={porCerrar} firmante={firmante} gestor={gestor} receptor={receptor}
+      reglas={cat.reglas} tramos={cat.tramos} firmantes={cat.firmantes} umbral={umbral} abrir={id => { const s0 = sols.find(x => x.id === id); setTab(s0?.solicitante_id === cu.id ? 'solicitudes' : (can('cop.ver_todo') ? 'todas' : 'solicitudes')); setSelId(id); setEditando(null) }} />}
     {tabValido === 'solicitudes' && grid(mias, 'Mis solicitudes', 'mis_solicitudes')}
-    {tabValido === 'aprobar' && grid(porFirmar, 'Esperando tu firma', 'por_aprobar')}
-    {tabValido === 'gestion' && <div style={{ display: 'grid', gap: 14 }}>
-      {grid(porComprar, `Aprobadas por comprar (${porComprar.length})`, 'por_comprar')}
-      {grid(ocCurso, `Compras en curso: OC y compras autorizadas (${ocCurso.length})`, 'compras_en_curso')}
-      {grid(porCerrar, `Por cerrar con documento: recibidas y reembolsos (${porCerrar.length})`, 'por_cerrar')}
+    {tabValido === 'aprobar' && <div style={{ display: 'grid', gap: 14 }}>
+      {grid(porFirmar, `Te toca autorizar (${porFirmar.length})`, 'por_autorizar')}
+      {esperaOtros.length > 0 && grid(esperaOtros, `Esperando la firma de otra persona (${esperaOtros.length}) · solo para seguimiento`, 'esperando_otra_firma')}
     </div>}
-    {tabValido === 'recepcion' && grid(can('cop.recibir') || can('cop.gestionar') ? ocCurso : porRecibir, 'Por recepcionar', 'por_recepcionar')}
+    {tabValido === 'gestion' && <div style={{ display: 'grid', gap: 14 }}>
+      {grid(porComprar, `Autorizadas: te toca comprar (${porComprar.length})`, 'por_comprar')}
+      {grid(porCerrar, `Recibidas y reembolsos: te toca cerrar con factura (${porCerrar.length})`, 'por_cerrar')}
+      {grid(ocCurso, `Compradas: esperan que quien pidió confirme la recepción (${ocCurso.length})`, 'compras_en_curso')}
+    </div>}
+    {tabValido === 'recepcion' && <div style={{ display: 'grid', gap: 14 }}>
+      {(porRecibir.length > 0 || !receptor || porRecibirOtros.length === 0) && grid(porRecibir, `Te toca confirmar la recepción (${porRecibir.length})`, 'por_recibir')}
+      {receptor && porRecibirOtros.length > 0 && grid(porRecibirOtros, `De otras personas (${porRecibirOtros.length}) · solo en su reemplazo, con motivo`, 'por_recibir_otros')}
+    </div>}
     {tabValido === 'todas' && grid(sols, 'Todas las solicitudes', 'solicitudes_compras_op')}
     {tabValido === 'panel' && <Panel sols={sols} pagos={pagos} adjCnt={adjCnt} tramos={cat.tramos} catNom={catNom} cecoNom={cecoNom} sucNom={sucNom} provNom={provNom} />}
     {tabValido === 'config' && <Config cat={cat} onSaved={cargar} />}
@@ -418,24 +471,29 @@ function Contador({ n, warn }) {
 }
 
 /* ═══ INICIO — qué hacer hoy (mismo patrón que Finanzas) ═══════════════════ */
-function Inicio({ cu, can, irA, nueva, mias, misAbiertas, porFirmar, porComprar, ocCurso, porRecibir, porCerrar, reglas, tramos, umbral, abrir }) {
+function Inicio({ cu, can, irA, nueva, mias, misAbiertas, porFirmar, esperaOtros, porComprar, ocCurso, porRecibir, porCerrar, firmante, gestor, receptor, reglas, tramos, firmantes, umbral, abrir }) {
   const nombre = (cu?.nombre || '').split(' ')[0]
   const tot = arr => fmt(arr.reduce((t, s) => t + Number(s.total_neto || 0), 0))
+  // "Te toca" = el turno lo dice la BD; sin cop_turno se usa la atribución (respaldo)
+  const mio = (s, fallback) => s.cop_turno ? esMiTurno(s, cu.id) : fallback
+  const miComprar = porComprar.filter(s => mio(s, gestor))
+  const miCerrar = porCerrar.filter(s => mio(s, gestor))
+  const atrasadas = porRecibir.filter(s => s.fecha_entrega_comprometida && s.fecha_entrega_comprometida < hoy()).length
   const pend = [
+    { l: 'Te toca autorizar', v: porFirmar.length, d: porFirmar.length ? tot(porFirmar) + ' neto' : 'al día', c: porFirmar.length ? AMBAR : VERDE, go: 'aprobar', show: firmante || porFirmar.length > 0 },
+    { l: 'Te toca comprar', v: miComprar.length, d: miComprar.length ? tot(miComprar) + ' neto autorizado' : 'al día', c: miComprar.length ? AMBAR : VERDE, go: 'gestion', show: miComprar.length > 0 || (gestor && cu.rol !== 'admin') },
+    { l: 'Te toca confirmar recepción', v: porRecibir.length, d: atrasadas ? `${atrasadas} con entrega atrasada` : 'cuando llegue', c: atrasadas ? ROJO : porRecibir.length ? AMBAR : VERDE, go: 'recepcion', show: porRecibir.length > 0 || receptor },
+    { l: 'Te toca cerrar con factura', v: miCerrar.length, d: 'recibidas y reembolsos', c: miCerrar.length ? AMBAR : VERDE, go: 'gestion', show: miCerrar.length > 0 || (gestor && cu.rol !== 'admin') },
     { l: 'Mis solicitudes abiertas', v: misAbiertas.length, d: misAbiertas.filter(s => s.estado === 'Borrador').length + ' en borrador', c: NAVY, go: 'solicitudes', show: true },
-    { l: 'Esperando tu firma', v: porFirmar.length, d: porFirmar.length ? tot(porFirmar) + ' neto' : 'al día', c: porFirmar.length ? AMBAR : VERDE, go: 'aprobar', show: can('cop.aprobar_n1') || can('cop.aprobar_n2') },
-    { l: 'Aprobadas por comprar', v: porComprar.length, d: porComprar.length ? tot(porComprar) + ' neto' : 'al día', c: porComprar.length ? AMBAR : VERDE, go: 'gestion', show: can('cop.gestionar') },
-    { l: 'Por recibir', v: porRecibir.length, d: porRecibir.filter(s => s.fecha_entrega_comprometida && s.fecha_entrega_comprometida < hoy()).length + ' atrasadas', c: porRecibir.some(s => s.fecha_entrega_comprometida && s.fecha_entrega_comprometida < hoy()) ? ROJO : porRecibir.length ? AMBAR : VERDE, go: 'recepcion', show: porRecibir.length > 0 || can('cop.recibir') },
-    { l: 'Recibidas sin factura', v: porCerrar.length, d: 'por cerrar', c: porCerrar.length ? AMBAR : VERDE, go: 'gestion', show: can('cop.gestionar') },
-    { l: 'OC en curso', v: ocCurso.length, d: tot(ocCurso) + ' comprometido', c: NAVY, go: can('cop.gestionar') ? 'gestion' : 'recepcion', show: can('cop.ver_todo') || can('cop.gestionar') },
   ].filter(p => p.show)
-  const PASOS = [
-    { t: 'Solicitas', d: 'Tipo de compra, qué necesitas (descripción concreta), centro de costo, precio estimado y justificación. Adjuntas las cotizaciones que exige el tramo.' },
-    { t: 'Se autoriza según tramo', d: 'Hasta $20.000 no requiere autorización (reembolso directo). Hasta $300.000 autoriza la Jefa de Administración y Finanzas; sobre eso, además el Director General.' },
-    { t: 'Finanzas compra', d: 'Contacta al proveedor y genera la orden de compra: interna (CA) hasta $300.000 y formal (OC) sobre eso. Ambas con PDF.' },
-    { t: 'Recibes', d: 'Registras la recepción conforme o con observaciones y adjuntas la guía o el acta.' },
-    { t: 'Se cierra y se paga', d: 'Factura a nombre de la empresa (obligatoria sobre $20.000). Se paga el viernes siguiente.' },
-  ]
+  // Seguimiento: lo que está en manos de otra persona (no es tu turno)
+  const ajenas = arr => arr.filter(s => !mio(s, false))
+  const seg = can('cop.ver_todo') ? [
+    { l: 'Esperando otra firma', v: esperaOtros.length, d: esperaOtros.length ? tot(esperaOtros) + ' neto' : 'nada pendiente', go: 'aprobar' },
+    { l: 'Autorizadas por comprar', v: ajenas(porComprar).length, d: 'en manos de Finanzas', go: gestor ? 'gestion' : 'todas' },
+    { l: 'Esperan recepción', v: ajenas(ocCurso).length, d: 'la confirma quien pidió', go: receptor ? 'recepcion' : 'todas' },
+    { l: 'Recibidas sin factura', v: ajenas(porCerrar).length, d: 'en manos de Finanzas', go: gestor ? 'gestion' : 'todas' },
+  ].filter(x => x.v > 0) : []
   const recientes = mias.slice(0, 6)
 
   return <div style={{ display: 'flex', flexDirection: 'column', gap: 18, maxWidth: 1180 }}>
@@ -450,10 +508,22 @@ function Inicio({ cu, can, irA, nueva, mias, misAbiertas, porFirmar, porComprar,
     </div>
 
     <div>
-      <div style={st.seccion}>Pendiente hoy</div>
+      <div style={st.seccion}>Te toca hoy</div>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 10 }}>
         {pend.map(p => <Kpi key={p.l} l={p.l} v={p.v} d={p.d} c={p.c} onClick={() => irA(p.go)} />)}
       </div>
+    </div>
+
+    {seg.length > 0 && <div>
+      <div style={st.seccion}>Seguimiento: en manos de otra persona</div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 10 }}>
+        {seg.map(p => <Kpi key={p.l} l={p.l} v={p.v} d={p.d} c={SLATE} onClick={() => irA(p.go)} />)}
+      </div>
+    </div>}
+
+    <div>
+      <div style={st.seccion}>Cómo funciona: quién hace qué y cuándo queda lista</div>
+      <FiguraFlujo reglas={reglas} tramos={tramos} firmantes={firmantes} />
     </div>
 
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(380px, 1fr))', gap: 14, alignItems: 'start' }}>
@@ -465,37 +535,57 @@ function Inicio({ cu, can, irA, nueva, mias, misAbiertas, porFirmar, porComprar,
             <span style={{ fontFamily: 'ui-monospace,monospace', fontSize: 12, fontWeight: 700, color: INK }}>{s.id}</span>
             <span style={{ fontSize: 12.5, color: INK, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.titulo}</span>
             <span style={{ fontSize: 12, fontFamily: 'ui-monospace,monospace', color: SLATE }}>{fmt(s.total_neto)}</span>
-            <Estado e={s.estado} />
+            <Estado e={s.estado} l={etiquetaDe(s)} />
           </button>)}
         </div>
       </div>
-      <div>
-        <div style={st.seccion}>Cómo funciona</div>
-        <div style={{ background: '#fff', border: `1px solid ${BORDE}`, borderRadius: 8 }}>
-          {PASOS.map((p, i) => <div key={i} style={{ display: 'flex', gap: 12, padding: '10px 14px', borderBottom: i < PASOS.length - 1 ? `1px solid ${BORDE}` : 'none' }}>
-            <div style={{ width: 22, height: 22, borderRadius: 999, background: '#E8EBF3', color: NAVY, fontSize: 11, fontWeight: 800, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>{i + 1}</div>
-            <div><div style={{ fontSize: 12.5, fontWeight: 700, color: NAVY }}>{p.t}</div><div style={{ fontSize: 12, color: INK, lineHeight: 1.5 }}>{p.d}</div></div>
-          </div>)}
+      {tramos?.length > 0 && <div>
+        <div style={st.seccion}>Tramos: cotizaciones y firmas</div>
+        <div style={{ background: '#fff', border: `1px solid ${BORDE}`, borderRadius: 8, overflowX: 'auto' }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
+            <thead><tr style={{ background: '#F9FAFB', color: SLATE, textAlign: 'left' }}>{['Monto neto', 'Cotizaciones', 'Autorizan', 'Documento'].map(h => <th key={h} style={{ padding: '8px 14px', fontWeight: 600, borderBottom: `1px solid ${BORDE}` }}>{h}</th>)}</tr></thead>
+            <tbody>{tramos.map((t, i) => { const desde = i === 0 ? 0 : Number(tramos[i - 1].monto_hasta) + 1
+              const niv = Math.max(0, ...reglas.filter(r => r.activo && (t.monto_hasta == null ? Infinity : Number(t.monto_hasta)) > Number(r.monto_desde)).map(r => r.nivel))
+              return <tr key={t.orden} style={{ borderBottom: i < tramos.length - 1 ? `1px solid ${BORDE}` : 'none' }}>
+                <td style={{ padding: '8px 14px', fontFamily: 'ui-monospace,monospace', whiteSpace: 'nowrap' }}>{t.monto_hasta == null ? `Sobre ${fmt(desde - 1)}` : `${fmt(desde)} – ${fmt(t.monto_hasta)}`}</td>
+                <td style={{ padding: '8px 14px', fontWeight: 700, color: t.cotizaciones ? NAVY : SLATE }}>{t.cotizaciones || 'No requiere'}</td>
+                <td style={{ padding: '8px 14px' }}>{cadenaFirmas(reglas, firmantes, niv)}</td>
+                <td style={{ padding: '8px 14px' }}>{t.orden === 1 ? 'Reembolso directo' : t.genera_oc ? 'OC formal' : 'Orden interna (CA)'}</td>
+              </tr> })}</tbody>
+          </table>
         </div>
-      </div>
+      </div>}
     </div>
+  </div>
+}
 
-    {tramos?.length > 0 && <div>
-      <div style={st.seccion}>Tramos: cotizaciones y autorización</div>
-      <div style={{ background: '#fff', border: `1px solid ${BORDE}`, borderRadius: 8, overflowX: 'auto' }}>
-        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
-          <thead><tr style={{ background: '#F9FAFB', color: SLATE, textAlign: 'left' }}>{['Monto neto', 'Cotizaciones', 'Autoriza', 'Documento'].map(h => <th key={h} style={{ padding: '8px 14px', fontWeight: 600, borderBottom: `1px solid ${BORDE}` }}>{h}</th>)}</tr></thead>
-          <tbody>{tramos.map((t, i) => { const desde = i === 0 ? 0 : Number(tramos[i - 1].monto_hasta) + 1
-            const niv = Math.max(0, ...reglas.filter(r => r.activo && (t.monto_hasta == null ? Infinity : Number(t.monto_hasta)) > Number(r.monto_desde)).map(r => r.nivel))
-            return <tr key={t.orden} style={{ borderBottom: i < tramos.length - 1 ? `1px solid ${BORDE}` : 'none' }}>
-              <td style={{ padding: '8px 14px', fontFamily: 'ui-monospace,monospace' }}>{t.monto_hasta == null ? `Sobre ${fmt(desde - 1)}` : `${fmt(desde)} – ${fmt(t.monto_hasta)}`}</td>
-              <td style={{ padding: '8px 14px', fontWeight: 700, color: t.cotizaciones ? NAVY : SLATE }}>{t.cotizaciones || 'No requiere'}</td>
-              <td style={{ padding: '8px 14px' }}>{niv === 0 ? 'Sin autorización previa' : reglas.filter(r => r.nivel <= niv).map(r => r.nombre).join(' + ')}</td>
-              <td style={{ padding: '8px 14px' }}>{t.orden === 1 ? 'Reembolso directo' : t.genera_oc ? 'Orden de compra (OC)' : 'Compra autorizada (CA)'}</td>
-            </tr> })}</tbody>
-        </table>
+/* Figura del flujo: 4 pasos con verbo, responsable y regla + los dos hitos (Autorizada / Cerrada) */
+function FiguraFlujo({ reglas, tramos, firmantes }) {
+  const r1 = (reglas || []).find(r => r.nivel === 1), r2 = (reglas || []).find(r => r.nivel === 2)
+  const f1 = firmaDe(firmantes, 1), f2 = firmaDe(firmantes, 2)
+  const gest = firmantes?.gestores?.length ? firmantes.gestores.join(' o ') : 'Administración y Finanzas'
+  const iOC = (tramos || []).findIndex(t => t.genera_oc)
+  const topeCA = iOC > 0 ? Number(tramos[iOC - 1].monto_hasta) : 300000
+  const lst = a => (a || []).join(' o ')
+  const PASOS = [
+    { t: 'Autorización', v: 'Autorizar', q: [r1 && `Firma 1: ${titularesTxt(firmantes, r1)} · sobre ${fmt(r1.monto_desde)}`, r2 && `Firma 2: ${titularesTxt(firmantes, r2)} · sobre ${fmt(r2.monto_desde)}`].filter(Boolean),
+      d: `${r1 ? `Hasta ${fmt(r1.monto_desde)} no requiere firma. ` : ''}Nadie firma lo propio ni dos firmas.${f1?.suplentes?.length ? ` Suplente firma 1: ${lst(f1.suplentes)}${f1.permite_reemplazo ? ' (o en reemplazo, con motivo)' : ''}.` : ''}${f2?.suplentes?.length ? ` Suplente firma 2: ${lst(f2.suplentes)}, solo si ${lst(f2.titulares) || 'el titular'} pidió o ya firmó.` : ''}`,
+      hito: 'Autorizada: ya se puede comprar' },
+    { t: 'Compra', v: `Registrar compra / Emitir OC`, q: [gest], d: `Hasta ${fmt(topeCA)} se registra con orden interna (CA); sobre eso, OC formal al proveedor.` },
+    { t: 'Recepción', v: 'Confirmar recepción', q: ['Quien pidió'], d: 'Confirma que llegó o que se prestó el servicio y adjunta la guía o el acta. Finanzas solo en su reemplazo, con motivo.' },
+    { t: 'Cierre', v: 'Cerrar con factura', q: [gest], d: 'Asocia la factura (obligatoria sobre $20.000) y queda programado el pago del viernes.', hito: 'Cerrada: lista' },
+  ]
+  return <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 10 }}>
+    {PASOS.map((p, i) => <div key={p.t} style={{ background: '#fff', border: `1px solid ${BORDE}`, borderRadius: 8, padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ width: 22, height: 22, borderRadius: 999, background: NAVY, color: '#fff', fontSize: 11, fontWeight: 800, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>{i + 1}</div>
+        <b style={{ fontSize: 13.5, color: NAVY }}>{p.t}</b>
+        <span style={{ marginLeft: 'auto', fontSize: 10.5, fontWeight: 700, color: NAVY, background: '#E8EBF3', padding: '2px 8px', borderRadius: 999, whiteSpace: 'nowrap' }}>{p.v}</span>
       </div>
-    </div>}
+      {p.q.map(x => <div key={x} style={{ fontSize: 12.5, fontWeight: 700, color: INK }}>{x}</div>)}
+      <div style={{ fontSize: 12, color: SLATE, lineHeight: 1.5 }}>{p.d}</div>
+      {p.hito && <div style={{ marginTop: 'auto', fontSize: 11.5, fontWeight: 700, color: VERDE, background: '#ECFDF3', padding: '4px 8px', borderRadius: 6 }}>✓ {p.hito}</div>}
+    </div>)}
   </div>
 }
 
@@ -672,8 +762,8 @@ function Editor({ id, cu, cat, umbral, def, sols, onClose, onSaved }) {
       <div style={{ fontSize: 10.5, fontWeight: 700, color: SLATE, textTransform: 'uppercase', letterSpacing: 0.6 }}>Lo que exige el manual para esta compra</div>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8, fontSize: 12 }}>
         <div><div style={{ color: SLATE }}>Cotizaciones</div><b style={{ color: cotReq ? AMBAR : VERDE }}>{f.tipo_compra === 'urgente' ? `${t.cotizaciones} después de comprar` : cotReq ? `${cotReq} antes de enviar` : 'No requiere'}</b></div>
-        <div><div style={{ color: SLATE }}>Autoriza</div><b style={{ color: INK }}>{nivel === 0 ? 'Sin autorización previa' : cat.reglas.filter(r => r.nivel <= nivel).map(r => r.nombre).join(' → ')}</b></div>
-        <div><div style={{ color: SLATE }}>Documento</div><b style={{ color: INK }}>{t.genera_oc ? 'Orden de compra formal' : 'Compra autorizada (sin OC)'}</b></div>
+        <div><div style={{ color: SLATE }}>Autorizan</div><b style={{ color: INK }}>{cadenaFirmas(cat.reglas, cat.firmantes, nivel)}</b></div>
+        <div><div style={{ color: SLATE }}>Documento</div><b style={{ color: INK }}>{t.genera_oc ? 'OC formal al proveedor' : 'Orden interna (CA)'}</b></div>
       </div>
       {reembolsoPosible && <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12, marginTop: 2 }}><input type="checkbox" checked={f.es_reembolso} onChange={e => set('es_reembolso', e.target.checked)} /> <b>Ya lo compré:</b> solicito reembolso directo contra factura o boleta (hasta {fmt(t1.monto_hasta)})</label>}
       {umbral > 0 && neto <= umbral && f.tipo_compra === 'unica' && aviso('#92400E', '#FEF3C7', `Imprevisto de mostrador bajo ${fmt(umbral)}: también puede ir por la caja chica de emergencia de la sucursal.`)}
@@ -688,19 +778,20 @@ function Editor({ id, cu, cat, umbral, def, sols, onClose, onSaved }) {
     {msg && <div style={{ marginTop: 10, fontSize: 12, color: msg.bad ? ROJO : VERDE }}>{msg.t}</div>}
     <div style={{ display: 'flex', gap: 8, marginTop: 12, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
       <Btn kind="sec" disabled={busy} onClick={() => guardar(false)}>{reqAdjuntos ? 'Guardar y adjuntar' : 'Guardar borrador'}</Btn>
-      {!(reqAdjuntos && !id) && <Btn disabled={busy} onClick={() => guardar(true)}>{busy ? 'Enviando…' : f.es_reembolso && reembolsoPosible ? 'Enviar reembolso' : 'Enviar a aprobación'}</Btn>}
+      {!(reqAdjuntos && !id) && <Btn disabled={busy} onClick={() => guardar(true)}>{busy ? 'Enviando…' : f.es_reembolso && reembolsoPosible ? 'Enviar reembolso' : 'Enviar a autorización'}</Btn>}
     </div>
   </div>
 }
 
 /* ═══ DETALLE + ACCIONES DE FLUJO ═════════════════════════════════════════ */
-function Detalle({ s, sols, cu, cat, can, pago, puedeFirmar, regla, provNom, sucNom, catNom, cecoNom, onClose, onEditar, onChanged }) {
+function Detalle({ s, sols, cu, cat, can, pago, puedeFirmar, puedeReemplazar, regla, provNom, sucNom, catNom, cecoNom, onClose, onEditar, onChanged }) {
   const [items, setItems] = useState([])
   const [evs, setEvs] = useState([])
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState(null)
-  const [accion, setAccion] = useState(null)       // 'rechazar' | 'emitir' | 'recibir' | 'cerrar' | 'anular'
+  const [accion, setAccion] = useState(null)       // 'rechazar' | 'reemplazo' | 'emitir' | 'recibir' | 'cerrar' | 'anular'
   const [txt, setTxt] = useState('')
+  const [motivo, setMotivo] = useState('')          // firma o recepción en reemplazo
   const [oc, setOc] = useState({ proveedor_id: s.proveedor_id || '', condicion: '', fecha: '', notas: '', q: '' })
   const [precios, setPrecios] = useState({})
   const [recib, setRecib] = useState({})
@@ -727,13 +818,19 @@ function Detalle({ s, sols, cu, cat, can, pago, puedeFirmar, regla, provNom, suc
     try {
       const r = await supabase.rpc(fn, args)
       if (r.error) throw r.error
-      const extra = r.data?.motivo === 'precio_final_supera_tramo' ? ' · El precio final superó el tramo aprobado: volvió a aprobación.' : ''
-      setMsg({ t: okTxt + extra }); setAccion(null); setTxt(''); toast.success(okTxt + extra)
+      const extra = r.data?.motivo === 'precio_final_supera_tramo' ? ' · El precio final superó el tramo: volvió a autorización.' : ''
+      setMsg({ t: okTxt + extra }); setAccion(null); setTxt(''); setMotivo(''); toast.success(okTxt + extra)
       await onChanged(); await cargarDet()
     } catch (e) { setMsg({ bad: true, t: errMsg(e) }); toast.error(errMsg(e)) } finally { setBusy(false) }
   }
 
   const esMia = s.solicitante_id === cu.id
+  const gestor = can('cop.gestionar')
+  const receptor = can('cop.recibir') || gestor
+  // Ciclo vigente de firmas: desde el último envío (si se rechazó y reenvió, parte de cero)
+  const iEnvio = evs.map(e => e.accion).lastIndexOf('enviar')
+  const evsCiclo = iEnvio >= 0 ? evs.slice(iEnvio) : evs
+  const firmasCiclo = evsCiclo.filter(e => e.accion === 'aprobar')
   const prov = cat.proveedores.find(p => p.id === (s.proveedor_id || oc.proveedor_id))
   const provFil = cat.proveedores.filter(p => p.id === oc.proveedor_id || (p.activo !== false && (!oc.q || `${p.nombre} ${p.rut || ''}`.toLowerCase().includes(oc.q.toLowerCase())))).slice(0, 80)
   const netoFinal = items.reduce((t, x) => t + Math.round(Number(x.cantidad) * Number(precios[x.id] ?? x.precio_unit)), 0)
@@ -884,7 +981,11 @@ function Detalle({ s, sols, cu, cat, can, pago, puedeFirmar, regla, provNom, suc
       titulo('Autorizaciones y trazabilidad')
       const filas = [['Solicitud creada', txt(s.solicitante_nombre), fHora(s.created_at), '']]
       evs.forEach(e => {
-        const etapa = e.accion === 'aprobar' ? `Autorización · ${regla(e.nivel)?.nombre || `nivel ${e.nivel}`}` : e.accion === 'emitir_oc' ? (interna ? 'Compra autorizada / orden interna' : 'Orden de compra emitida') : (ACCION_TXT[e.accion] || e.accion)
+        const mod = e.modalidad && e.modalidad !== 'titular' ? ` (${MODALIDAD_TXT[e.modalidad] || e.modalidad})` : ''
+        const etapa = e.accion === 'aprobar' ? `Autorización · firma ${e.nivel} · ${regla(e.nivel)?.nombre || ''}${mod}`
+          : e.accion === 'rechazar' ? `Rechazo · firma ${e.nivel}${mod}`
+          : e.accion === 'emitir_oc' ? (interna ? 'Compra registrada · orden interna' : 'Orden de compra emitida')
+          : `${accionTxt(e)}${mod}`
         filas.push([etapa, txt(e.usuario_nombre), fHora(e.created_at), txt(e.comentario, '')])
       })
       autoTable(d, {
@@ -894,21 +995,24 @@ function Detalle({ s, sols, cu, cat, can, pago, puedeFirmar, regla, provNom, suc
       })
       y = (d.lastAutoTable?.finalY ?? y + 10) + 7
 
-      // Firmas (uso físico: archivo y recepción)
-      need(30)
-      const caja = (x, w, t, n) => { d.setDrawColor(150, 158, 170); d.setLineWidth(0.25); d.line(x, y + 11, x + w, y + 11); d.setFont('helvetica', 'bold'); d.setFontSize(8.5); d.setTextColor(30, 30, 30); d.text(t, x, y + 16); d.setFont('helvetica', 'normal'); d.setTextColor(90, 98, 112); if (n) d.text(String(n), x, y + 20.5) }
-      const autoriz = evs.filter(e => e.accion === 'aprobar').map(e => e.usuario_nombre).filter((v, i, a) => a.indexOf(v) === i).join(' / ')
-      const gw = (W - 2 * M - 12) / 3
-      caja(M, gw, 'Solicita', s.solicitante_nombre)
-      caja(M + gw + 6, gw, 'Autoriza', autoriz || s.oc_emitida_por)
-      caja(M + 2 * (gw + 6), gw, 'Recibe conforme', 'Nombre, firma y fecha')
-      y += 28
+      // Firmas (uso físico: archivo y recepción): cada firma por separado, con nombre y fecha
+      need(32)
+      const caja = (x, w, t, n, f) => { d.setDrawColor(150, 158, 170); d.setLineWidth(0.25); d.line(x, y + 11, x + w, y + 11); d.setFont('helvetica', 'bold'); d.setFontSize(8.5); d.setTextColor(30, 30, 30); d.text(t, x, y + 16); d.setFont('helvetica', 'normal'); d.setTextColor(90, 98, 112); if (n) d.text(d.splitTextToSize(String(n), w)[0], x, y + 20.5); if (f) d.text(String(f), x, y + 24.5) }
+      const envio = evsCiclo.find(e => e.accion === 'enviar')
+      const recep = evs.filter(e => e.accion === 'recibir').slice(-1)[0]
+      const cajas = [['Solicita', s.solicitante_nombre, fFecha(envio?.created_at || s.created_at)]]
+      firmasCiclo.forEach(e => cajas.push([`Autoriza · firma ${e.nivel}`, `${e.usuario_nombre}${e.modalidad === 'reemplazo' ? ' (reemplazo)' : e.modalidad === 'suplente' ? ' (suplente)' : ''}`, fFecha(e.created_at)]))
+      if (!firmasCiclo.length) cajas.push(['Registra la compra', s.oc_emitida_por || 'Administración y Finanzas', s.oc_emitida_at ? fFecha(s.oc_emitida_at) : ''])
+      cajas.push(['Recibe conforme', recep ? `${recep.usuario_nombre}${recep.modalidad === 'reemplazo' ? ' (reemplazo)' : ''}` : 'Nombre, firma y fecha', recep ? fFecha(recep.created_at) : ''])
+      const gw = (W - 2 * M - 6 * (cajas.length - 1)) / cajas.length
+      cajas.forEach((c, i) => caja(M + i * (gw + 6), gw, c[0], c[1], c[2]))
+      y += 31
 
       // Nota legal (cabe hasta el pie de página)
       if (y + 12 > 287) { d.addPage(); y = 18 }
       d.setFont('helvetica', 'normal'); d.setFontSize(8); d.setTextColor(90, 98, 112)
       const nota = interna
-        ? `Documento de uso interno que respalda la compra autorizada según el Manual de Compras Internas PR-AF-002; no se envía al proveedor ni reemplaza la factura. La factura debe emitirse a nombre de Outlet de Puertas SpA e indicar el N° ${folio}; sobre $20.000 no se acepta boleta. Pago según calendario de Administración y Finanzas (viernes).`
+        ? `Documento de uso interno que respalda la compra registrada según el Manual de Compras Internas PR-AF-002; no se envía al proveedor ni reemplaza la factura. La factura debe emitirse a nombre de Outlet de Puertas SpA e indicar el N° ${folio}; sobre $20.000 no se acepta boleta. Pago según calendario de Administración y Finanzas (viernes).`
         : `La factura debe emitirse a nombre de Outlet de Puertas SpA e indicar el N° ${folio}. Sobre $20.000 no se acepta boleta. Pago según calendario de Administración y Finanzas (viernes). Emitida por ${txt(s.oc_emitida_por)} según el Manual de Compras Internas PR-AF-002.`
       d.text(d.splitTextToSize(nota, W - 2 * M), M, y)
 
@@ -930,7 +1034,7 @@ function Detalle({ s, sols, cu, cat, can, pago, puedeFirmar, regla, provNom, suc
     <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
       <div style={{ flex: 1, minWidth: 0 }}>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-          <b style={{ fontFamily: 'ui-monospace,monospace' }}>{s.id}</b><Estado e={s.estado} l={estadoTxt(s)} />
+          <b style={{ fontFamily: 'ui-monospace,monospace' }}>{s.id}</b><Estado e={s.estado} l={etiquetaDe(s)} />
           <span style={{ fontSize: 11, fontWeight: 700, color: s.tipo_compra === 'urgente' ? ROJO : NAVY, background: s.tipo_compra === 'urgente' ? '#FEF3F2' : '#E8EBF3', padding: '2px 8px', borderRadius: 999 }}>{TIPOS_COMPRA[s.tipo_compra]?.l}{s.es_reembolso ? ' · reembolso' : ''}</span>
           {s.oc_numero && <b style={{ fontFamily: 'ui-monospace,monospace', color: C2 }}>{s.oc_numero}</b>}
           {s.urgencia !== 'normal' && <span style={{ fontSize: 11, fontWeight: 700, color: URG[s.urgencia]?.c }}>● {URG[s.urgencia]?.l}</span>}
@@ -940,6 +1044,8 @@ function Detalle({ s, sols, cu, cat, can, pago, puedeFirmar, regla, provNom, suc
       <button onClick={onClose} style={{ border: 'none', background: 'none', fontSize: 18, cursor: 'pointer', color: '#6E6E73' }}>×</button>
     </div>
 
+    <AvisoTurno s={s} cu={cu} puedeReemplazar={puedeReemplazar} reemplazoRecepcion={s.estado === 'OC emitida' && !esMia && receptor} />
+
     <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr auto 1fr', gap: '4px 10px', fontSize: 12, marginTop: 10 }}>
       <span style={{ color: '#6E6E73' }}>Solicitante</span><span>{s.solicitante_nombre}</span>
       <span style={{ color: '#6E6E73' }}>Creada</span><span>{fFecha(s.created_at)} ({edadDias} d)</span>
@@ -948,8 +1054,8 @@ function Detalle({ s, sols, cu, cat, can, pago, puedeFirmar, regla, provNom, suc
       <span style={{ color: '#6E6E73' }}>Sucursal</span><span>{sucNom[s.sucursal_id]}</span>
       <span style={{ color: '#6E6E73' }}>C. costo</span><span>{s.centro_costo_codigo} {cecoNom[s.centro_costo_codigo] || ''}</span>
       <span style={{ color: '#6E6E73' }}>Requerida</span><span>{fFecha(s.fecha_requerida)}</span>
-      <span style={{ color: '#6E6E73' }}>Firmas</span><span>{s.nivel_requerido ? `${s.nivel_aprobado} de ${s.nivel_requerido}` : 'No requiere'}</span>
-      <span style={{ color: '#6E6E73' }}>Tramo</span><span style={{ gridColumn: 'span 3' }}>{tramo ? `${tramo.etiqueta} · ${tramo.cotizaciones} cotización(es) · ${tramo.genera_oc ? 'OC formal' : 'compra autorizada sin OC'}` : '—'}</span>
+      <span style={{ color: '#6E6E73' }}>Firmas</span><span>{s.nivel_requerido ? `${s.nivel_aprobado} de ${s.nivel_requerido}` : s.estado === 'Borrador' ? 'Se definen al enviar' : 'No requiere'}</span>
+      <span style={{ color: '#6E6E73' }}>Tramo</span><span style={{ gridColumn: 'span 3' }}>{tramo ? `${fmt(s.total_neto)} neto · ${tramo.cotizaciones} cotización(es) · ${tramo.genera_oc ? 'OC formal' : 'orden interna (CA)'}` : '—'}</span>
       {s.motivo_urgencia && <><span style={{ color: ROJO }}>Urgencia</span><span style={{ gridColumn: 'span 3', color: ROJO }}>{s.motivo_urgencia}</span></>}
       <span style={{ color: '#6E6E73' }}>Proveedor</span><span style={{ gridColumn: 'span 3' }}>{provNom[s.proveedor_id] || (s.proveedor_sugerido ? `Sugerido: ${s.proveedor_sugerido}` : '—')}</span>
       {s.justificacion && <><span style={{ color: '#6E6E73' }}>Justificación</span><span style={{ gridColumn: 'span 3' }}>{s.justificacion}</span></>}
@@ -961,6 +1067,8 @@ function Detalle({ s, sols, cu, cat, can, pago, puedeFirmar, regla, provNom, suc
         {pago && <> · total {fmt(pago.monto_total)} · {pago.movimiento_id || pago.conciliado_at ? <b style={{ color: '#1E7A44' }}>Pagada{pago.conciliado_at ? ` (conciliada ${fFecha(pago.conciliado_at)})` : ''}</b> : <b style={{ color: pago.fecha_vencimiento && pago.fecha_vencimiento < hoy() ? '#B42318' : '#B25E09' }}>Por pagar{pago.fecha_vencimiento ? ` · vence ${fFecha(pago.fecha_vencimiento)}` : ''}</b>}</>}
       </span></>}
     </div>
+
+    <PasoAPaso s={s} evs={evs} evsCiclo={evsCiclo} firmasCiclo={firmasCiclo} cat={cat} regla={regla} provNom={provNom} />
 
     {ev && <div style={{ marginTop: 10, padding: 8, background: '#FEF3F2', borderRadius: 6, fontSize: 12, color: '#912018' }}>Rechazada por {ev.usuario_nombre}: {ev.comentario}</div>}
 
@@ -1002,28 +1110,39 @@ function Detalle({ s, sols, cu, cat, can, pago, puedeFirmar, regla, provNom, suc
 
     {/* ── Acciones según estado y atribuciones ── */}
     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 12 }}>
-      {s.estado === 'Borrador' && (esMia || can('cop.gestionar')) && <>
+      {s.estado === 'Borrador' && (esMia || gestor) && <>
         <Btn kind="sec" onClick={onEditar}>Editar</Btn>
-        <Btn disabled={busy} onClick={() => rpc('fn_cop_enviar', { p_id: s.id }, 'Enviada a aprobación')}>Enviar a aprobación</Btn>
+        <Btn disabled={busy} onClick={() => rpc('fn_cop_enviar', { p_id: s.id }, 'Enviada a autorización')}>Enviar a autorización</Btn>
       </>}
       {puedeFirmar && <>
-        <Btn kind="ok" disabled={busy} onClick={() => rpc('fn_cop_aprobar', { p_id: s.id, p_aprobar: true, p_comentario: txt || null }, 'Aprobada')}>Aprobar · {regla(s.nivel_aprobado + 1)?.nombre}</Btn>
+        <Btn kind="ok" disabled={busy} onClick={() => rpc('fn_cop_aprobar', { p_id: s.id, p_aprobar: true, p_comentario: txt || null }, 'Firma registrada')}>Autorizar · firma {s.nivel_aprobado + 1} de {s.nivel_requerido}</Btn>
         <Btn kind="bad" disabled={busy} onClick={() => setAccion('rechazar')}>Rechazar</Btn>
       </>}
-      {s.estado === 'Rechazada' && (esMia || can('cop.gestionar')) && <Btn kind="sec" disabled={busy} onClick={() => rpc('fn_cop_reabrir', { p_id: s.id }, 'Reabierta como borrador')}>Corregir y reenviar</Btn>}
-      {s.estado === 'Aprobada' && can('cop.gestionar') && !s.es_reembolso && <Btn onClick={() => setAccion('emitir')}>{tramo?.genera_oc ? 'Emitir OC' : 'Autorizar compra'}</Btn>}
-      {s.estado === 'Aprobada' && can('cop.gestionar') && s.es_reembolso && <Btn onClick={() => { setAccion('cerrar'); setTipoDoc('boleta'); setFacts([]) }}>Cerrar reembolso</Btn>}
-      {s.oc_numero && <Btn kind="sec" disabled={generando} onClick={pdfOC}>{generando ? 'Generando PDF…' : esCA(s) ? 'PDF orden de compra interna' : 'PDF orden de compra'}</Btn>}
-      {s.estado === 'OC emitida' && (esMia || can('cop.recibir') || can('cop.gestionar')) && <Btn kind="ok" onClick={() => setAccion('recibir')}>Registrar recepción</Btn>}
-      {['Recibida', 'Recibida con obs.'].includes(s.estado) && can('cop.gestionar') && <Btn onClick={() => { setAccion('cerrar'); setTipoDoc('factura'); buscarFacturas() }}>Cerrar con factura</Btn>}
-      {!['Cerrada', 'Anulada'].includes(s.estado) && (can('cop.gestionar') || (esMia && ['Borrador', 'Pend. aprobación', 'Rechazada', 'Aprobada'].includes(s.estado))) &&
+      {puedeReemplazar && <Btn kind="sec" disabled={busy} onClick={() => { setAccion('reemplazo'); setMotivo('') }}>Firmar en reemplazo</Btn>}
+      {s.estado === 'Rechazada' && (esMia || gestor) && <Btn kind="sec" disabled={busy} onClick={() => rpc('fn_cop_reabrir', { p_id: s.id }, 'Reabierta como borrador')}>Corregir y reenviar</Btn>}
+      {s.estado === 'Aprobada' && gestor && !s.es_reembolso && <Btn onClick={() => setAccion('emitir')}>{tramo?.genera_oc ? 'Emitir OC' : 'Registrar compra'}</Btn>}
+      {s.estado === 'Aprobada' && gestor && s.es_reembolso && <Btn onClick={() => { setAccion('cerrar'); setTipoDoc('boleta'); setFacts([]) }}>Cerrar reembolso</Btn>}
+      {s.oc_numero && <Btn kind="sec" disabled={generando} onClick={pdfOC}>{generando ? 'Generando PDF…' : esCA(s) ? 'PDF orden interna' : 'PDF orden de compra'}</Btn>}
+      {s.estado === 'OC emitida' && esMia && <Btn kind="ok" onClick={() => { setAccion('recibir'); setMotivo('') }}>Confirmar recepción</Btn>}
+      {s.estado === 'OC emitida' && !esMia && receptor && <Btn kind="sec" onClick={() => { setAccion('recibir'); setMotivo('') }}>Registrar en reemplazo</Btn>}
+      {['Recibida', 'Recibida con obs.'].includes(s.estado) && gestor && <Btn onClick={() => { setAccion('cerrar'); setTipoDoc('factura'); buscarFacturas() }}>Cerrar con factura</Btn>}
+      {!['Cerrada', 'Anulada'].includes(s.estado) && (gestor || (esMia && ['Borrador', 'Pend. aprobación', 'Rechazada', 'Aprobada'].includes(s.estado))) &&
         <Btn kind="bad" onClick={() => setAccion('anular')}>Anular</Btn>}
     </div>
-    {puedeFirmar && !accion && <input style={{ ...st.input, marginTop: 6 }} placeholder="Comentario de aprobación (opcional)" value={txt} onChange={e => setTxt(e.target.value)} />}
+    {puedeFirmar && !accion && <input style={{ ...st.input, marginTop: 6 }} placeholder="Comentario de la firma (opcional)" value={txt} onChange={e => setTxt(e.target.value)} />}
 
     {accion === 'rechazar' && <Caja titulo="Motivo del rechazo" onCancel={() => setAccion(null)}>
       <textarea style={{ ...st.input, minHeight: 50 }} value={txt} onChange={e => setTxt(e.target.value)} placeholder="El solicitante lo verá y podrá corregir" />
       <Btn kind="bad" disabled={busy || !txt.trim()} onClick={() => rpc('fn_cop_aprobar', { p_id: s.id, p_aprobar: false, p_comentario: txt }, 'Rechazada')}>Confirmar rechazo</Btn>
+    </Caja>}
+
+    {accion === 'reemplazo' && <Caja titulo={`Firmar en reemplazo · firma ${s.nivel_aprobado + 1} de ${s.nivel_requerido}`} onCancel={() => setAccion(null)}>
+      <div style={{ fontSize: 12, color: SLATE }}>Esta firma le corresponde a <b style={{ color: INK }}>{leTocaA(s) || 'otra persona'}</b>. Firmar en su reemplazo queda marcado en la bitácora y en el PDF, con el motivo.</div>
+      <textarea style={{ ...st.input, minHeight: 50 }} value={motivo} onChange={e => setMotivo(e.target.value)} placeholder="Motivo del reemplazo (obligatorio). Ej: vacaciones, licencia, urgencia operativa" />
+      <div style={{ display: 'flex', gap: 6 }}>
+        <Btn kind="ok" disabled={busy || !motivo.trim()} onClick={() => rpc('fn_cop_aprobar', { p_id: s.id, p_aprobar: true, p_comentario: motivo.trim(), p_reemplazo: true }, 'Firma en reemplazo registrada')}>Autorizar en reemplazo</Btn>
+        <Btn kind="bad" disabled={busy || !motivo.trim()} onClick={() => rpc('fn_cop_aprobar', { p_id: s.id, p_aprobar: false, p_comentario: motivo.trim(), p_reemplazo: true }, 'Rechazada')}>Rechazar en reemplazo</Btn>
+      </div>
     </Caja>}
 
     {accion === 'anular' && <Caja titulo="Motivo de anulación" onCancel={() => setAccion(null)}>
@@ -1032,8 +1151,8 @@ function Detalle({ s, sols, cu, cat, can, pago, puedeFirmar, regla, provNom, suc
       <Btn kind="bad" disabled={busy || !txt.trim()} onClick={() => rpc('fn_cop_anular', { p_id: s.id, p_motivo: txt }, 'Anulada')}>Confirmar anulación</Btn>
     </Caja>}
 
-    {accion === 'emitir' && <Caja titulo={tramoFinal?.genera_oc ? 'Emitir orden de compra' : 'Autorizar compra con el proveedor'} onCancel={() => setAccion(null)}>
-      <div style={{ fontSize: 11.5, color: SLATE }}>{tramoFinal?.genera_oc ? 'Sobre $300.000: OC formal con detalle de ítem, cantidad, precio, plazo y forma de pago (manual 4.2).' : 'Hasta $300.000 no se emite OC: se registra la compra autorizada y se paga contra factura.'}{s.tipo_compra !== 'urgente' && cotReq > 0 ? ` Cotizaciones: ${cots.length}/${tramoFinal?.cotizaciones || cotReq}.` : ''}{s.tipo_compra === 'servicio_recurrente' ? ' Requiere contrato adjunto.' : ''}</div>
+    {accion === 'emitir' && <Caja titulo={tramoFinal?.genera_oc ? 'Emitir orden de compra' : 'Registrar la compra con el proveedor'} onCancel={() => setAccion(null)}>
+      <div style={{ fontSize: 11.5, color: SLATE }}>{tramoFinal?.genera_oc ? 'Sobre $300.000: OC formal con detalle de ítem, cantidad, precio, plazo y forma de pago (manual 4.2).' : 'Hasta $300.000 no se emite OC formal: se registra la compra con orden interna (CA) y se paga contra factura.'}{s.tipo_compra !== 'urgente' && cotReq > 0 ? ` Cotizaciones: ${cots.length}/${tramoFinal?.cotizaciones || cotReq}.` : ''}{s.tipo_compra === 'servicio_recurrente' ? ' Requiere contrato adjunto.' : ''}</div>
       <input style={st.input} placeholder="Buscar proveedor por nombre o RUT" value={oc.q} onChange={e => setOc(p => ({ ...p, q: e.target.value }))} />
       <select style={st.input} size={6} value={oc.proveedor_id} onChange={e => setOc(p => ({ ...p, proveedor_id: e.target.value }))}>
         {provFil.map(p => <option key={p.id} value={p.id}>{p.nombre}{p.rut ? ` · ${p.rut}` : ''}</option>)}
@@ -1051,24 +1170,28 @@ function Detalle({ s, sols, cu, cat, can, pago, puedeFirmar, regla, provNom, suc
         <span>{x.descripcion} · {fN(x.cantidad)} {x.unidad}</span>
         <input type="number" min="0" style={st.input} value={precios[x.id] ?? x.precio_unit} onChange={e => setPrecios(p => ({ ...p, [x.id]: e.target.value }))} />
       </div>)}
-      <div style={{ fontSize: 12 }}>Neto final: <b>{fmt(netoFinal)}</b>{netoFinal > Number(s.total_neto) && <span style={{ color: '#B25E09' }}> (+{fmt(netoFinal - s.total_neto)} vs aprobado; si cruza de tramo vuelve a aprobación)</span>}</div>
+      <div style={{ fontSize: 12 }}>Neto final: <b>{fmt(netoFinal)}</b>{netoFinal > Number(s.total_neto) && <span style={{ color: '#B25E09' }}> (+{fmt(netoFinal - s.total_neto)} vs lo autorizado; si exige otra firma, vuelve a autorización)</span>}</div>
       <textarea style={{ ...st.input, minHeight: 40 }} placeholder="Notas para el proveedor (opcional)" value={oc.notas} onChange={e => setOc(p => ({ ...p, notas: e.target.value }))} />
       <Btn disabled={busy || !oc.proveedor_id} onClick={() => rpc('fn_cop_emitir_oc', {
         p_id: s.id, p_proveedor_id: oc.proveedor_id, p_condicion: oc.condicion || cat.proveedores.find(p => p.id === oc.proveedor_id)?.condicion_pago || null,
         p_fecha_entrega: oc.fecha || null, p_notas: oc.notas || null,
         p_items: Object.keys(precios).length ? items.map(x => ({ id: x.id, precio_unit: Number(precios[x.id] ?? x.precio_unit) || 0 })) : null,
-      }, tramoFinal?.genera_oc ? 'OC emitida' : 'Compra autorizada')}>{tramoFinal?.genera_oc ? 'Emitir OC' : 'Autorizar compra'}</Btn>
+      }, tramoFinal?.genera_oc ? 'OC emitida' : 'Compra registrada')}>{tramoFinal?.genera_oc ? 'Emitir OC' : 'Registrar compra'}</Btn>
     </Caja>}
 
-    {accion === 'recibir' && <Caja titulo={s.tipo === 'servicio' ? 'Recepción conforme del servicio' : 'Recepción de bienes'} onCancel={() => setAccion(null)}>
+    {accion === 'recibir' && <Caja titulo={`${s.tipo === 'servicio' ? 'Recepción del servicio' : 'Recepción de bienes'}${esMia ? '' : ` · en reemplazo de ${s.solicitante_nombre}`}`} onCancel={() => setAccion(null)}>
+      {!esMia && <>
+        <div style={{ fontSize: 12, color: SLATE }}>La recepción la confirma quien pidió. Registrarla en su reemplazo queda marcado en la bitácora, con el motivo, y se le avisa.</div>
+        <textarea style={{ ...st.input, minHeight: 44 }} value={motivo} onChange={e => setMotivo(e.target.value)} placeholder="Motivo del reemplazo (obligatorio). Ej: recepción en bodega central, licencia" />
+      </>}
       {items.map(x => <div key={x.id} style={{ display: 'grid', gridTemplateColumns: '1fr 90px', gap: 6, alignItems: 'center', fontSize: 12 }}>
         <span>{x.descripcion} · pedido {fN(x.cantidad)} {x.unidad}</span>
         <input type="number" min="0" style={st.input} value={recib[x.id] ?? x.cantidad} onChange={e => setRecib(p => ({ ...p, [x.id]: e.target.value }))} />
       </div>)}
       <textarea style={{ ...st.input, minHeight: 44 }} placeholder="Observaciones (obligatorio si no está conforme)" value={txt} onChange={e => setTxt(e.target.value)} />
       <div style={{ display: 'flex', gap: 6 }}>
-        <Btn kind="ok" disabled={busy} onClick={() => rpc('fn_cop_recibir', { p_id: s.id, p_conforme: true, p_obs: txt || null, p_items: items.map(x => ({ id: x.id, cantidad_recibida: Number(recib[x.id] ?? x.cantidad) })) }, 'Recepción conforme registrada')}>Conforme</Btn>
-        <Btn kind="bad" disabled={busy || !txt.trim()} onClick={() => rpc('fn_cop_recibir', { p_id: s.id, p_conforme: false, p_obs: txt, p_items: items.map(x => ({ id: x.id, cantidad_recibida: Number(recib[x.id] ?? x.cantidad) })) }, 'Recepción con observaciones registrada')}>Con observaciones</Btn>
+        <Btn kind="ok" disabled={busy || (!esMia && !motivo.trim())} onClick={() => rpc('fn_cop_recibir', { p_id: s.id, p_conforme: true, p_obs: txt || null, p_items: items.map(x => ({ id: x.id, cantidad_recibida: Number(recib[x.id] ?? x.cantidad) })), ...(esMia ? {} : { p_reemplazo: true, p_motivo: motivo.trim() }) }, 'Recepción conforme registrada')}>Conforme</Btn>
+        <Btn kind="bad" disabled={busy || !txt.trim() || (!esMia && !motivo.trim())} onClick={() => rpc('fn_cop_recibir', { p_id: s.id, p_conforme: false, p_obs: txt, p_items: items.map(x => ({ id: x.id, cantidad_recibida: Number(recib[x.id] ?? x.cantidad) })), ...(esMia ? {} : { p_reemplazo: true, p_motivo: motivo.trim() }) }, 'Recepción con observaciones registrada')}>Con observaciones</Btn>
       </div>
     </Caja>}
 
@@ -1096,16 +1219,109 @@ function Detalle({ s, sols, cu, cat, can, pago, puedeFirmar, regla, provNom, suc
 
     {msg && <div style={{ marginTop: 10, fontSize: 12, fontWeight: 600, color: msg.bad ? '#B42318' : '#1E7A44' }}>{msg.t}</div>}
 
-    <Adjuntos s={s} cu={cu} gestor={can('cop.gestionar')} onLista={setAdjs} sugerido={accion === 'recibir' ? (s.tipo === 'servicio' ? 'acta' : 'guia') : accion === 'cerrar' ? (s.tipo_compra === 'urgente' && !cots.length ? 'cotizacion' : 'factura') : s.estado === 'Borrador' ? (s.tipo_compra === 'servicio_recurrente' && !adjs.some(a => a.tipo === 'contrato') ? 'contrato' : 'cotizacion') : 'otro'} />
+    <Adjuntos s={s} cu={cu} gestor={gestor} onLista={setAdjs} sugerido={accion === 'recibir' ? (s.tipo === 'servicio' ? 'acta' : 'guia') : accion === 'cerrar' ? (s.tipo_compra === 'urgente' && !cots.length ? 'cotizacion' : 'factura') : s.estado === 'Borrador' ? (s.tipo_compra === 'servicio_recurrente' && !adjs.some(a => a.tipo === 'contrato') ? 'contrato' : 'cotizacion') : 'otro'} />
 
     <div style={{ marginTop: 16, fontSize: 12, fontWeight: 700, color: '#344054' }}>Bitácora</div>
     <div style={{ marginTop: 6, borderLeft: `2px solid ${C1}33`, paddingLeft: 10 }}>
       <div style={{ fontSize: 12, marginBottom: 6 }}><span style={{ color: '#6E6E73' }}>{fFechaHora(s.created_at)}</span> · {s.solicitante_nombre} creó la solicitud</div>
       {evs.map(e => <div key={e.id} style={{ fontSize: 12, marginBottom: 6 }}>
-        <span style={{ color: '#6E6E73' }}>{fFechaHora(e.created_at)}</span> · <b>{e.usuario_nombre}</b> {ACCION_TXT[e.accion] || e.accion}{e.nivel ? ` (nivel ${e.nivel})` : ''} → <Estado e={e.estado_hasta} />
+        <span style={{ color: '#6E6E73' }}>{fFechaHora(e.created_at)}</span> · <b>{e.usuario_nombre}</b> {accionTxt(e)}
+        {['aprobar', 'rechazar'].includes(e.accion) && e.nivel ? ` · firma ${e.nivel}${regla(e.nivel)?.nombre ? ` (${regla(e.nivel).nombre})` : ''}` : ''}
+        {e.modalidad && e.modalidad !== 'titular' && <b style={{ color: AMBAR }}> · {MODALIDAD_TXT[e.modalidad] || e.modalidad}</b>} → <Estado e={e.estado_hasta} l={estadoCorto(e.estado_hasta, esCA(s))} />
         {e.comentario && <div style={{ color: '#475467', marginTop: 2 }}>{e.comentario}</div>}
       </div>)}
     </div>
+  </div>
+}
+
+
+/* Aviso de turno: a quién le toca, qué acción y desde cuándo (lo calcula la BD en cop_turno) */
+function AvisoTurno({ s, cu, puedeReemplazar, reemplazoRecepcion }) {
+  if (!s.cop_turno) return null
+  const t = turno(s)
+  const caja = (c, bg) => ({ marginTop: 10, padding: '9px 12px', borderRadius: 6, background: bg, borderLeft: `4px solid ${c}`, fontSize: 12.5, color: INK, display: 'grid', gap: 3 })
+  if (t.paso === 'fin') {
+    if (s.estado === 'Cerrada') return <div style={caja(VERDE, '#ECFDF3')}><div><b style={{ color: VERDE }}>Cerrada: lista.</b>{s.fecha_pago_programada ? ` Pago programado el viernes ${fFecha(s.fecha_pago_programada)}.` : ''}</div></div>
+    if (s.estado === 'Anulada') return <div style={caja('#98A2B3', '#F9FAFB')}><div><b style={{ color: '#475467' }}>Anulada.</b> No sigue el flujo.</div></div>
+    return null
+  }
+  const mio = esMiTurno(s, cu.id)
+  const d = t.dias
+  const col = d > 7 ? ROJO : d > 2 ? AMBAR : NAVY
+  const bg = d > 7 ? '#FEF3F2' : d > 2 ? '#FEF3C7' : '#E8EBF3'
+  return <div style={caja(col, bg)}>
+    <div><b style={{ color: col }}>{mio ? 'Te toca a ti' : `Le toca a ${leTocaA(s) || 'nadie asignado'}`}</b> · {t.accion}</div>
+    <div style={{ fontSize: 11.5, color: SLATE }}>Esperando desde el {fDia(t.desde)}{d != null ? ` (${d} ${d === 1 ? 'día' : 'días'})` : ''}</div>
+    {!mio && puedeReemplazar && <div style={{ fontSize: 11.5, color: SLATE }}>Puedes firmar en su reemplazo, indicando el motivo.</div>}
+    {!mio && reemplazoRecepcion && <div style={{ fontSize: 11.5, color: SLATE }}>Puedes registrarla en su reemplazo, indicando el motivo.</div>}
+    {t.paso === 'autorizacion' && !(t.responsables || []).length && <div style={{ fontSize: 11.5, color: ROJO, fontWeight: 700 }}>No hay quién pueda dar esta firma: revisa titulares y suplentes en Configuración.</div>}
+  </div>
+}
+
+/* Paso a paso de la solicitud: 5 pasos con quién y cuándo, y los hitos Autorizada / Cerrada */
+const PASO_COLOR = {
+  ok: { bg: '#ECFDF3', bd: VERDE, fg: VERDE, ic: '✓' },
+  actual: { bg: '#FEF3C7', bd: AMBAR, fg: '#92400E' },
+  rechazada: { bg: '#FEF3F2', bd: ROJO, fg: ROJO, ic: '✕' },
+  na: { bg: '#F9FAFB', bd: '#D0D5DD', fg: '#98A2B3', ic: '–' },
+  pendiente: { bg: '#fff', bd: '#D0D5DD', fg: '#98A2B3' },
+}
+function PasoAPaso({ s, evs, evsCiclo, firmasCiclo, cat, regla, provNom }) {
+  const t = turno(s), est = s.estado, quien = leTocaA(s)
+  const ult = acc => [...evs].reverse().find(e => e.accion === acc)
+  const env = evsCiclo.find(e => e.accion === 'enviar')
+  const rech = est === 'Rechazada' ? ult('rechazar') : null
+  const recEv = ult('recibir'), cierreEv = ult('cerrar')
+  const postAut = ['Aprobada', 'OC emitida', 'Recibida', 'Recibida con obs.', 'Cerrada'].includes(est)
+  const nivelReq = est === 'Borrador' ? Math.max(0, ...(cat.reglas || []).filter(r => r.activo && Number(s.total_neto) > Number(r.monto_desde)).map(r => r.nivel)) : Number(s.nivel_requerido || 0)
+  const enCierre = ['Recibida', 'Recibida con obs.'].includes(est) || (est === 'Aprobada' && s.es_reembolso)
+
+  const firmas = []
+  if (nivelReq === 0) firmas.push(`No requiere firma (hasta ${fmt(regla(1)?.monto_desde ?? 20000)})`)
+  for (let n = 1; n <= nivelReq; n++) {
+    const e = firmasCiclo.find(x => x.nivel === n), r = regla(n)
+    if (e && est !== 'Borrador') firmas.push({ ok: true, txt: `Firma ${n} · ${r?.nombre || ''}: ${e.usuario_nombre} · ${fDia(e.created_at)}${e.modalidad && e.modalidad !== 'titular' ? ` (${MODALIDAD_TXT[e.modalidad] || e.modalidad})` : ''}` })
+    else if (est === 'Pend. aprobación' && Number(s.nivel_aprobado) + 1 === n) firmas.push({ cur: true, txt: `Firma ${n} · ${r?.nombre || ''}: le toca a ${quien || '—'}` })
+    else firmas.push(`Firma ${n} · ${r?.nombre || ''}: ${titularesTxt(cat.firmantes, r) || '—'}`)
+  }
+  const pasos = [
+    { k: 'solicitud', t: 'Solicitud', st: ['Borrador', 'Rechazada'].includes(est) ? 'actual' : 'ok',
+      lineas: est === 'Borrador' ? [`Borrador de ${s.solicitante_nombre}: falta enviar a autorización`]
+        : est === 'Rechazada' ? [{ cur: true, txt: `Rechazada${rech ? ` por ${rech.usuario_nombre} el ${fDia(rech.created_at)}` : ''}: ${s.solicitante_nombre} debe corregir y reenviar` }]
+        : [`Enviada por ${s.solicitante_nombre}${env ? ` el ${fDia(env.created_at)}` : ''}`] },
+    { k: 'autorizacion', t: 'Autorización', st: est === 'Pend. aprobación' ? 'actual' : est === 'Rechazada' ? 'rechazada' : postAut ? 'ok' : 'pendiente',
+      lineas: firmas, hito: postAut ? 'Autorizada: ya se puede comprar' : null },
+    { k: 'compra', t: 'Compra', st: s.es_reembolso ? (postAut ? 'na' : 'pendiente') : s.oc_numero ? 'ok' : est === 'Aprobada' ? 'actual' : 'pendiente',
+      lineas: s.es_reembolso ? ['Reembolso directo: ya compró quien pidió']
+        : s.oc_numero ? [`${s.oc_numero} · ${provNom[s.proveedor_id] || '—'}`, `Registrada por ${s.oc_emitida_por || '—'} el ${fDia(s.oc_emitida_at)}`]
+        : est === 'Aprobada' ? [{ cur: true, txt: `Le toca a ${quien || 'Finanzas'}: ${t.accion || 'registrar la compra'}` }]
+        : [`Finanzas ${tramoDe(s.total_neto, cat.tramos)?.genera_oc ? 'emite la OC formal' : 'registra la compra (orden interna CA)'}`] },
+    { k: 'recepcion', t: 'Recepción', st: s.es_reembolso ? (postAut ? 'na' : 'pendiente') : s.recepcion_fecha ? 'ok' : est === 'OC emitida' ? 'actual' : 'pendiente',
+      lineas: s.es_reembolso ? ['Reembolso directo: no requiere recepción']
+        : s.recepcion_fecha ? [`${s.recepcion_por} · ${fFecha(s.recepcion_fecha)} · ${s.recepcion_conforme ? 'conforme' : 'con observaciones'}${recEv?.modalidad === 'reemplazo' ? ' (en reemplazo)' : ''}`]
+        : est === 'OC emitida' ? [{ cur: true, txt: `Le toca a ${s.solicitante_nombre}: confirmar que llegó${s.fecha_entrega_comprometida ? ` (entrega comprometida ${fFecha(s.fecha_entrega_comprometida)})` : ''}` }]
+        : [`${s.solicitante_nombre} confirma cuando llegue`] },
+    { k: 'cierre', t: 'Cierre', st: est === 'Cerrada' ? 'ok' : enCierre ? 'actual' : 'pendiente',
+      lineas: est === 'Cerrada' ? [`${DOCS[s.documento_tipo] || 'Factura'} ${s.factura_folio || ''}${cierreEv ? ` · ${cierreEv.usuario_nombre} el ${fDia(cierreEv.created_at)}` : ''}`, s.fecha_pago_programada ? `Pago programado el viernes ${fFecha(s.fecha_pago_programada)}` : null].filter(Boolean)
+        : enCierre ? [{ cur: true, txt: `Le toca a ${quien || 'Finanzas'}: ${t.accion || 'cerrar con factura'}` }]
+        : ['Finanzas asocia la factura; el pago queda para el viernes'],
+      hito: est === 'Cerrada' ? 'Cerrada: lista' : null },
+  ]
+  return <div style={{ marginTop: 12, border: `1px solid ${BORDE}`, borderRadius: 8, padding: '10px 12px' }}>
+    <div style={st.seccion}>Paso a paso</div>
+    {pasos.map((p, i) => { const c = PASO_COLOR[p.st]
+      return <div key={p.k} style={{ display: 'grid', gridTemplateColumns: '22px 1fr', gap: 8 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+          <div style={{ width: 20, height: 20, borderRadius: 999, background: c.bg, border: `2px solid ${c.bd}`, color: c.fg, fontSize: 10.5, fontWeight: 800, display: 'flex', alignItems: 'center', justifyContent: 'center', boxSizing: 'border-box' }}>{c.ic || i + 1}</div>
+          {i < pasos.length - 1 && <div style={{ flex: 1, width: 2, minHeight: 8, background: p.st === 'ok' ? '#A6F4C5' : BORDE, margin: '2px 0' }} />}
+        </div>
+        <div style={{ paddingBottom: i < pasos.length - 1 ? 8 : 0 }}>
+          <div style={{ fontSize: 12.5, fontWeight: 700, color: p.st === 'actual' ? '#92400E' : p.st === 'rechazada' ? ROJO : p.st === 'ok' ? INK : SLATE }}>{p.t}{p.st === 'actual' ? ' · en curso' : p.st === 'na' ? ' · no aplica' : ''}</div>
+          {p.lineas.map((l, j) => { const o = typeof l === 'string' ? { txt: l } : l
+            return <div key={j} style={{ fontSize: 12, color: o.ok ? VERDE : o.cur ? '#92400E' : '#475467', fontWeight: o.cur ? 700 : 400, lineHeight: 1.45 }}>{o.ok ? '✓ ' : o.cur ? '● ' : ''}{o.txt}</div> })}
+          {p.hito && <div style={{ display: 'inline-block', marginTop: 3, fontSize: 11, fontWeight: 700, color: VERDE, background: '#ECFDF3', padding: '1px 8px', borderRadius: 999 }}>✓ {p.hito}</div>}
+        </div>
+      </div> })}
   </div>
 }
 
@@ -1124,7 +1340,7 @@ function Panel({ sols, pagos, adjCnt, tramos, catNom, cecoNom, sucNom, provNom }
   const comprometidas = sols.filter(s => s.oc_numero && s.estado !== 'Anulada' && enRango(s.oc_emitida_at))
   const tot = comprometidas.reduce((t, s) => t + Number(s.total_neto || 0), 0)
   const pend = sols.filter(s => s.estado === 'Pend. aprobación')
-  const pendViejas = pend.filter(s => diasEntre(s.updated_at || s.created_at, new Date().toISOString()) >= 2).length
+  const pendViejas = pend.filter(s => (s.cop_turno?.dias ?? diasEntre(s.updated_at || s.created_at, new Date().toISOString())) > 2).length
   const sinCerrar = sols.filter(s => ['Recibida', 'Recibida con obs.'].includes(s.estado))
   const oc = sols.filter(s => s.estado === 'OC emitida')
   const atrasadas = oc.filter(s => s.fecha_entrega_comprometida && s.fecha_entrega_comprometida < hoy()).length
@@ -1190,8 +1406,8 @@ function Panel({ sols, pagos, adjCnt, tramos, catNom, cecoNom, sucNom, provNom }
     <div>
       <div style={st.seccion}>Operación</div>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(170px,1fr))', gap: 10 }}>
-        <Kpi v={fmt(tot)} l="Gasto comprometido" d={`${comprometidas.length} compras autorizadas en el período`} />
-        <Kpi v={pend.length} l="Pendientes de aprobación" d={`${pendViejas} con más de 2 días`} warn={pendViejas > 0} />
+        <Kpi v={fmt(tot)} l="Gasto comprometido" d={`${comprometidas.length} compras registradas en el período`} />
+        <Kpi v={pend.length} l="Por autorizar" d={`${pendViejas} con más de 2 días`} warn={pendViejas > 0} />
         <Kpi v={oc.length} l="Compras en curso" d={`${atrasadas} con entrega atrasada`} c={atrasadas ? ROJO : NAVY} />
         <Kpi v={sinCerrar.length} l="Recibidas sin documento" d="por cerrar" warn={sinCerrar.length > 0} />
         <Kpi v={reemb} l="Reembolsos directos" d="hasta $20.000, revisión posterior (C-02)" />
@@ -1250,8 +1466,8 @@ function Config({ cat, onSaved }) {
     try {
       for (const r of reglas) {
         const o = cat.reglas.find(x => x.nivel === r.nivel)
-        if (o && (o.monto_desde !== r.monto_desde || o.nombre !== r.nombre || o.activo !== r.activo)) {
-          const x = await supabase.from('cop_reglas_aprobacion').update({ monto_desde: Number(r.monto_desde) || 0, nombre: r.nombre, activo: r.activo }).eq('nivel', r.nivel)
+        if (o && (o.monto_desde !== r.monto_desde || o.nombre !== r.nombre || o.activo !== r.activo || o.permite_reemplazo !== r.permite_reemplazo)) {
+          const x = await supabase.from('cop_reglas_aprobacion').update({ monto_desde: Number(r.monto_desde) || 0, nombre: r.nombre, activo: r.activo, ...(r.permite_reemplazo === undefined ? {} : { permite_reemplazo: !!r.permite_reemplazo }) }).eq('nivel', r.nivel)
           if (x.error) throw x.error
         }
       }
@@ -1289,15 +1505,26 @@ function Config({ cat, onSaved }) {
       </div>)}
     </div>
     <div style={st.card}>
-      <b style={{ color: NAVY }}>Niveles de autorización</b>
-      <div style={{ fontSize: 12, color: SLATE, margin: '4px 0 8px' }}>Un nivel aplica cuando el neto supera su "desde". Las firmas son en orden, cada nivel lo firma una persona distinta y nadie aprueba su propia solicitud. Bajo el primer nivel, no requiere autorización previa.</div>
-      {reglas.map((r, i) => <div key={r.nivel} style={{ display: 'grid', gridTemplateColumns: '60px 1fr 150px 190px 70px', gap: 8, alignItems: 'center', marginBottom: 6, fontSize: 12 }}>
-        <b>Nivel {r.nivel}</b>
-        <input style={st.input} value={r.nombre} onChange={e => setReglas(p => p.map((x, j) => j === i ? { ...x, nombre: e.target.value } : x))} />
-        <input type="number" style={st.input} value={r.monto_desde} onChange={e => setReglas(p => p.map((x, j) => j === i ? { ...x, monto_desde: e.target.value } : x))} />
-        <span style={{ color: SLATE }}>neto &gt; {fmt(r.monto_desde)} · {r.capability_id}</span>
-        <label><input type="checkbox" checked={r.activo} onChange={e => setReglas(p => p.map((x, j) => j === i ? { ...x, activo: e.target.checked } : x))} /> activo</label>
-      </div>)}
+      <b style={{ color: NAVY }}>Firmas de autorización</b>
+      <div style={{ fontSize: 12, color: SLATE, margin: '4px 0 8px', lineHeight: 1.5 }}>Una firma aplica cuando el neto supera su "desde"; se dan en orden. Nadie firma lo propio ni dos firmas de la misma solicitud (tampoco un administrador). <b>Titular</b>: firma normalmente. <b>Suplente</b>: firma solo si ningún titular puede (pidió él o ya firmó la otra). <b>En reemplazo</b>: el suplente firma aunque el titular pueda, con motivo obligatorio, si la firma lo permite. Titulares y suplentes se asignan en Administración → Matriz de accesos.</div>
+      {reglas.map((r, i) => { const f = firmaDe(cat.firmantes, r.nivel)
+        return <div key={r.nivel} style={{ borderTop: i ? `1px solid ${BORDE}` : 'none', padding: '8px 0', display: 'grid', gap: 6 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '60px 1fr 150px 150px 70px', gap: 8, alignItems: 'center', fontSize: 12 }}>
+            <b>Firma {r.nivel}</b>
+            <input style={st.input} value={r.nombre} onChange={e => setReglas(p => p.map((x, j) => j === i ? { ...x, nombre: e.target.value } : x))} />
+            <input type="number" style={st.input} value={r.monto_desde} onChange={e => setReglas(p => p.map((x, j) => j === i ? { ...x, monto_desde: e.target.value } : x))} />
+            <span style={{ color: SLATE }}>neto &gt; {fmt(r.monto_desde)}</span>
+            <label><input type="checkbox" checked={r.activo} onChange={e => setReglas(p => p.map((x, j) => j === i ? { ...x, activo: e.target.checked } : x))} /> activa</label>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '60px 1fr', gap: 8, fontSize: 12, color: INK }}>
+            <span />
+            <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span><span style={{ color: SLATE }}>Titular:</span> <b>{f?.titulares?.length ? f.titulares.join(', ') : '—'}</b></span>
+              <span><span style={{ color: SLATE }}>Suplente:</span> <b>{f?.suplentes?.length ? f.suplentes.join(', ') : '—'}</b></span>
+              {r.permite_reemplazo !== undefined && <label><input type="checkbox" checked={!!r.permite_reemplazo} onChange={e => setReglas(p => p.map((x, j) => j === i ? { ...x, permite_reemplazo: e.target.checked } : x))} /> el suplente puede firmar en reemplazo, con motivo</label>}
+            </div>
+          </div>
+        </div> })}
     </div>
     <div style={st.card}>
       <b style={{ color: NAVY }}>Categorías y cuentas contables</b>
