@@ -567,7 +567,7 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, sucs = [], onSucio}) {
         supabase.from('v_log_bit_evidencia').select('*').eq('sucursal_codigo', bodega).eq('fecha', fecha).maybeSingle(),
         supabase.from('log_inv_cabeceras')
           .select('id, estado, fecha_planificada').in('sucursal_codigo', familia)
-          .neq('estado','CERRADO').eq('es_prueba', false).limit(50),
+          .not('estado', 'in', '(CERRADO,ANULADO)').eq('es_prueba', false).limit(50),
       ])
       if (mv.error) throw mv.error
       const lista = mv.data || []

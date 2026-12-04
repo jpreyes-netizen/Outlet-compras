@@ -68,6 +68,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
         .select('id,sucursal_codigo,sucursal_nombre,tipo_inventario,estado,fecha_planificada,' +
                 'fecha_corte_stock,fecha_ejecucion_real,created_at,categoria_asignada,es_prueba,es_historico,foto_bsale_skus')
         .or('es_prueba.is.null,es_prueba.eq.false')
+        .neq('estado', 'ANULADO')   // los anulados no cuentan en el análisis
         .limit(5000)
       if (e1) throw e1
       // Detalles: sólo las columnas necesarias (nunca los jsonb de ubicaciones)

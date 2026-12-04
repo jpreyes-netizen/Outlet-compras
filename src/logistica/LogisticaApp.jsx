@@ -116,6 +116,7 @@ import PlanificadorView from './PlanificadorView.jsx'
 import { PmoGestion, PmoResumenHoy } from '../proyectos/ProyectosApp'
 import InvAjusteRespaldo from './InvAjusteRespaldo.jsx'
 import InvCorregirFecha, { leerMetaBD, hoyCL, fmtFechaCL, AVISO_FECHA_EXCEL } from './InvCorregirFecha.jsx'
+import InvAnular, { anularInventario, restaurarInventario, esAdminLog, tieneRespaldoBsale } from './InvAnular.jsx'
 import InvDocumentos, { subirDocumento } from './InvDocumentos.jsx'
 // ── Librerías pesadas — lazy load bajo demanda ────────────────────────────
 // jsPDF (~500KB) + autotable (~100KB) + XLSX (~800KB) = ~1.4MB que NO se cargan
@@ -4133,6 +4134,10 @@ function LoginPIN({onAcceso}) {
         setErr(`PIN inválido o expirado (intento ${nuevosCnt}/${MAX_INTENTOS})`)
         return
       }
+      if (data.inv?.estado === 'ANULADO') {
+        setErr('Este inventario fue anulado. Consulta con tu supervisor.')
+        return
+      }
       // Registrar primer uso
       await supabase.from('log_inv_accesos_temporales')
         .update({usado_at: data.usado_at || ahora})
@@ -4332,6 +4337,10 @@ function VistaContadorPIN({acceso, inv: invInit, onSalir}) {
     // Validar estado real en BD — no confiar en estado local (puede estar desactualizado si estaba offline)
     try {
       const {data:invReal} = await supabase.from('log_inv_cabeceras').select('estado').eq('id',inv.id).single()
+      if(invReal?.estado==='ANULADO') {
+        setMsg('⚠️ El inventario fue anulado por un administrador. Lo contado no se guardó: consulta con tu supervisor.')
+        return
+      }
       if(invReal?.estado==='CERRADO'||invReal?.estado==='CONCILIACION') {
         setMsg('⚠️ El inventario fue cerrado mientras estabas sin señal. Comunica las diferencias al supervisor.')
         return
@@ -27722,6 +27731,7 @@ const INV_ESTADOS = {
   CONCILIACION:   {c:'#6941C6', bg:'#6941C615', l:'Conciliacion',    ic:'🔍'},
   EN_AUDITORIA:   {c:'#B42318', bg:'#B4231815', l:'En Auditoria',    ic:'🔎'},
   CERRADO:        {c:'#1E7A44', bg:'#1E7A4415', l:'Cerrado',         ic:'🔒'},
+  ANULADO:        {c:'#6E6E73', bg:'#6E6E7315', l:'Anulado',         ic:'🚫'},
 }
 
 const INV_TIPOS = {
@@ -27757,8 +27767,11 @@ function InvImportadorHistorico({cu, sucs, onBack, onImportado}) {
   const [meta,       setMeta]     = useState({         // metadatos del Excel
     sucursal_excel:'', fecha_excel:'', aviso_fecha:'', tipo_inv:'CICLICO', categorias:[]
   })
-  const [dupInfo,    setDupInfo]  = useState(null)     // {id, fecha, suc, cats} si hay duplicado
+  const [dups,       setDups]     = useState([])       // cargas parecidas ya registradas (sin anuladas)
+  const [dupSel,     setDupSel]   = useState(null)     // id de la carga que se reemplaza
   const [accionDup,  setAccionDup]= useState(null)     // 'reemplazar'|'nuevo'|null
+  const dupInfo   = dups.find(d=>d.id===dupSel) || null
+  const hayExacto = dups.some(d=>d.exacto)
   const [form, setForm] = useState({
     sucursal_codigo: '',
     fecha_realizado: '',
@@ -27874,37 +27887,52 @@ function InvImportadorHistorico({cu, sucs, onBack, onImportado}) {
         folio_original:  file.name.replace(/\.xlsx?$/i,'').slice(0,40),
       }))
       // ── Verificar duplicados en DB ──────────────────────
+      // Se juntan TODAS las cargas parecidas, no solo la primera, para que quien
+      // importa elija cuál reemplazar: con una sola opción, el 03-12 se reemplazó
+      // una carga sin respaldos y quedó duplicada la que tenía el ajuste BSALE
+      // (INV-HIS-LA-20261202). Las cargas anuladas no cuentan.
       const folioNorm = file.name.replace(/\.xlsx?$/i,'').slice(0,40)
+      const encontrados = new Map()   // id → {exacto}
       // Nivel 0: mismo contenido (mismos SKU con el mismo stock sistema y físico).
       // Atrapa recargas del mismo archivo aunque cambie el nombre o la fecha: así se
       // duplicaron los perfiles y las puertas de interior de Maipú y el CD Maipú.
-      let dupContenido = null
       try {
         const firma = items.map(it => ({sku: String(it.sku), sistema: Math.round(parseFloat(it.stock_sistema)||0),
                                         fisico: Math.round(parseFloat(it.stock_fisico)||0)}))
         const {data: dc} = await supabase.rpc('fn_inv_duplicado_por_contenido', {p_lineas: firma})
-        if (dc && dc.length) dupContenido = {...dc[0], exacto: true}
+        ;(dc||[]).forEach(d => encontrados.set(d.id, {exacto: true}))
       } catch (e) { /* sin la función siguen los niveles 1 y 2 */ }
       // Nivel 1: folio_original exacto
       const {data: dupFolio} = await supabase.from('log_inv_cabeceras')
-        .select('id,fecha_planificada,sucursal_codigo,sucursal_nombre,categorias_asignadas')
-        .eq('folio_original', folioNorm).limit(1)
-      // Nivel 2: misma sucursal + fecha ±1 día + mismas categorías
-      let dupSimilar = null
-      if ((!dupFolio || dupFolio.length === 0) && sucMatch && fechaExcel) {
+        .select('id').eq('folio_original', folioNorm).neq('estado','ANULADO').limit(20)
+      ;(dupFolio||[]).forEach(d => { if (!encontrados.has(d.id)) encontrados.set(d.id, {exacto: false}) })
+      // Nivel 2: misma sucursal + fecha ±1 día + mismo tipo
+      if (sucMatch && fechaExcel) {
         const fechaD = new Date(fechaExcel)
         const d1 = new Date(fechaD); d1.setDate(d1.getDate()-1)
         const d2 = new Date(fechaD); d2.setDate(d2.getDate()+1)
         const {data: simData} = await supabase.from('log_inv_cabeceras')
-          .select('id,fecha_planificada,sucursal_codigo,sucursal_nombre,categorias_asignadas,folio_original')
+          .select('id')
           .eq('sucursal_codigo', sucMatch.codigo)
           .gte('fecha_planificada', d1.toISOString().slice(0,10))
           .lte('fecha_planificada', d2.toISOString().slice(0,10))
           .eq('tipo_inventario', categorias.length <= 3 ? 'CICLICO' : 'GENERAL')
-        if (simData && simData.length > 0) dupSimilar = simData[0]
+          .neq('estado','ANULADO').limit(20)
+        ;(simData||[]).forEach(d => { if (!encontrados.has(d.id)) encontrados.set(d.id, {exacto: false}) })
       }
-      const dup = dupContenido || ((dupFolio && dupFolio.length > 0) ? dupFolio[0] : dupSimilar)
-      setDupInfo(dup || null)
+      let candidatas = []
+      if (encontrados.size) {
+        const {data: det} = await supabase.from('log_inv_cabeceras')
+          .select('id,fecha_planificada,sucursal_codigo,sucursal_nombre,categorias_asignadas,folio_original,' +
+                  'estado,es_historico,ajuste_doc_url,consumo_doc_url,ajuste_folio_bsale,consumo_bsale_id')
+          .in('id', [...encontrados.keys()]).neq('estado','ANULADO')
+        candidatas = (det||[]).map(d => ({...d, exacto: !!encontrados.get(d.id)?.exacto}))
+          .sort((a,b) => (Number(b.exacto)-Number(a.exacto))
+            || String(a.fecha_planificada||'').localeCompare(String(b.fecha_planificada||''))
+            || a.id.localeCompare(b.id))
+      }
+      setDups(candidatas)
+      setDupSel(null)
       setAccionDup(null)
       // ───────────────────────────────────────────────────
       setPreview(items)
@@ -27921,28 +27949,32 @@ function InvImportadorHistorico({cu, sucs, onBack, onImportado}) {
     if (!form.sucursal_codigo) { setMsg('⚠️ Selecciona la sucursal'); return }
     if (!form.fecha_realizado) { setMsg('⚠️ Indica la fecha del inventario'); return }
     if (form.fecha_realizado > hoyCL()) { setMsg('⚠️ La fecha del inventario no puede ser futura'); return }
-    if (dupInfo?.exacto && accionDup !== 'reemplazar') { setMsg('⚠️ Este inventario ya está cargado: reemplaza el anterior o vuelve atrás'); return }
+    if (hayExacto && accionDup !== 'reemplazar') { setMsg('⚠️ Este inventario ya está cargado: reemplaza el anterior o vuelve atrás'); return }
+    if (accionDup === 'reemplazar' && !dupInfo) { setMsg('⚠️ Elige qué carga se reemplaza'); return }
+    if (accionDup === 'reemplazar' && !esAdminLog(cu)) { setMsg('⚠️ Solo un administrador de Logística puede reemplazar una carga'); return }
     setGuardando(true)
     setMsg('Guardando inventario histórico...')
+    const ant = accionDup === 'reemplazar' ? dupInfo : null
+    const newId = `INV-HIS-${form.sucursal_codigo.toUpperCase()}-${form.fecha_realizado.replace(/-/g,'')}-${Date.now().toString(36).toUpperCase()}`
+    let anulado = false, cabCreada = false
     try {
       const suc   = sucs.find(s=>s.codigo===form.sucursal_codigo)
-      const newId = `INV-HIS-${form.sucursal_codigo.toUpperCase()}-${form.fecha_realizado.replace(/-/g,'')}-${Date.now().toString(36).toUpperCase()}`
 
       // Detectar categorías reales de los items
       const catsReales = [...new Set(preview.map(i=>i.tipo_producto).filter(Boolean))]
 
-      // Si el usuario eligió reemplazar: se guardan el respaldo y los documentos del anterior
-      // para pasarlos al nuevo, y recién ahí se borra el anterior
-      let heredado = null, docsHeredados = []
-      if (accionDup === 'reemplazar' && dupInfo?.id) {
-        setMsg('Eliminando inventario anterior...')
-        const {data: ant} = await supabase.from('log_inv_cabeceras').select('*').eq('id', dupInfo.id).maybeSingle()
-        if (ant) heredado = Object.fromEntries(Object.entries(ant).filter(([k]) =>
-          /^(ajuste_|consumo_)/.test(k) || k === 'respaldo_legado' || k === 'historial_estados'))
-        const {data: dd} = await supabase.from('log_inv_documentos').select('*').eq('inventario_id', dupInfo.id)
-        docsHeredados = dd || []
-        await supabase.from('log_inv_detalles').delete().eq('inventario_id', dupInfo.id)
-        await supabase.from('log_inv_cabeceras').delete().eq('id', dupInfo.id)
+      // Si se reemplaza una carga anterior, primero se ANULA (no se borra): queda
+      // consultable con su historial, y su ajuste/consumo BSALE pasa al nuevo.
+      // Antes se borraba sin respaldo y antes de crear el nuevo: si la carga
+      // fallaba a mitad, el anterior se perdía.
+      let heredado = null
+      if (ant) {
+        setMsg('Anulando la carga anterior...')
+        const anulada = await anularInventario({ inv: ant, cu, reemplazadoPor: newId,
+          motivo: `Reemplazado por ${newId} al volver a cargar la planilla "${archivo?.name || form.folio_original || 'sin nombre'}"` })
+        anulado = true
+        heredado = Object.fromEntries(Object.entries(anulada).filter(([k]) =>
+          /^(ajuste_|consumo_)/.test(k) || k === 'respaldo_legado'))
       }
 
       // 1. Crear cabecera en estado CERRADO (histórico, no afecta stock)
@@ -27969,13 +28001,15 @@ function InvImportadorHistorico({cu, sucs, onBack, onImportado}) {
         foto_bsale_skus:      preview.length,
         foto_bsale_sucursal:  suc?.nombre || form.sucursal_codigo,
         ...(heredado || {}),
-        historial_estados: heredado ? [...(heredado.historial_estados || []), {
-          estado:'REIMPORTADO', tipo:'REIMPORTACION', reemplaza:dupInfo.id, motivo:`Reemplaza a ${dupInfo.id}`,
+        // El historial de la carga anterior queda en ella (anulada); acá solo la referencia
+        historial_estados: ant ? [{
+          estado:'REIMPORTADO', tipo:'REIMPORTACION', reemplaza:ant.id, motivo:`Reemplaza a ${ant.id}, que queda anulado`,
           usuario:cu.nombre, fecha:hoyCL(),
           hora:new Date().toLocaleTimeString('es-CL',{hour:'2-digit',minute:'2-digit',timeZone:'America/Santiago'}),
           timestamp:new Date().toISOString() }] : [],
       })
       if (eC) throw eC
+      cabCreada = true
 
       // 2. Enriquecer cat_abcd desde tabla productos si existe
       const skus = preview.map(i=>i.sku)
@@ -28028,10 +28062,24 @@ function InvImportadorHistorico({cu, sucs, onBack, onImportado}) {
         if (eD) throw eD
       }
 
-      // 4. Documentos: los heredados del inventario reemplazado y el Excel importado
-      if (docsHeredados.length) {
+      // El monto neto con que se registró el ajuste se recalcula con las líneas nuevas:
+      // heredarlo dejaba el de la planilla reemplazada (misma regla que InvAjusteRespaldo)
+      if (heredado && heredado.ajuste_monto_clp != null) {
+        const neta = rows.reduce((s, r) => {
+          const c = Number(r.costo_unitario) || 0
+          return s + ((c > 0 && c < 1000000) ? ((r.stock_fisico ?? 0) - (r.stock_sistema ?? 0)) * c : 0)
+        }, 0)
+        const {error: eNeta} = await supabase.from('log_inv_cabeceras')
+          .update({ajuste_monto_clp: Math.round(neta)}).eq('id', newId)
+        if (eNeta) console.warn('No se pudo recalcular el monto neto del ajuste', eNeta)
+      }
+
+      // 4. Documentos: los de la carga reemplazada pasan al nuevo (se mueven, no se
+      //    copian: cada archivo queda en un solo inventario y borrarlo en uno no deja
+      //    al otro apuntando a un archivo inexistente) y se agrega el Excel importado
+      if (ant) {
         const {error: eDH} = await supabase.from('log_inv_documentos')
-          .insert(docsHeredados.map(({id, inventario_id, ...r}) => ({...r, inventario_id: newId})))
+          .update({inventario_id: newId}).eq('inventario_id', ant.id)
         if (eDH) console.warn('No se pudieron traspasar los documentos del inventario reemplazado', eDH)
       }
       if (archivo) {
@@ -28039,10 +28087,24 @@ function InvImportadorHistorico({cu, sucs, onBack, onImportado}) {
         catch (eDoc) { console.warn('No se pudo guardar el Excel en los documentos del inventario', eDoc) }
       }
 
-      setMsg(`✅ ${preview.length} SKUs importados correctamente`)
+      setMsg(`✅ ${preview.length} SKUs importados correctamente${ant ? ` · ${ant.id} quedó anulado` : ''}`)
       setPaso(3)
       setTimeout(() => onImportado(), 1500)
-    } catch(e) { setMsg('❌ ' + (e.message||JSON.stringify(e))) }
+    } catch(e) {
+      let txt = e.message || JSON.stringify(e)
+      // Si la carga nueva falló después de anular la anterior, se deshace el reemplazo
+      if (anulado) {
+        try {
+          if (cabCreada) await supabase.from('log_inv_cabeceras').delete().eq('id', newId) // sus líneas caen en cascada
+          await restaurarInventario({ inv: {...ant, estado:'ANULADO'}, cu,
+            motivo: `Se deshace el reemplazo: falló la carga de ${newId}` })
+          txt += ` · ${ant.id} se restauró y sigue vigente.`
+        } catch (eR) {
+          txt += ` · No se pudo restaurar ${ant.id} (${eR.message || eR}). Avisa a soporte.`
+        }
+      }
+      setMsg('❌ ' + txt)
+    }
     finally    { setGuardando(false) }
   }
 
@@ -28097,36 +28159,59 @@ function InvImportadorHistorico({cu, sucs, onBack, onImportado}) {
       {/* PASO 2 — Confirmar metadatos y preview */}
       {paso === 2 && (
         <div>
-          {/* Alerta duplicado */}
-          {dupInfo && (
+          {/* Cargas parecidas ya registradas: se elige cuál reemplazar */}
+          {dups.length>0 && (
             <div style={{...css.card, background:'#B25E0910', border:'1.5px solid #B25E09',
               padding:14, marginBottom:16}}>
               <div style={{fontSize:13, fontWeight:700, color:'#B25E09', marginBottom:8}}>
-                {dupInfo.exacto ? '⛔ Este mismo inventario ya está cargado' : '⚠️ Ya existe un inventario similar en el sistema'}
+                {hayExacto ? '⛔ Este mismo inventario ya está cargado'
+                  : dups.length===1 ? '⚠️ Ya existe un inventario similar en el sistema'
+                  : `⚠️ Hay ${dups.length} inventarios parecidos en el sistema`}
               </div>
-              <div style={{fontSize:12, color:'#3C3C3E', marginBottom:12}}>
-                <strong>{dupInfo.sucursal_nombre||dupInfo.sucursal_codigo}</strong>
-                {' · '}{dupInfo.fecha_planificada}
-                {dupInfo.folio_original ? ` · ${dupInfo.folio_original}` : ''}
-              </div>
-              {dupInfo.exacto && (
-                <div style={{fontSize:12, color:'#B42318', marginBottom:12, lineHeight:1.5}}>
+              {hayExacto && (
+                <div style={{fontSize:12, color:'#B42318', marginBottom:10, lineHeight:1.5}}>
                   Tiene los mismos productos y cantidades. Si se importa como nuevo, sus diferencias se contarían dos veces.
-                  Puedes reemplazar el anterior (su respaldo y sus documentos pasan al nuevo) o volver atrás.
+                  Reemplaza el anterior o vuelve atrás.
                 </div>
               )}
-              <div style={{display:'flex', gap:8}}>
-                <Bt v={accionDup==='reemplazar'?'pri':'gry'} sm
-                  onClick={()=>setAccionDup('reemplazar')}>
-                  🔄 Reemplazar el anterior
-                </Bt>
-                {!dupInfo.exacto && (
+              <div style={{fontSize:12, color:'#3C3C3E', marginBottom:8, lineHeight:1.5}}>
+                Para reemplazar, marca cuál. La carga reemplazada no se borra: queda anulada y se puede consultar,
+                y su ajuste y consumo BSALE y sus documentos pasan al nuevo.
+              </div>
+              <div style={{display:'flex', flexDirection:'column', gap:4, marginBottom:10}}>
+                {dups.map(d=>{
+                  const puede = !!d.es_historico && esAdminLog(cu)
+                  const sel   = accionDup==='reemplazar' && dupSel===d.id
+                  return (
+                    <label key={d.id} style={{display:'flex', gap:8, alignItems:'flex-start', fontSize:12,
+                      color:'#3C3C3E', cursor:puede?'pointer':'default', opacity:puede?1:0.65,
+                      padding:'6px 8px', borderRadius:6, background:sel?'#fff':'transparent',
+                      border:`1px solid ${sel?'#B25E09':'transparent'}`}}>
+                      <input type="radio" name="dup-reemplazar" checked={sel} disabled={!puede}
+                        onChange={()=>{ setDupSel(d.id); setAccionDup('reemplazar') }} style={{marginTop:2}}/>
+                      <span style={{lineHeight:1.45}}>
+                        <strong>{d.id}</strong>
+                        {' · '}{d.sucursal_nombre||d.sucursal_codigo}{' · '}{d.fecha_planificada}
+                        {d.folio_original ? ` · ${d.folio_original}` : ''}
+                        {d.exacto && <span style={{color:'#B42318', fontWeight:700}}> · mismo contenido</span>}
+                        {tieneRespaldoBsale(d) && <span style={{color:'#1E7A44', fontWeight:600}}> · con ajuste/consumo BSALE</span>}
+                        {!d.es_historico && <span style={{color:'#767A83'}}> · hecho en la app: no se reemplaza desde aquí</span>}
+                      </span>
+                    </label>
+                  )
+                })}
+              </div>
+              {!esAdminLog(cu) && (
+                <div style={{fontSize:11, color:'#767A83', marginBottom:8}}>
+                  Solo un administrador de Logística puede reemplazar una carga.
+                </div>
+              )}
+              {!hayExacto && (
                 <Bt v={accionDup==='nuevo'?'pri':'gry'} sm
-                  onClick={()=>setAccionDup('nuevo')}>
+                  onClick={()=>{ setAccionDup('nuevo'); setDupSel(null) }}>
                   ➕ Crear de todas formas
                 </Bt>
-                )}
-              </div>
+              )}
               {!accionDup && (
                 <div style={{fontSize:11, color:'#B25E09', marginTop:8}}>
                   Debes elegir una opción antes de importar
@@ -28267,7 +28352,7 @@ function InvImportadorHistorico({cu, sucs, onBack, onImportado}) {
               ↩ Cambiar archivo
             </Bt>
             <Bt v="suc" onClick={guardar}
-              dis={guardando||!form.sucursal_codigo||!form.fecha_realizado||(!!dupInfo&&!accionDup)}>
+              dis={guardando||!form.sucursal_codigo||!form.fecha_realizado||(dups.length>0&&!accionDup)||(accionDup==='reemplazar'&&!dupInfo)}>
               {guardando ? 'Importando...' : `✅ Importar ${preview.length} SKUs`}
             </Bt>
           </div>
@@ -28300,6 +28385,7 @@ const IV_ESTADOS = {
   CONCILIACION:   {l:'CONCILIACIÓN',   c:IV.navy},
   EN_AUDITORIA:   {l:'EN AUDITORÍA',   c:IV.rojo},
   CERRADO:        {l:'CERRADO',        c:IV.verde},
+  ANULADO:        {l:'ANULADO',        c:'#8E8E93'},
 }
 const ivFmtCLP = n => new Intl.NumberFormat('es-CL',{style:'currency',currency:'CLP',maximumFractionDigits:0}).format(n||0)
 const ivFmtN   = n => new Intl.NumberFormat('es-CL').format(Math.round(n||0))
@@ -28413,7 +28499,10 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
   const atencion = inventarios.filter(i=>atencionDe(i))
 
   // ── Filtros ──
+  // Los anulados no se listan salvo que se pidan con el filtro de estado ANULADO
+  const nAnulados = inventarios.filter(i=>i.estado==='ANULADO').length
   const filInvs = inventarios.filter(i => {
+    if (i.estado==='ANULADO' && filtroEst!=='ANULADO') return false
     if (soloAtencion && !atencionDe(i)) return false
     if (filtroSuc !== 'todas' && i.sucursal_codigo !== filtroSuc) return false
     if (filtroEst !== 'todas' && i.estado !== filtroEst) return false
@@ -28456,7 +28545,7 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
   const ajustesVis = Object.values(ajustes).filter(a=>inventarios.some(i=>i.id===a.id))  // solo inventarios en mi alcance
   const anioAct = String(new Date().getFullYear())
   const kpis = {
-    activos:  inventarios.filter(i=>i.estado!=='CERRADO').length,
+    activos:  inventarios.filter(i=>i.estado!=='CERRADO'&&i.estado!=='ANULADO').length,
     enConteo: inventarios.filter(i=>i.estado==='EN_CONTEO').length,
   }
   const cerradosAnio = inventarios.filter(i=>i.estado==='CERRADO' &&
@@ -28634,7 +28723,15 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
             {['2025','2026','2027'].map(a=><option key={a} value={a}>{a}</option>)}
           </select>
           <div style={{marginLeft:'auto',fontSize:11.5,color:IV.slate,fontVariantNumeric:'tabular-nums'}}>
-            {filSort.length} de {inventarios.length} documentos
+            {filSort.length} de {filtroEst==='ANULADO' ? nAnulados : inventarios.length-nAnulados} documentos
+            {nAnulados>0 && (
+              <button type="button" onClick={()=>setFiltroEst(f=>f==='ANULADO'?'todas':'ANULADO')}
+                title="Los inventarios anulados no se listan ni cuentan en indicadores"
+                style={{fontFamily:'inherit',fontSize:11.5,color:IV.slate,background:'transparent',border:'none',
+                  cursor:'pointer',textDecoration:'underline',textUnderlineOffset:2,padding:'0 0 0 8px'}}>
+                {filtroEst==='ANULADO' ? 'Ocultar anulados' : `Ver anulados (${nAnulados})`}
+              </button>
+            )}
           </div>
         </div>
 
@@ -28681,7 +28778,9 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
                   <tr key={inv.id} onClick={()=>{setSelInv(inv); setVista('detalle')}}
                     onMouseEnter={e=>e.currentTarget.style.background=IV.bgHover}
                     onMouseLeave={e=>e.currentTarget.style.background='transparent'}
+                    title={inv.estado==='ANULADO' ? `Anulado por ${inv.anulado_nombre||'—'}: ${inv.motivo_anulacion||''}` : undefined}
                     style={{cursor:'pointer',borderBottom:`1px solid ${IV.lineSoft}`,
+                      opacity:inv.estado==='ANULADO'?0.62:1,
                       boxShadow:(at || (ajustes[inv.id]?.estado_respaldo==='SIN_RESPALDO'
                         && ajustes[inv.id]?.dias_desde_cierre > 7))?`inset 3px 0 0 ${IV.rojo}`:'none'}}>
                     <td style={{...tdS,whiteSpace:'nowrap'}}>
@@ -28759,7 +28858,7 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
 
       {/* ══════════ PLANIFICACIÓN ══════════ */}
       {modulo==='planificacion' && (
-        <InvGantt cu={cu} sucs={sucs} inventarios={inventarios} embedded
+        <InvGantt cu={cu} sucs={sucs} inventarios={inventarios.filter(i=>i.estado!=='ANULADO')} embedded
           onNuevo={(data)=>{ planDataRef.current=data||null; setVista('nueva') }}
           onSelInv={(inv)=>{setSelInv(inv); setVista('detalle')}}/>
       )}
@@ -30470,7 +30569,8 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
   const sucNombre= sucs.find(s=>s.codigo===inv.sucursal_codigo)?.nombre||inv.sucursal_codigo
   const FLUJO    = ['PRE_INVENTARIO','EN_CONTEO','CONCILIACION','EN_AUDITORIA','CERRADO']
   const idxActual= FLUJO.indexOf(inv.estado)
-  const estadoSig= idxActual < FLUJO.length-1 ? FLUJO[idxActual+1] : null
+  // Anulado: fuera del flujo, no avanza (si no, indexOf -1 lo mandaba a PRE_INVENTARIO)
+  const estadoSig= inv.estado==='ANULADO' ? null : (idxActual < FLUJO.length-1 ? FLUJO[idxActual+1] : null)
 
   // P5: soportar formato legacy (bool) y nuevo (obj con metadata)
   const isChecked = (k) => { const v = checklist[k]; return typeof v === 'object' ? v?.ok : !!v }
@@ -30562,6 +30662,10 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
     if (inv.estado === 'EN_CONTEO' || inv.estado === 'CONCILIACION' || inv.estado === 'CERRADO') {
       loadDetalles()
       setVistaTab(inv.estado==='CONCILIACION'||inv.estado==='CERRADO'?'conciliacion':'conteo')
+    } else if (inv.estado === 'ANULADO') {
+      // Anulado: las líneas se consultan en Conteo, que fuera de EN_CONTEO es solo lectura
+      loadDetalles()
+      setVistaTab('conteo')
     } else {
       setVistaTab('checklist')
     }
@@ -31385,6 +31489,7 @@ Stock fisico: ${d.stock_fisico} uds
           )}
         </div>
         <InvCorregirFecha inv={inv} cu={cu} onCorregida={fresca=>{ setInv(fresca); onRefresh&&onRefresh() }}/>
+        <InvAnular inv={inv} cu={cu} onCambio={fresca=>{ setInv(fresca); setChecklist(fresca.checklist_items||{}); onRefresh&&onRefresh() }}/>
         {inv.notas&&<div style={{marginTop:8,padding:'8px 10px',background:'#FAFBFC',borderRadius:8,fontSize:12,color:'#6E6E73'}}>{inv.notas}</div>}
         {inv.motivo_cambio_categoria&&(
           <div style={{marginTop:6,padding:'6px 10px',background:'#B25E0910',borderRadius:8,fontSize:11,color:'#B25E09',fontWeight:600}}>
@@ -31402,6 +31507,9 @@ Stock fisico: ${d.stock_fisico} uds
                   <div style={{fontSize:11,color:'#1C1C1E',fontWeight:600,minWidth:100}}>
                     {h.tipo==='CAMBIO_FECHA'
                       ? `${h.campo==='fecha_corte_stock'?'Corte de stock':'Fecha corregida'} ${fmtFechaCL(h.fecha_anterior)} → ${fmtFechaCL(h.fecha_nueva)}`
+                      : h.tipo==='ANULACION' ? `Anulado${h.reemplazado_por?` · reemplazado por ${h.reemplazado_por}`:''}`
+                      : h.tipo==='RESTAURACION' ? `Restaurado a ${INV_ESTADOS[h.estado]?.l||h.estado}`
+                      : h.tipo==='REEMPLAZO_LINEAS' ? 'Líneas reemplazadas'
                       : (INV_ESTADOS[h.estado]?.l||h.estado)}
                   </div>
                   <div style={{fontSize:11,color:'#767A83'}}>{h.usuario}</div>
@@ -31421,15 +31529,17 @@ Stock fisico: ${d.stock_fisico} uds
 
       {/* Tabs internos */}
       {/* Tabs — en CERRADO solo mostrar Conteo (consulta) sin Conciliación para evitar duplicar info */}
-      {(inv.estado==='EN_CONTEO'||inv.estado==='CONCILIACION'||inv.estado==='CERRADO') && detalles.length>0 && (
+      {(inv.estado==='EN_CONTEO'||inv.estado==='CONCILIACION'||inv.estado==='CERRADO'||inv.estado==='ANULADO') && detalles.length>0 && (
         <div style={{display:'flex', gap:4, background:'#F4F5F7', borderRadius:10, padding:3, marginBottom:12}}>
           {[
             {k:'checklist',    l:'📋 Checklist'},
             {k:'conteo',       l:'🔢 Conteo'},
             {k:'reconteo',     l:'🔁 Reconteo', badge: detalles.filter(d=>d.requiere_reconteo&&!d.reconteo_completado).length||null},
             // Conciliación solo visible mientras NO está cerrado — en CERRADO la info está en el panel de cierre
-            ...(inv.estado!=='CERRADO' ? [{k:'conciliacion', l:'🔍 Conciliación'}] : []),
-          ].filter(t=>t.k!=='reconteo'||detalles.some(d=>d.requiere_reconteo)).map(t=>(
+            // (ni anulado: ahí no se concilia)
+            ...(inv.estado!=='CERRADO'&&inv.estado!=='ANULADO' ? [{k:'conciliacion', l:'🔍 Conciliación'}] : []),
+          ].filter(t=>(inv.estado!=='ANULADO'||t.k==='conteo') // anulado: solo la consulta de líneas
+            && (t.k!=='reconteo'||detalles.some(d=>d.requiere_reconteo))).map(t=>(
             <div key={t.k} onClick={()=>setVistaTab(t.k)} style={{
               flex:1, textAlign:'center', padding:'7px 4px', borderRadius:8, cursor:'pointer',
               fontSize:12, fontWeight:700,
@@ -32375,8 +32485,8 @@ Stock fisico: ${d.stock_fisico} uds
                                 {!d.contador1_nombre && !d.contador2_nombre && (
                                   <span style={{color:'#C9CDD4'}}>—</span>
                                 )}
-                                {/* Reconteo pendiente */}
-                                {d.requiere_reconteo && !d.reconteo_completado && (
+                                {/* Reconteo pendiente (no en un inventario anulado: es solo consulta) */}
+                                {d.requiere_reconteo && !d.reconteo_completado && inv.estado!=='ANULADO' && (
                                   <div style={{marginTop:4}}>
                                     <input type="number" min={0} max={99999}
                                       placeholder="Reconteo"
@@ -32389,7 +32499,7 @@ Stock fisico: ${d.stock_fisico} uds
                                 {d.reconteo_completado && (
                                   <div style={{marginTop:2,fontSize:10,color:'#1E7A44',fontWeight:600}}>✓ Reconteado: {d.reconteo_cantidad}</div>
                                 )}
-                                {d.requiere_reconteo&&!d.reconteo_completado&&d.reconteo_cantidad!==undefined&&(
+                                {d.requiere_reconteo&&!d.reconteo_completado&&d.reconteo_cantidad!==undefined&&inv.estado!=='ANULADO'&&(
                                   <button onClick={()=>guardarReconteo(d)}
                                     style={{marginTop:4,padding:'3px 8px',background:'#1E7A4415',border:'1px solid #1E7A4450',borderRadius:6,cursor:'pointer',fontSize:10,color:'#1E7A44',fontWeight:700,display:'block',width:'100%'}}>
                                     Guardar reconteo
@@ -33010,6 +33120,9 @@ Stock fisico: ${d.stock_fisico} uds
           )}
         </div>
       )}
+
+      {/* Estado ANULADO: los documentos se siguen viendo (el aviso está en la cabecera) */}
+      {inv.estado==='ANULADO'&&<InvDocumentos inv={inv} cu={cu}/>}
 
       {/* Estado CERRADO */}
       {inv.estado==='CERRADO'&&(
@@ -37886,7 +37999,7 @@ function BIEjecutivoPanel({cu, sucs, sols, prods, config, filtroMes, filtroSucGl
         (()=>{let q=supabase.from('log_reposiciones_historico').select('sucursal_codigo,mes,cantidad_enviada,folio_archivo').eq('anio',parseInt(anioAnt));if(filtroSucGlobal!=='todas')q=q.eq('sucursal_codigo',filtroSucGlobal);return q})(),
         (()=>{let q=supabase.from('log_solicitudes_reposicion').select('id,sucursal_codigo,sucursal_nombre,etapa,created_at').gte('created_at',`${anio}-01-01`).lte('created_at',`${anio}-12-31`).not('etapa','eq','anulado');if(filtroSucGlobal!=='todas')q=q.eq('sucursal_codigo',filtroSucGlobal);return q})(),
         (()=>{let q=supabase.from('log_solicitudes_reposicion').select('id,sucursal_codigo,etapa,created_at').gte('created_at',`${anioAnt}-01-01`).lte('created_at',`${anioAnt}-12-31`).not('etapa','eq','anulado');if(filtroSucGlobal!=='todas')q=q.eq('sucursal_codigo',filtroSucGlobal);return q})(),
-        (()=>{let q=supabase.from('log_inv_cabeceras').select('sucursal_codigo,estado,tipo_inventario,fecha_planificada,created_at').gte('created_at',`${anio}-01-01`).lte('created_at',`${anio}-12-31`);if(filtroSucGlobal!=='todas')q=q.eq('sucursal_codigo',filtroSucGlobal);return q})(),
+        (()=>{let q=supabase.from('log_inv_cabeceras').select('sucursal_codigo,estado,tipo_inventario,fecha_planificada,created_at').neq('estado','ANULADO').gte('created_at',`${anio}-01-01`).lte('created_at',`${anio}-12-31`);if(filtroSucGlobal!=='todas')q=q.eq('sucursal_codigo',filtroSucGlobal);return q})(),
       ])
 
       // WMS items
