@@ -2003,6 +2003,70 @@ function CargaMasivaOC({v2App=[],enOC=[],onAplicar,onPlantillaAntigua,onClose}){
   </div>
 }
 
+/* ═══ 04-dic-2026 (pedido JP): costo de la última OC de cada producto, para alertar cambios de precio al generar y al aprobar una OC.
+   Compara en la moneda de la OC: nacional = costo neto CLP · importación = FOB USD.
+   No cuentan Borrador, Rechazada, Anulada, Dividida ni Fusionada (sus productos siguen en las OC hijas) ni OC eliminadas.
+   antesDe = OC que se revisa en su ficha: solo cuentan las OC creadas antes que ella, sin sus partes divididas.
+   En importación se descartan costos de USD 1.000 o más y OC con total de USD 5 millones o más (pesos guardados como
+   dólares antes de Fase 0): es el mismo criterio con que se precarga el FOB. ═══ */
+const OC_SIN_REF=["Borrador","Rechazada","Anulada","Dividida","Fusionada"]
+const VAR_COSTO_OC_PCT=5 // % desde el que la variación es alerta; se ajusta con config_sistema.alerta_var_costo_oc_pct
+const umbralVarOC=cfg=>{const n=Number(cfg?.alerta_var_costo_oc_pct);return(Number.isFinite(n)&&n>0?n:VAR_COSTO_OC_PCT)/100}
+const skuKey=s=>String(s??"").trim().toUpperCase()
+const skuSinRef=s=>skuManual(s)||/^0+$/.test(skuKey(s)) // sin código propio (MANUAL-, SIN COD, 0000000): no se compara con otros productos
+const ocAntes=(a,b)=>{const fa=String(a?.fecha_creacion||""),fb=String(b?.fecha_creacion||"");if(fa!==fb)return fa<fb;if(a?.created_at&&b?.created_at&&a.created_at!==b.created_at)return String(a.created_at)<String(b.created_at);return String(a?.id||"")<String(b?.id||"")}
+async function cargarUltCostoOC(skus,tipo,antesDe=null){
+  const crudos=(skus||[]).map(s=>String(s??"").trim()).filter(s=>s&&!skuSinRef(s))
+  const lista=[...new Set([...crudos,...crudos.map(skuKey)])]
+  if(!lista.length||!tipo)return{}
+  const filas=[]
+  for(let k=0;k<lista.length;k+=100){
+    const{data,error}=await supabase.from('oc_items').select('sku,costo_unitario,cantidad_pedida,ordenes_compra!inner(id,fecha_creacion,created_at,estado,tipo_oc,proveedor_id,oc_padre_id,total_usd,deleted_at)').in('sku',lista.slice(k,k+100)).eq('ordenes_compra.tipo_oc',tipo)
+    if(error)throw error
+    filas.push(...(data||[]))
+  }
+  const familia=o=>o.id===antesDe.id||o.oc_padre_id===antesDe.id||(!!antesDe.oc_padre_id&&(o.id===antesDe.oc_padre_id||o.oc_padre_id===antesDe.oc_padre_id))
+  const porOC={}
+  filas.forEach(r=>{
+    const o=r.ordenes_compra
+    if(!o||o.deleted_at||o.tipo_oc!==tipo||OC_SIN_REF.includes(o.estado))return
+    if(antesDe&&(familia(o)||!ocAntes(o,antesDe)))return
+    const c=Number(r.costo_unitario)||0;if(c<=0)return
+    if(tipo==="Importación"&&(c>=1000||(Number(o.total_usd)||0)>=5000000))return
+    const sk=skuKey(r.sku),q=Math.max(0,Number(r.cantidad_pedida)||0)
+    const a=porOC[sk+"|"+o.id]||(porOC[sk+"|"+o.id]={sk,o,cq:0,q:0,cs:0,n:0})
+    a.cq+=c*q;a.q+=q;a.cs+=c;a.n++
+  })
+  const res={}
+  Object.values(porOC).forEach(a=>{
+    let c=a.n===1?a.cs:(a.q>0?a.cq/a.q:a.cs/a.n) // mismo producto en varias líneas de una OC: promedio ponderado por cantidad
+    if(a.n>1)c=tipo==="Importación"?Math.round(c*10000)/10000:Math.round(c)
+    const e={c,oc:a.o.id,f:a.o.fecha_creacion,prov:a.o.proveedor_id,est:a.o.estado,o:a.o}
+    const x=res[a.sk]||(res[a.sk]={ult:null,porProv:{},n:0})
+    x.n++
+    if(!x.ult||ocAntes(x.ult.o,a.o))x.ult=e
+    if(e.prov&&(!x.porProv[e.prov]||ocAntes(x.porProv[e.prov].o,a.o)))x.porProv[e.prov]=e
+  })
+  return res
+}
+const varCostoOC=(c,ref)=>{const r=Number(ref?.c)||0,x=Number(c)||0;if(!(r>0)||!(x>0))return null;const v=(x-r)/r;return Math.abs(v)<0.0005?0:v}
+const fVarPct=v=>{const a=Math.abs(v)*100;return(v>0?"+":v<0?"−":"")+String(a<10?Math.round(a*10)/10:Math.round(a)).replace(".",",")+"%"}
+/* Celda "Últ. OC": costo de la última OC del producto y variación del costo de esta línea contra ese valor */
+function CeldaUltOC({c,r,isI,umbral,provSel,provs=[],cargando,onUsar}){
+  const ult=r?.ult
+  if(!ult)return <span title={cargando?"Buscando la última OC del producto…":`Sin OC anteriores de este producto en ${isI?"importación":"compras nacionales"}`} style={{fontSize:11,color:"#AEAEB2",whiteSpace:"nowrap"}}>{cargando?"…":"sin OC previa"}</span>
+  const F=x=>isI?fUD(x):fmt(x)
+  const nomP=id=>provs.find(p=>p.id===id)?.nombre||id||"—"
+  const v=varCostoOC(c,ult),al=v!=null&&v!==0&&Math.abs(v)>=umbral
+  const otro=!!(provSel&&ult.prov&&ult.prov!==provSel),pp=otro?r.porProv?.[provSel]:null
+  const col=!v?"#9CA3AF":al?(v>0?"#B42318":"#1D4E89"):"#6E6E73"
+  const tip=[`Última OC: ${ult.oc} del ${fDMY(ult.f)} (${ult.est})`,`Proveedor: ${nomP(ult.prov)}`,`Costo unitario: ${F(ult.c)}`,v?`Esta línea: ${F(c)} → ${fVarPct(v)}${al?` · alerta (±${Math.round(umbral*100)}% o más)`:""}`:v===0?"Esta línea: mismo costo":null,pp?`Última con ${nomP(provSel)}: ${F(pp.c)} en ${pp.oc} del ${fDMY(pp.f)}`:null,`${r.n} OC con este producto`].filter(Boolean).join("\n")
+  return <div title={tip} style={{lineHeight:1.3,textAlign:"right"}}>
+    <div style={{whiteSpace:"nowrap"}}><span style={{color:"#3A3A3C"}}>{F(ult.c)}</span>{v!=null&&<span style={{marginLeft:6,fontSize:11,fontWeight:700,color:col,background:al?col+"14":"transparent",borderRadius:4,padding:al?"1px 5px":0}}>{v===0?"=":`${v>0?"▲":"▼"} ${fVarPct(v)}`}</span>}</div>
+    <div style={{fontSize:10.5,color:otro?"#B25E09":"#9CA3AF",whiteSpace:"nowrap"}}>{ult.oc} · {fDMY(ult.f)}{otro?" · otro proveedor":""}{onUsar&&v?<button type="button" onClick={()=>onUsar(ult.c)} title={`Usar ${F(ult.c)} como costo de esta línea`} style={{marginLeft:6,border:"none",background:"none",color:"#1D4E89",fontWeight:700,fontSize:10.5,cursor:"pointer",padding:0,textDecoration:"underline"}}>usar</button>:null}</div>
+  </div>
+}
+
 function SolView({cart,setCart,provs,users,sucursales=[],cu,setOcs,addFirma,goOC,ocs,config={},notificarFlujo,v2App=[]}){
   const TC_USD=Number(config.tc_usd)||950
   const[prov,setProv]=useState("");const[tipo,setTipo]=useState("Nacional");const[fEst,setFEst]=useState("");const[notas,setNotas]=useState("");const[done,setDone]=useState(null);const[saving,setSaving]=useState(false)
@@ -2196,6 +2260,32 @@ function SolView({cart,setCart,provs,users,sucursales=[],cu,setOcs,addFirma,goOC
   //    En importación la ETA es la llegada al CD (después del embarque), así que no se compara.
   const vencAntesEta=!isI&&!!fEst&&!!fVenc&&fVenc<fEst
   const allItems=[...sel.map(i=>({...i,source:"repo"})),...manualItems.map(i=>({...i,cp:i.cantidad,source:"manual"}))]
+  /* 04-dic-2026: costo de la última OC de cada producto (columna "Últ. OC" y control de cambio de precio).
+     Se guarda con su tipo de OC: al cambiar de nacional a importación no se comparan pesos con dólares mientras recarga. */
+  const tipoRef=isI?"Importación":"Nacional"
+  const umbralVar=umbralVarOC(config)
+  const[refOCst,setRefOCst]=useState({t:null,m:{}})
+  const[refCargando,setRefCargando]=useState(false)
+  const refOC=refOCst.t===tipoRef?refOCst.m:{}
+  const skusRef=[...new Set(allItems.map(i=>skuKey(i.sku)).filter(k=>k&&!skuSinRef(k)))].sort().join("|")
+  useEffect(()=>{
+    if(!skusRef){setRefOCst({t:tipoRef,m:{}});setRefCargando(false);return}
+    let cancel=false;setRefCargando(true)
+    const t=setTimeout(async()=>{ // espera a que termine de escribirse el SKU de una línea manual
+      try{const m=await cargarUltCostoOC(skusRef.split("|"),tipoRef);if(!cancel)setRefOCst({t:tipoRef,m})}
+      catch(e){console.warn("[última OC]",e);if(!cancel)setRefOCst({t:tipoRef,m:{}})}
+      finally{if(!cancel)setRefCargando(false)}
+    },350)
+    return()=>{cancel=true;clearTimeout(t)}
+  },[skusRef,tipoRef])
+  // En importación, una línea de Reposición sin FOB cargado aún trae el costo BSALE en pesos: no se compara
+  const costoCmp=i=>isI&&i.source!=="manual"&&!i.costo_usd_ok?null:i.costo_unitario
+  const obsCostoOC=i=>{
+    const r=refOC[skuKey(i.sku)]?.ult,c=costoCmp(i),v=varCostoOC(c,r)
+    if(!v||Math.abs(v)<umbralVar)return null
+    const F=x=>isI?fUD(x):fmt(x)
+    return{sku:i.sku,n:"alerta",t:`${(i.producto||i.sku).slice(0,34)}: costo ${F(c)} ${v>0?"sube":"baja"} ${fVarPct(v).slice(1)} contra ${F(r.c)} de la última OC (${r.oc}, ${fDMY(r.f)}${prov&&r.prov&&r.prov!==prov?", otro proveedor":""})`}
+  }
   /* 18-oct-2026: controles de compra. Contrastan cada línea con el cálculo de reposición y dejan constancia en el historial de la OC.
      Son avisos, no bloqueos: la decisión de comprar sigue siendo de quien firma, pero queda trazada. */
   const v2Map=useMemo(()=>{const m={};(v2App||[]).forEach(r=>{m[String(r.sku).trim().toUpperCase()]=r});return m},[v2App])
@@ -2206,7 +2296,7 @@ function SolView({cart,setCart,provs,users,sucursales=[],cu,setOcs,addFirma,goOC
   const nomDest=tiendaDest?((sucursales||[]).find(x=>x.id===tiendaDest)?.nombre||tiendaDest):""
   const controlarCompra=()=>{
     const obs=[]
-    allItems.forEach(i=>{
+    const controlLinea=i=>{
       if(!i.sku||String(i.sku).startsWith("MANUAL-")){if(i.source==="manual")obs.push({sku:i.sku,n:"info",t:`${(i.producto||"Producto manual").slice(0,34)}: línea manual, sin validación contra la demanda`});return}
       const r=v2Map[String(i.sku).trim().toUpperCase()]
       const cant=Number(i.cp||i.cantidad)||0
@@ -2233,7 +2323,9 @@ function SolView({cart,setCart,provs,users,sucursales=[],cu,setOcs,addFirma,goOC
       if(dem>0&&necesita&&!(sug>0&&cant>sug*1.5)){const dias=((t?t.pos:(Number(r.posicion)||0))+cant)/dem;const tope=((Number(r.periodo_cubrir)||90)+(Number(r.lead_time_dias)||30)+(Number(r.dias_emergencia)||5))*1.5;if(dias>tope)obs.push({sku:i.sku,n:"alerta",t:`${nom}: dejaría ${Math.round(dias)} días de cobertura${base} (el máximo razonable es ${Math.round(tope)})`})}
       if(!isI){const c0=Number(r.costo_unitario)||0,c=Number(i.costo_unitario)||0;if(c0>0&&c>0&&Math.abs(c-c0)/c0>0.25)obs.push({sku:i.sku,n:"alerta",t:`${nom}: costo ${fmt(c)} contra ${fmt(c0)} en inventario (${Math.round((c-c0)/c0*100)}%)`})}
       if(r.proveedor_id&&prov&&r.proveedor_id!==prov)obs.push({sku:i.sku,n:"info",t:`${nom}: habitualmente se compra a ${r.proveedor_nombre||r.proveedor_id}`})
-    })
+    }
+    // 04-dic-2026: el control de precio corre también para líneas manuales y SKUs fuera del cálculo de reposición
+    allItems.forEach(i=>{controlLinea(i);const oc=obsCostoOC(i);if(oc)obs.push(oc)})
     return obs
   }
   const obsCompra=controlarCompra()
@@ -2256,14 +2348,10 @@ function SolView({cart,setCart,provs,users,sucursales=[],cu,setOcs,addFirma,goOC
     if(!pend.length)return
     let cancel=false
     ;(async()=>{
-      const impIds=(ocs||[]).filter(o=>o.tipo_oc==="Importación"&&!["Rechazada","Anulada"].includes(o.estado)&&(o.total_usd||0)<5000000).map(o=>o.id)
-      if(!impIds.length)return
-      const{data}=await supabase.from('oc_items').select('sku,costo_unitario,oc_id').in('oc_id',impIds).in('sku',pend.map(i=>i.sku))
-      if(cancel||!data)return
-      const fechaOC={};(ocs||[]).forEach(o=>{fechaOC[o.id]=o.fecha_creacion||""})
-      const ult={}
-      data.forEach(r=>{const c=Number(r.costo_unitario)||0;if(c<=0||c>=1000)return;const f=fechaOC[r.oc_id]||"";if(!ult[r.sku]||f>ult[r.sku].f)ult[r.sku]={c,f}})
-      setCart(p=>{const n={...p};for(const k of Object.keys(n)){const it=n[k];if(it.costo_usd_ok)continue;const u=ult[it.sku];if(u)n[k]={...it,costo_clp_ref:it.costo_clp_ref??it.costo_unitario,costo_unitario:u.c,costo_original:u.c,costo_modificado:false,costo_usd_ok:true}}return n})
+      // 04-dic-2026: el FOB precargado sale del mismo cálculo que la columna "Últ. OC" (misma OC de referencia)
+      let ult={};try{ult=await cargarUltCostoOC(pend.map(i=>i.sku),"Importación")}catch(e){console.warn("[Fase 0] último FOB:",e);return}
+      if(cancel)return
+      setCart(p=>{const n={...p};for(const k of Object.keys(n)){const it=n[k];if(it.costo_usd_ok)continue;const u=ult[skuKey(it.sku)]?.ult;if(u)n[k]={...it,costo_clp_ref:it.costo_clp_ref??it.costo_unitario,costo_unitario:u.c,costo_original:u.c,costo_modificado:false,costo_usd_ok:true}}return n})
     })()
     return()=>{cancel=true}
   },[isI,Object.keys(cart).join(",")])
@@ -2303,6 +2391,9 @@ function SolView({cart,setCart,provs,users,sucursales=[],cu,setOcs,addFirma,goOC
     // 18-oct-2026: controles de compra contra el cálculo de reposición
     const obsControl=controlarCompra()
     const alertasControl=obsControl.filter(o=>o.n==="alerta")
+    // 04-dic-2026: resumen de cambios de precio contra la última OC (queda en el historial para quien aprueba)
+    const varPrecio=allItems.map(i=>varCostoOC(costoCmp(i),refOC[skuKey(i.sku)]?.ult)).filter(v=>v&&Math.abs(v)>=umbralVar)
+    const txtPrecio=varPrecio.length?` · Costo vs última OC: ${varPrecio.length} producto(s) con variación de ±${Math.round(umbralVar*100)}% o más (${(n=>`${n} ${n===1?"sube":"suben"}`)(varPrecio.filter(v=>v>0).length)}, ${(n=>`${n} ${n===1?"baja":"bajan"}`)(varPrecio.filter(v=>v<0).length)})`:""
     if(alertasControl.length&&!borrador){
       const lista=alertasControl.slice(0,10).map(o=>`• ${o.t}`).join("\n")
       if(!window.confirm(`⚠ ${alertasControl.length} observación(es) de control antes de enviar:\n\n${lista}${alertasControl.length>10?`\n… y ${alertasControl.length-10} más`:""}\n\nQuedarán registradas en el historial para quien apruebe.\n¿Enviar de todas formas? (Cancelar para corregir)`))return
@@ -2346,7 +2437,7 @@ function SolView({cart,setCart,provs,users,sucursales=[],cu,setOcs,addFirma,goOC
         await supabase.from('productos').update({costo_unitario:item.costo_unitario}).eq('sku',item.sku)
       }
     }
-    await addFirma(id,`${borrador?"Borrador creado":"Solicitud creada"} con ${items.length} producto(s)${fVenc?` · vencimiento OC ${fDMY(fVenc)}`:""}${obsControl.length?` · Controles de compra: ${alertasControl.length} alerta(s), ${obsControl.length-alertasControl.length} aviso(s)${alertasControl.length?" — "+alertasControl.slice(0,4).map(o=>o.t).join("; ").slice(0,380):""}`:" · Controles de compra: sin observaciones"}`)
+    await addFirma(id,`${borrador?"Borrador creado":"Solicitud creada"} con ${items.length} producto(s)${fVenc?` · vencimiento OC ${fDMY(fVenc)}`:""}${txtPrecio}${obsControl.length?` · Controles de compra: ${alertasControl.length} alerta(s), ${obsControl.length-alertasControl.length} aviso(s)${alertasControl.length?" — "+alertasControl.slice(0,4).map(o=>o.t).join("; ").slice(0,380):""}`:" · Controles de compra: sin observaciones"}`)
     // ⭐ Notificar a Dir. Negocios que hay una OC pendiente de su aprobación (un borrador no notifica)
     if(notificarFlujo&&!borrador){
       const pv=provs.find(p=>p.id===prov)
@@ -2453,9 +2544,9 @@ function SolView({cart,setCart,provs,users,sucursales=[],cu,setOcs,addFirma,goOC
         {/* Products from Reposición */}
         {sel.length>0&&<><div style={{fontSize:12,fontWeight:700,color:"#1D4E89",textTransform:"uppercase",marginBottom:6}}>Productos desde reposición ({sel.length}){obsCompra.some(o=>o.n==="alerta")&&<span style={{marginLeft:10,textTransform:"none",color:"#92400E",fontWeight:600}}>· ⚠ {obsCompra.filter(o=>o.n==="alerta").length} alerta(s) de control: revisa las líneas marcadas</span>}</div>
         <table style={{width:"100%",borderCollapse:"collapse",fontSize:12,marginBottom:16}}>
-          <thead><tr style={{background:"#F8F8FA"}}><th style={{padding:"8px",textAlign:"left",fontSize:11,fontWeight:700,color:"#6E6E73",borderBottom:"2px solid #E5E7EB"}}>Producto</th><th style={{padding:"8px",textAlign:"right",fontSize:11,fontWeight:700,borderBottom:"2px solid #E5E7EB"}}>Cantidad</th><th style={{padding:"8px",textAlign:"right",fontSize:11,fontWeight:700,borderBottom:"2px solid #E5E7EB"}}>Costo U.</th><th style={{padding:"8px",textAlign:"right",fontSize:11,fontWeight:700,borderBottom:"2px solid #E5E7EB"}}>Subtotal</th><th style={{padding:"8px",borderBottom:"2px solid #E5E7EB",width:36}}></th></tr></thead>
+          <thead><tr style={{background:"#F8F8FA"}}><th style={{padding:"8px",textAlign:"left",fontSize:11,fontWeight:700,color:"#6E6E73",borderBottom:"2px solid #E5E7EB"}}>Producto</th><th style={{padding:"8px",textAlign:"right",fontSize:11,fontWeight:700,borderBottom:"2px solid #E5E7EB"}}>Cantidad</th><th style={{padding:"8px",textAlign:"right",fontSize:11,fontWeight:700,borderBottom:"2px solid #E5E7EB"}}>Costo U.</th><th title={`Costo unitario de la última OC de este producto (${isI?"FOB USD":"neto"}) y variación del costo de esta línea. Alerta desde ±${Math.round(umbralVar*100)}%. Pasa el mouse para ver proveedor y estado.`} style={{padding:"8px",textAlign:"right",fontSize:11,fontWeight:700,borderBottom:"2px solid #E5E7EB",whiteSpace:"nowrap"}}>Últ. OC</th><th style={{padding:"8px",textAlign:"right",fontSize:11,fontWeight:700,borderBottom:"2px solid #E5E7EB"}}>Subtotal</th><th style={{padding:"8px",borderBottom:"2px solid #E5E7EB",width:36}}></th></tr></thead>
           <tbody>{sel.map((i,idx)=><tr key={idx} style={{borderBottom:"1px solid #F4F5F7"}}>
-            <td style={{padding:"8px"}}><div style={{fontWeight:600}}>{i.producto}</div><div style={{fontSize:11,color:"#AEAEB2"}}>{i.sku}</div>{obsPorSku[i.sku]?.length>0&&(()=>{const ob=obsPorSku[i.sku];const al=ob.some(o=>o.n==="alerta");return <div title={ob.map(o=>o.t).join("\n")} style={{display:"inline-block",marginTop:4,fontSize:11.5,fontWeight:600,padding:"2px 8px",borderRadius:6,background:al?"#FFFBEB":"#F3F4F6",color:al?"#92400E":"#6B7280",border:"1px solid "+(al?"#F5C77E":"#E5E7EB")}}>{al?"⚠":"ⓘ"} {ob[0].t.split(": ").slice(1).join(": ")}{ob.length>1?` (+${ob.length-1})`:""}</div>})()}</td>
+            <td style={{padding:"8px"}}><div style={{fontWeight:600}}>{i.producto}</div><div style={{fontSize:11,color:"#AEAEB2"}}>{i.sku}</div>{obsPorSku[i.sku]?.length>0&&(()=>{const ob=obsPorSku[i.sku];const al=ob.some(o=>o.n==="alerta");return <div title={ob.map(o=>o.t).join("\n")} style={{display:"inline-block",marginTop:4,fontSize:11.5,fontWeight:600,padding:"2px 8px",borderRadius:6,background:al?"#FFFBEB":"#F3F4F6",color:al?"#92400E":"#6B7280",border:"1px solid "+(al?"#F5C77E":"#E5E7EB")}}>{al?"⚠":"ⓘ"} {(ob.find(o=>o.n==="alerta")||ob[0]).t.split(": ").slice(1).join(": ")}{ob.length>1?` (+${ob.length-1})`:""}</div>})()}</td>
             <td style={{padding:"8px",textAlign:"right"}}>
               <input type="number" min={0} value={i.cp||0}
                 onChange={e=>setCart(p=>({...p,[i.sku]:{...p[i.sku],cp:Math.max(0,Number(e.target.value))}}))}
@@ -2469,6 +2560,7 @@ function SolView({cart,setCart,provs,users,sucursales=[],cu,setOcs,addFirma,goOC
                 title={i.costo_modificado?`Original: ${tipo==="Importación"?fUD(i.costo_original):fmt(i.costo_original)}`:((i.costo_unitario||0)===0?"⚠ Costo en $0":"Costo unitario")}/>
               {i.costo_modificado&&<div style={{fontSize:10.5,color:"#B25E09",marginTop:2,fontWeight:600}}>✏ modificado</div>}
             </td>
+            <td style={{padding:"8px",textAlign:"right"}}><CeldaUltOC c={costoCmp(i)} r={refOC[skuKey(i.sku)]} isI={isI} umbral={umbralVar} provSel={prov} provs={provs} cargando={refCargando} onUsar={x=>setCosto(i.sku,x)}/></td>
             <td style={{padding:"8px",textAlign:"right",fontWeight:600}}>{tipo==="Importación"?fU(i.cp*(i.costo_unitario||0)):fmt(i.cp*(i.costo_unitario||0))}</td>
             <td style={{padding:"4px",textAlign:"center"}}>
               <button onClick={()=>setCart(p=>{const n={...p};delete n[i.sku];return n})} title="Eliminar"
@@ -2575,13 +2667,14 @@ function SolView({cart,setCart,provs,users,sucursales=[],cu,setOcs,addFirma,goOC
         </div>}
 
         {manualItems.length>0&&<table style={{width:"100%",borderCollapse:"collapse",fontSize:12,marginBottom:12}}>
-          <thead><tr style={{background:"#5B2C6F08"}}><th style={{padding:"6px",textAlign:"left",fontSize:11,fontWeight:700,color:"#5B2C6F",borderBottom:"1px solid #5B2C6F30"}}>Producto</th><th style={{padding:"6px",fontSize:11,fontWeight:700,color:"#5B2C6F",borderBottom:"1px solid #5B2C6F30"}}>SKU</th><th style={{padding:"6px",fontSize:11,fontWeight:700,color:"#5B2C6F",borderBottom:"1px solid #5B2C6F30"}}>Tipo</th><th style={{padding:"6px",textAlign:"right",fontSize:11,fontWeight:700,borderBottom:"1px solid #5B2C6F30"}}>Cant.</th><th style={{padding:"6px",textAlign:"right",fontSize:11,fontWeight:700,borderBottom:"1px solid #5B2C6F30"}}>Costo U.</th><th style={{padding:"6px",textAlign:"right",fontSize:11,fontWeight:700,borderBottom:"1px solid #5B2C6F30"}}>Subtotal</th><th style={{width:30,borderBottom:"1px solid #5B2C6F30"}}></th></tr></thead>
+          <thead><tr style={{background:"#5B2C6F08"}}><th style={{padding:"6px",textAlign:"left",fontSize:11,fontWeight:700,color:"#5B2C6F",borderBottom:"1px solid #5B2C6F30"}}>Producto</th><th style={{padding:"6px",fontSize:11,fontWeight:700,color:"#5B2C6F",borderBottom:"1px solid #5B2C6F30"}}>SKU</th><th style={{padding:"6px",fontSize:11,fontWeight:700,color:"#5B2C6F",borderBottom:"1px solid #5B2C6F30"}}>Tipo</th><th style={{padding:"6px",textAlign:"right",fontSize:11,fontWeight:700,borderBottom:"1px solid #5B2C6F30"}}>Cant.</th><th style={{padding:"6px",textAlign:"right",fontSize:11,fontWeight:700,borderBottom:"1px solid #5B2C6F30"}}>Costo U.</th><th title={`Costo unitario de la última OC de este SKU (${isI?"FOB USD":"neto"}) y variación del costo de esta línea. Alerta desde ±${Math.round(umbralVar*100)}%.`} style={{padding:"6px",textAlign:"right",fontSize:11,fontWeight:700,borderBottom:"1px solid #5B2C6F30",whiteSpace:"nowrap"}}>Últ. OC</th><th style={{padding:"6px",textAlign:"right",fontSize:11,fontWeight:700,borderBottom:"1px solid #5B2C6F30"}}>Subtotal</th><th style={{width:30,borderBottom:"1px solid #5B2C6F30"}}></th></tr></thead>
           <tbody>{manualItems.map(i=><tr key={i.id} style={{borderBottom:"1px solid #F4F5F7"}}>
             <td style={{padding:"4px"}}><input value={i.producto} onChange={e=>updManual(i.id,"producto",e.target.value)} placeholder="Nombre..." style={{...css.input,padding:"6px 8px",fontSize:12}}/></td>
             <td style={{padding:"4px"}}><input value={i.sku} onChange={e=>updManual(i.id,"sku",e.target.value)} placeholder="SKU..." style={{...css.input,padding:"6px 8px",fontSize:12,width:100}}/></td>
             <td style={{padding:"4px"}}><input value={i.tipo_producto} onChange={e=>updManual(i.id,"tipo_producto",e.target.value)} placeholder="Tipo..." style={{...css.input,padding:"6px 8px",fontSize:12,width:100}}/></td>
             <td style={{padding:"4px"}}><input type="number" value={i.cantidad} onChange={e=>updManual(i.id,"cantidad",Number(e.target.value))} style={{...css.input,padding:"6px 8px",fontSize:12,width:70,textAlign:"right"}}/></td>
             <td style={{padding:"4px"}}><input type="number" value={i.costo_unitario} onChange={e=>updManual(i.id,"costo_unitario",Number(e.target.value))} style={{...css.input,padding:"6px 8px",fontSize:12,width:80,textAlign:"right"}}/></td>
+            <td style={{padding:"4px 6px",textAlign:"right"}}>{skuKey(i.sku)&&!skuSinRef(i.sku)?<CeldaUltOC c={i.costo_unitario} r={refOC[skuKey(i.sku)]} isI={isI} umbral={umbralVar} provSel={prov} provs={provs} cargando={refCargando} onUsar={x=>updManual(i.id,"costo_unitario",x)}/>:<span style={{fontSize:11,color:"#AEAEB2"}}>—</span>}</td>
             <td style={{padding:"4px",textAlign:"right",fontWeight:600}}>{tipo==="Importación"?fU(i.cantidad*i.costo_unitario):fmt(i.cantidad*i.costo_unitario)}</td>
             <td style={{padding:"4px"}}><button onClick={()=>delManual(i.id)} style={{background:"#B4231812",color:"#B42318",border:"none",borderRadius:4,padding:"4px 6px",cursor:"pointer",fontSize:11}}>✕</button></td>
           </tr>)}</tbody>
@@ -2616,11 +2709,11 @@ function SolView({cart,setCart,provs,users,sucursales=[],cu,setOcs,addFirma,goOC
     </div>
     {obsCompra.length>0&&<div style={{marginTop:14,border:"1px solid "+(obsCompra.some(o=>o.n==="alerta")?"#F5C77E":"#E5E7EB"),background:obsCompra.some(o=>o.n==="alerta")?"#FFFBEB":"#F9FAFB",borderRadius:10,padding:"10px 14px"}}>
       <div style={{fontSize:12,fontWeight:700,color:obsCompra.some(o=>o.n==="alerta")?"#92400E":"#374151",marginBottom:4}}>Controles de compra · {obsCompra.filter(o=>o.n==="alerta").length} alerta(s) · {obsCompra.filter(o=>o.n==="info").length} aviso(s)</div>
-      <div style={{fontSize:11,color:"#6B7280",marginBottom:6}}>Contrastan cada línea con el cálculo de reposición {tiendaDest?<>de <b>{nomDest}</b> (destino de la OC)</>:"de la empresa"}. No bloquean el envío, pero quedan registrados en el historial para quien apruebe.</div>
+      <div style={{fontSize:11,color:"#6B7280",marginBottom:6}}>Contrastan cada línea con el cálculo de reposición {tiendaDest?<>de <b>{nomDest}</b> (destino de la OC)</>:"de la empresa"} y su costo con el de la última OC del producto (alerta desde ±{Math.round(umbralVar*100)}%). No bloquean el envío, pero quedan registrados en el historial para quien apruebe.</div>
       {obsCompra.slice(0,12).map((o,k)=><div key={k} style={{fontSize:12,color:o.n==="alerta"?"#92400E":"#6B7280",padding:"2px 0"}}>{o.n==="alerta"?"⚠":"ⓘ"} {o.t}</div>)}
       {obsCompra.length>12&&<div style={{fontSize:12,color:"#6B7280"}}>… y {obsCompra.length-12} más</div>}
     </div>}
-    <div style={{marginTop:14}}><Bt v="pri" full dis={!prov||!fEst||!fVenc||saving||(sel.length===0&&manualItems.length===0)} onClick={()=>submit(false)} ic="✍️">{saving?"Procesando...":"Firmar y enviar solicitud"}</Bt><div style={{height:8}}/><Bt v="gry" full dis={!prov||saving||(sel.length===0&&manualItems.length===0)} onClick={()=>submit(true)} ic="✎">Guardar como borrador (no se envía a aprobación)</Bt></div>
+    <div style={{marginTop:14}}><Bt v="pri" full dis={!prov||!fEst||!fVenc||saving||refCargando||(sel.length===0&&manualItems.length===0)} onClick={()=>submit(false)} ic="✍️">{saving?"Procesando...":refCargando?"Revisando el costo de la última OC…":"Firmar y enviar solicitud"}</Bt><div style={{height:8}}/><Bt v="gry" full dis={!prov||saving||refCargando||(sel.length===0&&manualItems.length===0)} onClick={()=>submit(true)} ic="✎">Guardar como borrador (no se envía a aprobación)</Bt></div>
   </div>
 }
 
@@ -4420,6 +4513,19 @@ La OC original ${oc.id} quedó en estado "Dividida".`)
   }
 
   useEffect(()=>{supabase.from('oc_items').select('*').eq('oc_id',oc.id).then(r=>{const d=r.data||[];setItems(d);const q={};const pq={};d.forEach(i=>{q[i.id]=i.cantidad_pedida||0;pq[i.id]=i.cantidad_confirmada||i.cantidad_pedida||0});setRecQty(q);setProvQty(pq)})},[oc.id])
+  // 04-dic-2026: costo de la última OC anterior a esta, por producto (alerta de cambio de precio para quien aprueba)
+  const umbralVar=umbralVarOC(config)
+  const[refOC,setRefOC]=useState({})
+  const[refCargando,setRefCargando]=useState(true)
+  const skusRefDet=[...new Set(items.map(i=>skuKey(i.sku)).filter(k=>k&&!skuSinRef(k)))].sort().join("|")
+  useEffect(()=>{
+    if(!skusRefDet){setRefOC({});setRefCargando(false);return}
+    let cancel=false;setRefCargando(true)
+    cargarUltCostoOC(skusRefDet.split("|"),isI?"Importación":"Nacional",oc).then(m=>{if(!cancel)setRefOC(m)}).catch(e=>{console.warn("[última OC]",e);if(!cancel)setRefOC({})}).finally(()=>{if(!cancel)setRefCargando(false)})
+    return()=>{cancel=true}
+  },[skusRefDet,oc.id,isI])
+  const cambiosCosto=items.map(i=>{const r=refOC[skuKey(i.sku)]?.ult;const v=varCostoOC(i.costo_unitario,r);return v&&Math.abs(v)>=umbralVar?{i,r,v}:null}).filter(Boolean)
+  const ocEnAprobacion=["Borrador","Pend. Dir. Negocios","Proyectar costeo","Pend. Dir. Finanzas"].includes(oc.estado)||!!oc.reaprobacion_pendiente
   useEffect(()=>{supabase.from('documentos_import').select('*').eq('oc_id',oc.id).order('created_at',{ascending:false}).then(r=>{console.log("Loaded docs for OC:",oc.id,r.data?.length,"docs",r.error);setDocs(r.data||[])})},[oc.id])
 
   // ⭐ Recepciones parciales (guías + facturas)
@@ -5151,7 +5257,7 @@ La OC original ${oc.id} quedó en estado "Dividida".`)
     {(oc.monto_aprobado_clp!=null&&Math.round(oc.monto_aprobado_clp)!==Math.round(oc.total_clp||0))&&<div style={{fontSize:12,color:"#B25E09",marginBottom:10}}>Monto aprobado {fmt(oc.monto_aprobado_clp)} · monto actual {fmt(oc.total_clp)}</div>}
     {/* 18-oct-2026: ficha con pestañas (paso 3 de la homologación); los botones de exportar quedan siempre visibles */}
     <div style={{display:"flex",alignItems:"center",gap:2,flexWrap:"wrap",borderBottom:"1px solid #E5E7EB",margin:"4px 0 14px",position:"sticky",top:46,background:"#F7F8FA",zIndex:4,paddingTop:4}}>
-      {[["resumen","Resumen"],["productos",`Productos (${items.length})`],["pagos",`Pagos (${pagos.length})`],["documentos","Facturas y documentos"],["recepcion","Recepción"],...(isI?[["importacion","Importación"]]:[]),["historial",`Historial (${firmas.length})`]].map(([k,l])=><button key={k} onClick={()=>setTabF(k)} style={{padding:"8px 12px",fontSize:12,fontWeight:tabF===k?700:500,color:tabF===k?"#16213E":"#6B7280",background:"none",border:"none",borderBottom:"2px solid "+(tabF===k?"#16213E":"transparent"),cursor:"pointer",whiteSpace:"nowrap"}}>{l}</button>)}
+      {[["resumen","Resumen"],["productos",`Productos (${items.length})${ocEnAprobacion&&cambiosCosto.length?` · ⚠ ${cambiosCosto.length} ${cambiosCosto.length===1?"cambia":"cambian"} de costo`:""}`],["pagos",`Pagos (${pagos.length})`],["documentos","Facturas y documentos"],["recepcion","Recepción"],...(isI?[["importacion","Importación"]]:[]),["historial",`Historial (${firmas.length})`]].map(([k,l])=><button key={k} onClick={()=>setTabF(k)} style={{padding:"8px 12px",fontSize:12,fontWeight:tabF===k?700:500,color:tabF===k?"#16213E":"#6B7280",background:"none",border:"none",borderBottom:"2px solid "+(tabF===k?"#16213E":"transparent"),cursor:"pointer",whiteSpace:"nowrap"}}>{l}</button>)}
       <div style={{flex:1}}/>
       {puedeAdmOC&&<button onClick={()=>setCambioEst({nuevo:"",comentario:"",liberar:!!oc.reaprobacion_pendiente,guardando:false})} title="Cambiar el estado de la OC (queda en la bitácora)" style={{padding:"5px 12px",borderRadius:8,fontSize:12,fontWeight:700,background:"#16213E",color:"#fff",border:"1px solid #16213E",cursor:"pointer",marginLeft:4}}>⚙ Cambiar estado</button>}
       {cambioEst&&<div onClick={()=>!cambioEst.guardando&&setCambioEst(null)} style={{position:"fixed",inset:0,background:"rgba(15,23,42,.45)",zIndex:400,display:"flex",alignItems:"center",justifyContent:"center",padding:16}}>
@@ -5284,6 +5390,7 @@ La OC original ${oc.id} quedó en estado "Dividida".`)
           <th style={{padding:"6px",textAlign:"right",fontSize:11,fontWeight:600,color:"#6E6E73"}}>Sugerido</th>
           <th style={{padding:"6px",textAlign:"right",fontSize:11,fontWeight:600,color:"#6E6E73"}}>Pedido</th>
           <th style={{padding:"6px",textAlign:"right",fontSize:11,fontWeight:600,color:"#6E6E73"}}>Costo U.</th>
+          <th title={`Costo unitario de la última OC anterior a esta con el mismo producto (${isI?"FOB USD":"neto"}) y variación del costo de esta OC. Alerta desde ±${Math.round(umbralVar*100)}%. Pasa el mouse para ver proveedor y estado.`} style={{padding:"6px",textAlign:"right",fontSize:11,fontWeight:600,color:"#6E6E73",whiteSpace:"nowrap"}}>Últ. OC</th>
           <th style={{padding:"6px 8px",textAlign:"right",fontSize:11,fontWeight:600,color:"#6E6E73"}}>Subtotal</th>
           {puedeEditarItems&&<th style={{width:80,padding:"6px"}}></th>}
         </tr></thead>
@@ -5294,6 +5401,7 @@ La OC original ${oc.id} quedó en estado "Dividida".`)
             <td style={{padding:"6px",textAlign:"right",color:"#6E6E73"}}>{fN(i.cantidad_sugerida)}</td>
             <td style={{padding:"6px"}}><input type="number" min={0} value={editDraft.cantidad_pedida||0} onChange={e=>setEditDraft({...editDraft,cantidad_pedida:e.target.value})} style={{...css.input,padding:"5px 8px",fontSize:12,width:80,textAlign:"right"}}/></td>
             <td style={{padding:"6px"}}><input type="number" min={0} step="any" value={editDraft.costo_unitario||0} onChange={e=>setEditDraft({...editDraft,costo_unitario:e.target.value})} style={{...css.input,padding:"5px 8px",fontSize:12,width:90,textAlign:"right"}}/></td>
+            <td style={{padding:"6px",textAlign:"right"}}>{skuSinRef(i.sku)?<span style={{fontSize:11,color:"#AEAEB2"}}>—</span>:<CeldaUltOC c={editDraft.costo_unitario} r={refOC[skuKey(i.sku)]} isI={isI} umbral={umbralVar} provSel={oc.proveedor_id} provs={provs} cargando={refCargando} onUsar={x=>setEditDraft({...editDraft,costo_unitario:x})}/>}</td>
             <td style={{padding:"6px 8px",textAlign:"right",fontWeight:600}}>{isI?fUD((Number(editDraft.cantidad_pedida)||0)*(Number(editDraft.costo_unitario)||0),2):fmt((Number(editDraft.cantidad_pedida)||0)*(Number(editDraft.costo_unitario)||0))}</td>
             <td style={{padding:"6px"}}><div style={{display:"flex",gap:4}}><button onClick={()=>saveItemEdit(i)} disabled={savingEdit} style={{padding:"4px 8px",fontSize:12,background:"#1E7A44",color:"#fff",border:"none",borderRadius:4,cursor:"pointer",fontWeight:600}}>✓</button><button onClick={cancelEdit} style={{padding:"4px 8px",fontSize:12,background:"#6E6E73",color:"#fff",border:"none",borderRadius:4,cursor:"pointer"}}>✕</button></div></td>
           </tr>
@@ -5302,6 +5410,7 @@ La OC original ${oc.id} quedó en estado "Dividida".`)
             <td style={{padding:"6px",textAlign:"right",color:"#6E6E73"}}>{fN(i.cantidad_sugerida)}</td>
             <td style={{padding:"6px",textAlign:"right",color:"#1D4E89",fontWeight:700}}>{fN(i.cantidad_pedida)}</td>
             <td style={{padding:"6px",textAlign:"right"}}>{isI?fUD(i.costo_unitario):fmt(i.costo_unitario)}</td>
+            <td style={{padding:"6px",textAlign:"right"}}>{skuSinRef(i.sku)?<span style={{fontSize:11,color:"#AEAEB2"}}>—</span>:<CeldaUltOC c={i.costo_unitario} r={refOC[skuKey(i.sku)]} isI={isI} umbral={umbralVar} provSel={oc.proveedor_id} provs={provs} cargando={refCargando}/>}</td>
             <td style={{padding:"6px 8px",textAlign:"right",fontWeight:600}}>{isI?fUD((i.cantidad_pedida||0)*(i.costo_unitario||0),2):fmt((i.cantidad_pedida||0)*(i.costo_unitario||0))}</td>
             {puedeEditarItems&&<td style={{padding:"6px"}}><div style={{display:"flex",gap:4}}>
               <button onClick={()=>startEditItem(i)} disabled={!!editingItem||addingItem} style={{padding:"4px 8px",fontSize:12,background:"#1D4E8915",color:"#1D4E89",border:"1px solid #1D4E8930",borderRadius:4,cursor:"pointer",fontWeight:600,opacity:editingItem||addingItem?0.4:1}} title="Editar">✏</button>
@@ -5314,6 +5423,7 @@ La OC original ${oc.id} quedó en estado "Dividida".`)
           <td style={{padding:"6px",textAlign:"right",color:"#AEAEB2"}}>—</td>
           <td style={{padding:"6px"}}><input type="number" min={0} value={newItem.cantidad_pedida||0} onChange={e=>setNewItem({...newItem,cantidad_pedida:Number(e.target.value)})} style={{...css.input,padding:"5px 8px",fontSize:12,width:80,textAlign:"right"}}/></td>
           <td style={{padding:"6px"}}><input type="number" min={0} step="any" value={newItem.costo_unitario||0} onChange={e=>setNewItem({...newItem,costo_unitario:Number(e.target.value)})} style={{...css.input,padding:"5px 8px",fontSize:12,width:90,textAlign:"right"}}/></td>
+          <td style={{padding:"6px",textAlign:"right",color:"#AEAEB2"}}>—</td>
           <td style={{padding:"6px 8px",textAlign:"right",fontWeight:600}}>{fmt((newItem.cantidad_pedida||0)*(newItem.costo_unitario||0))}</td>
           <td style={{padding:"6px"}}><div style={{display:"flex",gap:4}}><button onClick={saveNewItem} disabled={savingEdit} style={{padding:"4px 8px",fontSize:12,background:"#1E7A44",color:"#fff",border:"none",borderRadius:4,cursor:"pointer",fontWeight:600}}>✓</button><button onClick={()=>{setAddingItem(false);setNewItem({producto:"",sku:"",cantidad_pedida:0,costo_unitario:0})}} style={{padding:"4px 8px",fontSize:12,background:"#6E6E73",color:"#fff",border:"none",borderRadius:4,cursor:"pointer"}}>✕</button></div></td>
         </tr>}
@@ -5465,6 +5575,14 @@ La OC original ${oc.id} quedó en estado "Dividida".`)
         }
         close()
       }} ic="✓">{provVerificado?"Confirmar proforma del proveedor":"⚠ Marcá la casilla de verificación"}</Bt>
+    </div>}
+
+    {/* 04-dic-2026: cambio de precio contra la última OC de cada producto, a la vista de quien aprueba */}
+    {ocEnAprobacion&&cambiosCosto.length>0&&<div role="alert" style={{marginTop:16,background:"#FFFBEB",border:"1px solid #F5C77E",borderLeft:"4px solid #B25E09",borderRadius:10,padding:"9px 12px",fontSize:12.5,color:"#92400E",lineHeight:1.55}}>
+      <div style={{fontWeight:800}}>⚠ {cambiosCosto.length} de {items.length} producto(s) con costo distinto a su última OC (±{Math.round(umbralVar*100)}% o más)</div>
+      {cambiosCosto.slice(0,6).map(({i,r,v})=><div key={i.id}>{v>0?"▲":"▼"} {(i.producto||i.sku).slice(0,48)}: {isI?fUD(i.costo_unitario):fmt(i.costo_unitario)} contra {isI?fUD(r.c):fmt(r.c)} en {r.oc} del {fDMY(r.f)}{r.prov&&r.prov!==oc.proveedor_id?" (otro proveedor)":""} → <b>{fVarPct(v)}</b></div>)}
+      {cambiosCosto.length>6&&<div>… y {cambiosCosto.length-6} más</div>}
+      <button type="button" onClick={()=>setTabF("productos")} style={{display:"block",marginTop:4,border:"none",background:"none",padding:0,color:"#1D4E89",fontWeight:700,fontSize:12.5,cursor:"pointer",textDecoration:"underline"}}>Ver el detalle en Productos</button>
     </div>}
 
     {/* ⭐ v47: Campo de comentario obligatorio para transiciones */}
