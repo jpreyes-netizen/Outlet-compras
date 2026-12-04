@@ -712,6 +712,7 @@ const LOG_MENU = [
       {l:'Histórico', hoja:'bitacora', sub:'hist'},
       {l:'Cumplimiento', hoja:'bitacora', sub:'cumpl'},
       {l:'Prioridad de inventario', hoja:'bitacora', sub:'riesgo'},
+      {l:'Planificación de turnos y tareas', hoja:'planif', si:c=>!!c.planPerm},
     ]},
   ]},
   {k:'config', l:'Configuración', grupos:[
@@ -43193,7 +43194,8 @@ export function LogisticaApp({cu:cuErp, setAppActual}) {
       case 'bitacora': return wrapEB('bitacora', <>
         {/* Franja 'Tu gestión' (solo lectura pmo_*, identidad real del login). BitacoraView no se modifica. */}
         {cuErp?.id && <PmoResumenHoy cu={cuErp} onAbrir={()=>setTab('gestion')}/>}
-        <BitacoraView key={`bit-${repoKey}`} cu={cuRender} sucs={sucs} nav={navEf} onSub={onSub} embebido/>
+        <BitacoraView key={`bit-${repoKey}`} cu={cuRender} sucs={sucs} nav={navEf} onSub={onSub} embebido
+          planPerm={planPerm} onAbrirPlan={()=>ir('planif')}/>
       </>)
       // Gestión (PMO embebido): usa cuErp = identidad real del login (usuarios.id), no el rol logístico ni el simulado
       case 'gestion': return wrapEB('gestion', cuErp?.id
