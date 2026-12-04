@@ -50,6 +50,10 @@ self.addEventListener('fetch', ev => {
   // Todo lo que no sea del propio origen (Supabase, Storage, APIs) va directo a la red.
   if (url.origin !== self.location.origin) return
 
+  // La planificación (/planificador/) es una página propia que se abre en un marco:
+  // no es la app y no debe guardarse como /index.html. Va directo a la red.
+  if (url.pathname.startsWith('/planificador/')) return
+
   // Navegación: red primero para que los deploys se tomen de inmediato.
   if (req.mode === 'navigate') {
     ev.respondWith(
