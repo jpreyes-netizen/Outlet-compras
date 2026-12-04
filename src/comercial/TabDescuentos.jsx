@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState, Fragment } from 'react'
+import { useEffect, useMemo, useRef, useState, Fragment } from 'react'
+import { createPortal } from 'react-dom'
 import * as XLSX from 'xlsx'
 import { supabase } from '../supabase'
 
@@ -84,17 +85,31 @@ const btnSec = { padding: '9px 15px', borderRadius: 9, background: '#f2f2f7', co
 const card = { background: '#fff', borderRadius: 14, border: '1px solid #eceaf6', marginBottom: 12 }
 const tit = { padding: '10px 14px 6px', fontWeight: 800, fontSize: 12, textTransform: 'uppercase', letterSpacing: '.04em', color: '#8b88a8' }
 
+// Ventana centrada en la pantalla, con margen y scroll interno: nunca queda cortada abajo.
+// Se monta en <body> para que ningún contenedor de la app la recorte ni la desplace.
 function Modal({ children, onClose, ancho = 620 }) {
-  return (
-    <div style={{ position: 'fixed', inset: 0, background: 'rgba(20,18,30,.5)', backdropFilter: 'blur(6px)', display: 'flex', alignItems: 'flex-end', justifyContent: 'center', zIndex: 220 }} onClick={onClose} data-sin-ayuda="1">
-      <div onClick={e => e.stopPropagation()} style={{ background: '#fff', borderRadius: '18px 18px 0 0', padding: '10px 20px 26px', width: '100%', maxWidth: ancho, maxHeight: '92vh', overflow: 'auto' }}>
-        <div style={{ width: 36, height: 4, borderRadius: 2, background: '#e5e5ea', margin: '0 auto 12px' }} />
+  const cerrar = useRef(onClose)
+  cerrar.current = onClose
+  useEffect(() => {
+    const previo = document.body.style.overflow
+    document.body.style.overflow = 'hidden'            // la página de fondo no se mueve mientras la ventana está abierta
+    return () => { document.body.style.overflow = previo }
+  }, [])
+  return createPortal(
+    <div onClick={() => cerrar.current && cerrar.current()} data-sin-ayuda="1"
+      style={{ position: 'fixed', inset: 0, background: 'rgba(20,18,30,.5)', backdropFilter: 'blur(6px)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 'clamp(10px, 4vh, 40px) 12px', zIndex: 1000 }}>
+      <div role="dialog" aria-modal="true" onClick={e => e.stopPropagation()}
+        style={{ background: '#fff', borderRadius: 18, boxShadow: '0 24px 70px rgba(20,18,30,.30)', padding: '18px 22px 22px', width: '100%', maxWidth: ancho, maxHeight: '100%', overflowY: 'auto', overscrollBehavior: 'contain' }}>
         {children}
       </div>
-    </div>
+    </div>,
+    document.body
   )
 }
 const Cerrar = ({ onClose }) => <button onClick={onClose} aria-label="Cerrar" style={{ width: 30, height: 30, borderRadius: 15, background: '#f2f2f7', border: 'none', fontSize: 14, cursor: 'pointer', color: '#8b88a8', flexShrink: 0 }}>✕</button>
+
+// Nombre de la empresa de la competencia tal como se escribió, sin espacios de más
+const limpiaEmpresa = t => String(t || '').trim().replace(/\s+/g, ' ')
 
 /* ─── Perfil para descuentos (espejo de fn_com_desc_actor en la base) ─── */
 // Sucursal que autoriza y ve el jefe de tienda: la de su ficha (especificación: "su sucursal")
@@ -218,7 +233,7 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
   const [listaManual, setListaManual] = useState('')
   const [pctTxt, setPctTxt] = useState('')
   const [motivo, setMotivo] = useState('tabla_jefatura')
-  const [comp, setComp] = useState({ empresa: '', otra: '', rut: '', fecha: hoyCL(), archivo: null, productos: '', precio: '', despacho: null, instalacion: null, plazo: '' })
+  const [comp, setComp] = useState({ empresa: '', rut: '', fecha: hoyCL(), archivo: null, productos: '', precio: '', despacho: null, instalacion: null, plazo: '' })
   const setC = (k, v) => setComp(p => ({ ...p, [k]: v }))
   const [comentario, setComentario] = useState('')
   const [enviando, setEnviando] = useState(false)
@@ -314,8 +329,7 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
     if (!(pct > 0)) return 'Ingresa el % de descuento que pides.'
     if (bloqueo) return bloqueo
     if (motivo === 'competencia') {
-      const empresa = comp.empresa === '__otra__' ? comp.otra.trim() : comp.empresa
-      if (!empresa) return 'Elige la empresa de la competencia.'
+      if (!limpiaEmpresa(comp.empresa)) return 'Escribe el nombre de la empresa de la competencia.'
       if (!comp.archivo) return 'Adjunta la cotización de la competencia (PDF o imagen).'
       if (!comp.fecha) return 'Indica la fecha de su cotización.'
       const dias = Math.round((new Date(hoyCL() + 'T12:00:00') - new Date(comp.fecha + 'T12:00:00')) / 86400000)
@@ -352,7 +366,7 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
           precio_lista_unit: l.precio_lista_unit, total_lista: l.total_lista, descuento_pct: l.descuento_pct, total: l.total })),
       }
       if (motivo === 'competencia') Object.assign(p, {
-        comp_empresa: comp.empresa === '__otra__' ? comp.otra.trim() : comp.empresa, comp_rut: comp.rut.trim() || null,
+        comp_empresa: limpiaEmpresa(comp.empresa), comp_rut: comp.rut.trim() || null,
         comp_fecha: comp.fecha, comp_archivo_path: path, comp_archivo_nombre: nombreArch, comp_productos: comp.productos.trim() || null,
         comp_precio: compPrecio, comp_incluye_despacho: comp.despacho, comp_incluye_instalacion: comp.instalacion, comp_plazo_entrega: comp.plazo.trim() || null,
       })
@@ -390,7 +404,7 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
   )
 
   return (
-    <Modal onClose={onClose} ancho={720}>
+    <Modal onClose={onClose} ancho={860}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 8 }}>
         <div>
           <div style={{ fontSize: 17, fontWeight: 800 }}>🏷️ Pedir descuento · cotización #{cot.number}</div>
@@ -482,12 +496,7 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
           <div style={{ fontSize: 12, fontWeight: 800, color: '#B25E09', marginBottom: 8 }}>Cotización de la competencia</div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(190px,1fr))', gap: '0 12px' }}>
             <Campo l="Empresa">
-              <select className="com-inp" value={comp.empresa} onChange={e => setC('empresa', e.target.value)}>
-                <option value="">Elige…</option>
-                {(prm?.empresas_competencia || []).map(x => <option key={x} value={x}>{x}</option>)}
-                <option value="__otra__">Otra…</option>
-              </select>
-              {comp.empresa === '__otra__' && <input className="com-inp" style={{ marginTop: 6 }} value={comp.otra} onChange={e => setC('otra', e.target.value)} placeholder="Nombre de la empresa" />}
+              <input className="com-inp" value={comp.empresa} onChange={e => setC('empresa', e.target.value)} maxLength={80} placeholder="Escribe el nombre de la empresa" />
             </Campo>
             <Campo l="RUT de la empresa"><input className="com-inp" value={comp.rut} onChange={e => setC('rut', e.target.value)} placeholder="76.123.456-7" /></Campo>
             <Campo l={`Fecha de su cotización (${diasComp} días o menos)`}><input type="date" className="com-inp" value={comp.fecha} max={hoyCL()} onChange={e => setC('fecha', e.target.value)} /></Campo>
@@ -629,7 +638,7 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
   const sla = s.estado === 'pendiente_jefe' ? Number(prm?.sla_jefe_min ?? 30) : Number(prm?.sla_gerente_min ?? 60)
 
   return (
-    <Modal onClose={onClose} ancho={760}>
+    <Modal onClose={onClose} ancho={820}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 10 }}>
         <div>
           <div style={{ fontSize: 17, fontWeight: 800, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>{sd(s.numero)} <ChipD estado={est} /></div>
@@ -1291,7 +1300,7 @@ function EditorParametros({ prm, onGuardado }) {
   const [f, setF] = useState(() => ({
     tope_comp_jefe: String(prm?.tope_comp_jefe ?? 10), tope_comp_gerente: String(prm?.tope_comp_gerente ?? 20), vigencia_horas: String(prm?.vigencia_horas ?? 24),
     sla_jefe_min: String(prm?.sla_jefe_min ?? 30), sla_gerente_min: String(prm?.sla_gerente_min ?? 60), dias_cot_competencia: String(prm?.dias_cot_competencia ?? 15),
-    empresas: (prm?.empresas_competencia || []).join(', '), gerentes: new Set(prm?.notificar_gerente_ids || []),
+    gerentes: new Set(prm?.notificar_gerente_ids || []),
     coordinador_como: prm?.coordinador_como || 'ejecutivo', avisos_email: prm?.avisos_email !== false,
   }))
   const [gerentes, setGerentes] = useState([])
@@ -1313,7 +1322,7 @@ function EditorParametros({ prm, onGuardado }) {
       const { error } = await supabase.rpc('com_desc_guardar_parametros', { p: {
         tope_comp_jefe: numIn(f.tope_comp_jefe), tope_comp_gerente: numIn(f.tope_comp_gerente), vigencia_horas: Math.round(numIn(f.vigencia_horas)),
         sla_jefe_min: Math.round(numIn(f.sla_jefe_min)), sla_gerente_min: Math.round(numIn(f.sla_gerente_min)), dias_cot_competencia: Math.round(numIn(f.dias_cot_competencia)),
-        empresas_competencia: f.empresas.split(',').map(x => x.trim()).filter(Boolean), notificar_gerente_ids: [...f.gerentes],
+        notificar_gerente_ids: [...f.gerentes],
         coordinador_como: f.coordinador_como, avisos_email: f.avisos_email } })
       if (error) throw new Error(error.message)
       onGuardado()
@@ -1331,7 +1340,6 @@ function EditorParametros({ prm, onGuardado }) {
         {num('sla_gerente_min', 'Plazo de respuesta gerente (min)')}
         {num('dias_cot_competencia', 'Antigüedad máx. cotización competencia (días)')}
       </div>
-      <Campo l="Empresas de la competencia (separadas por coma)"><input className="com-inp" value={f.empresas} onChange={e => set('empresas', e.target.value)} /></Campo>
       <Campo l="El coordinador pide descuentos como" ayuda="Ejecutivo: usa la tabla del ejecutivo y pide al jefe. Jefe: usa la tabla del jefe, aprueba a los ejecutivos de su tienda y pide al gerente.">
         <select className="com-inp" value={f.coordinador_como} onChange={e => set('coordinador_como', e.target.value)} style={{ maxWidth: 220 }}>
           <option value="ejecutivo">Ejecutivo</option><option value="jefe">Jefe de tienda</option>
@@ -1410,8 +1418,9 @@ function VistaReportes({ perfil, perfilD, prm, sucursales, nombreSuc, isMobile }
   // Competencia por empresa y categoría
   const comp = {}
   base.filter(r => r.motivo === 'competencia').forEach(r => {
-    const k = `${r.comp_empresa || '—'}|${r.categoria}`
-    const a = comp[k] || (comp[k] = { empresa: r.comp_empresa || '—', categoria: r.categoria, n: 0, pct: 0, dif: 0, ganadas: 0, cerradas: 0 })
+    const emp = limpiaEmpresa(r.comp_empresa) || '—'
+    const k = `${emp.toLocaleLowerCase('es-CL')}|${r.categoria}`   // "MK" y "mk " son la misma empresa
+    const a = comp[k] || (comp[k] = { empresa: emp, categoria: r.categoria, n: 0, pct: 0, dif: 0, ganadas: 0, cerradas: 0 })
     a.n++; a.pct += Number(r.pct_competencia || 0); a.dif += Number(r.precio_lista || 0) - Number(r.comp_precio || 0)
     if (r.estado === 'cerrada_vendida') a.ganadas++
     if (r.estado === 'cerrada_vendida' || r.estado === 'cerrada_perdida' || r.estado === 'rechazada') a.cerradas++
