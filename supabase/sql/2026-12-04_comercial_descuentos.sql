@@ -123,6 +123,7 @@ create table if not exists public.com_desc_solicitudes (
   categoria               text not null,
   unidad                  text,
   cantidad                numeric not null check (cantidad > 0),
+  cantidad_bsale          numeric,   -- la que sale de las líneas de Bsale; si difiere de "cantidad", se ingresó a mano
   precio_lista            numeric not null check (precio_lista > 0),
   precio_fuente           text not null default 'bsale' check (precio_fuente in ('bsale','manual')),
   pct_actual_cot          numeric(5,2),
@@ -170,6 +171,9 @@ create index if not exists com_desc_sol_suc_idx   on public.com_desc_solicitudes
 create index if not exists com_desc_sol_estado_idx on public.com_desc_solicitudes (estado, vence_at);
 create index if not exists com_desc_sol_sol_idx   on public.com_desc_solicitudes (solicitante_id, created_at desc);
 create index if not exists com_desc_sol_cot_idx   on public.com_desc_solicitudes (cot_numero, sucursal_id);
+-- Una sola solicitud abierta por cotización y categoría (cierra la carrera de dos envíos simultáneos)
+create unique index if not exists com_desc_sol_abierta_uq on public.com_desc_solicitudes (cot_numero, sucursal_id, categoria)
+  where estado in ('pendiente_jefe', 'pendiente_gerente', 'aprobada');
 
 create table if not exists public.com_desc_eventos (
   id           bigint generated always as identity primary key,
@@ -304,6 +308,10 @@ declare
   v_seg       text;
   v_id        uuid := gen_random_uuid();
   v_lineas    jsonb := coalesce(p->'lineas', '[]'::jsonb);
+  v_manual    boolean := coalesce(p->>'precio_fuente', 'bsale') = 'manual';
+  v_cant_bs   numeric;
+  v_desc_cot  numeric;
+  v_pct_cot   numeric := nullif(trim(coalesce(p->>'pct_actual_cot', '')), '')::numeric;
 begin
   if a is null then raise exception 'Sesión no válida: vuelve a ingresar al ERP.'; end if;
   v_perfil := a->>'perfil';
@@ -335,16 +343,38 @@ begin
   v_cat := (select to_jsonb(c) from public.com_desc_categorias c where c.categoria = p->>'categoria' and c.activo);
   if v_cat is null then raise exception 'Elige una categoría de la tabla de descuentos.'; end if;
   if v_cant is null or v_cant <= 0 then raise exception 'Ingresa la cantidad, en %.', v_cat->>'unidad'; end if;
-  if v_lista is null or v_lista <= 0 then
-    raise exception 'Falta el precio de lista con IVA de los productos de la categoría.';
-  end if;
   if v_pct is null or v_pct <= 0 or v_pct >= 100 then raise exception 'Ingresa el %% de descuento pedido.'; end if;
   if v_motivo is null or v_motivo not in ('tabla_jefatura', 'competencia') then
     raise exception 'Elige el motivo: tabla de jefatura o precio de la competencia.';
   end if;
   if jsonb_typeof(v_lineas) <> 'array' then raise exception 'Formato de líneas no válido.'; end if;
-  if coalesce(p->>'precio_fuente', 'bsale') <> 'manual' and jsonb_array_length(v_lineas) = 0 then
-    raise exception 'Marca los productos de la cotización que entran en la solicitud.';
+  if v_manual then
+    v_lineas := '[]'::jsonb;
+  else
+    if jsonb_array_length(v_lineas) = 0 then
+      raise exception 'Marca los productos de la cotización que entran en la solicitud.';
+    end if;
+    -- El precio de lista, el descuento que ya trae la cotización y la cantidad salen de las
+    -- líneas marcadas, no de lo que diga la pantalla: así el monto y los productos siempre cuadran.
+    begin
+      select sum((l->>'total_lista')::numeric),
+             sum((l->>'total_lista')::numeric - coalesce((l->>'total')::numeric, (l->>'total_lista')::numeric)),
+             sum((l->>'cantidad')::numeric)
+        into v_lista, v_desc_cot, v_cant_bs
+        from jsonb_array_elements(v_lineas) l;
+    exception when others then
+      raise exception 'Las líneas de la cotización no traen cantidad o precio válidos: vuelve a abrir el formulario.';
+    end;
+    if exists (select 1 from jsonb_array_elements(v_lineas) l
+               where coalesce((l->>'total_lista')::numeric, 0) <= 0 or coalesce((l->>'cantidad')::numeric, 0) <= 0) then
+      raise exception 'Hay productos marcados sin precio o sin cantidad (promociones a $0): desmárcalos.';
+    end if;
+    v_pct_cot := case when v_lista > 0 then round(greatest(v_desc_cot, 0) / v_lista * 100, 2) end;
+    v_cant_bs := case when (v_cat->>'factor_bsale') is not null
+                      then round(v_cant_bs / (v_cat->>'factor_bsale')::numeric, 2) end;
+  end if;
+  if v_lista is null or v_lista <= 0 then
+    raise exception 'Falta el precio de lista con IVA de los productos de la categoría.';
   end if;
 
   -- Segunda selección y descontinuados no tienen descuento
@@ -400,10 +430,11 @@ begin
     raise exception 'Ya hay una solicitud abierta (SD-%) para esta cotización y categoría.', lpad(v_dup::text, 4, '0');
   end if;
 
+  begin
   insert into public.com_desc_solicitudes (
     id, estado, nivel, nivel_inicial, sucursal_id, solicitante_id, solicitante_nombre, solicitante_perfil, solicitante_bsale_id,
     cot_id, cot_numero, cot_fecha, cot_total, cliente_nombre, vendedor_nombre,
-    categoria, unidad, cantidad, precio_lista, precio_fuente, pct_actual_cot, lineas,
+    categoria, unidad, cantidad, cantidad_bsale, precio_lista, precio_fuente, pct_actual_cot, lineas,
     pct_tabla_solicitante, pct_tabla_jefe, pct_pedido, motivo, comentario,
     comp_empresa, comp_rut, comp_fecha, comp_archivo_path, comp_archivo_nombre, comp_productos, comp_precio,
     comp_incluye_despacho, comp_incluye_instalacion, comp_plazo_entrega, pct_competencia)
@@ -412,9 +443,9 @@ begin
     nullif(a->>'bsale_user_id', '')::int,
     v_cot->>'id', (v_cot->>'numero')::bigint, (v_cot->>'fecha')::date, (v_cot->>'total')::numeric,
     v_cot->>'cliente_nombre', v_cot->>'vendedor_nombre',
-    v_cat->>'categoria', v_cat->>'unidad', v_cant, round(v_lista),
-    case when p->>'precio_fuente' = 'manual' then 'manual' else 'bsale' end,
-    nullif(trim(coalesce(p->>'pct_actual_cot', '')), '')::numeric, v_lineas,
+    v_cat->>'categoria', v_cat->>'unidad', v_cant, v_cant_bs, round(v_lista),
+    case when v_manual then 'manual' else 'bsale' end,
+    case when v_manual then null else v_pct_cot end, v_lineas,
     v_pct_sol, v_pct_jf, v_pct, v_motivo, nullif(trim(coalesce(p->>'comentario', '')), ''),
     case when v_motivo = 'competencia' then trim(p->>'comp_empresa') end,
     case when v_motivo = 'competencia' then nullif(trim(coalesce(p->>'comp_rut', '')), '') end,
@@ -427,6 +458,9 @@ begin
     case when v_motivo = 'competencia' then (p->>'comp_incluye_instalacion')::boolean end,
     case when v_motivo = 'competencia' then nullif(trim(coalesce(p->>'comp_plazo_entrega', '')), '') end,
     v_pct_comp);
+  exception when unique_violation then
+    raise exception 'Ya hay una solicitud abierta para esta cotización y categoría: recarga Descuentos.';
+  end;
 
   insert into public.com_desc_eventos (solicitud_id, evento, estado_hasta, actor_id, actor_nombre, actor_perfil, detalle)
   values (v_id, 'creada', 'pendiente_' || v_nivel, a->>'usuario_id', a->>'nombre', v_perfil,
@@ -477,6 +511,10 @@ begin
     if v_pct <= 0 then raise exception 'El %% aprobado debe ser mayor que 0.'; end if;
     if v_pct > v_pedido then
       raise exception 'No puedes aprobar más de lo pedido (%).', public.fn_com_desc_pct(v_pedido);
+    end if;
+    if v_pct <= (s->>'pct_tabla_solicitante')::numeric then
+      raise exception 'Aprobar % no cambia nada: su tabla ya le permite %. Aprueba un %% mayor o recházala.',
+        public.fn_com_desc_pct(v_pct), public.fn_com_desc_pct((s->>'pct_tabla_solicitante')::numeric);
     end if;
     if not v_ger then
       v_cap := case when s->>'motivo' = 'competencia' then (prm->>'tope_comp_jefe')::numeric else (s->>'pct_tabla_jefe')::numeric end;
@@ -709,6 +747,19 @@ begin
      or coalesce(nullif(trim(coalesce(p->>'tope_comp_jefe', '')), '')::numeric, 1) <= 0 then
     raise exception 'Los topes por competencia deben estar entre 0 y 100%%.';
   end if;
+  if coalesce(nullif(trim(coalesce(p->>'vigencia_horas', '')), '')::numeric, 24) not between 1 and 168 then
+    raise exception 'La vigencia de la aprobación debe estar entre 1 y 168 horas.';
+  end if;
+  if coalesce(nullif(trim(coalesce(p->>'sla_jefe_min', '')), '')::numeric, 30) not between 1 and 1440
+     or coalesce(nullif(trim(coalesce(p->>'sla_gerente_min', '')), '')::numeric, 60) not between 1 and 1440 then
+    raise exception 'Los plazos de respuesta deben estar entre 1 y 1.440 minutos.';
+  end if;
+  if coalesce(nullif(trim(coalesce(p->>'dias_cot_competencia', '')), '')::numeric, 15) not between 1 and 90 then
+    raise exception 'La antigüedad máxima de la cotización de la competencia debe estar entre 1 y 90 días.';
+  end if;
+  if jsonb_typeof(p->'notificar_gerente_ids') = 'array' and jsonb_array_length(p->'notificar_gerente_ids') = 0 then
+    raise exception 'Deja al menos un gerente que reciba los avisos: sin eso, las solicitudes a gerencia no avisan a nadie.';
+  end if;
   update public.com_desc_parametros set
     tope_comp_jefe       = coalesce(nullif(trim(coalesce(p->>'tope_comp_jefe', '')), '')::numeric, tope_comp_jefe),
     tope_comp_gerente    = coalesce(nullif(trim(coalesce(p->>'tope_comp_gerente', '')), '')::numeric, tope_comp_gerente),
@@ -842,7 +893,8 @@ begin
           || ' para la cotización #' || coalesce(new.cot_numero::text, '—') || '.', '',
         '· Motivo: ' || coalesce(new.decision_comentario, '—'), v_link);
     elsif new.estado = 'vencida' then
-      v_dest := (select coalesce(jsonb_agg(distinct x), '[]'::jsonb) from jsonb_array_elements(v_sol || v_jefes) x);
+      v_dest := (select coalesce(jsonb_agg(distinct x), '[]'::jsonb)
+                 from jsonb_array_elements(v_sol || case when new.solicitante_perfil = 'jefe' then v_ger else v_jefes end) x);
       v_asunto := 'Descuento aprobado sin boleta · ' || v_sd || ' · ' || v_suc;
       v_msg := concat_ws(E'\n',
         'La solicitud ' || v_sd || ' de ' || coalesce(new.solicitante_nombre, '—') || ' se aprobó hace '
@@ -927,6 +979,12 @@ create policy com_desc_obj_sel on storage.objects for select to authenticated us
   bucket_id = 'com-descuentos' and (
     owner_id = (auth.uid())::text
     or exists (select 1 from public.com_desc_solicitudes s where s.comp_archivo_path = objects.name)));
+
+-- Si la solicitud no llegó a crearse, quien subió el archivo puede borrarlo (uno ya usado, no)
+drop policy if exists com_desc_obj_del on storage.objects;
+create policy com_desc_obj_del on storage.objects for delete to authenticated using (
+  bucket_id = 'com-descuentos' and owner_id = (auth.uid())::text
+  and not exists (select 1 from public.com_desc_solicitudes s where s.comp_archivo_path = objects.name));
 
 -- Tiempo real para la bandeja de aprobación
 do $do$

@@ -17,6 +17,7 @@ end $do$;
 
 drop policy if exists com_desc_obj_ins on storage.objects;
 drop policy if exists com_desc_obj_sel on storage.objects;
+drop policy if exists com_desc_obj_del on storage.objects;
 
 drop table if exists public.com_desc_eventos cascade;
 drop table if exists public.com_desc_solicitudes cascade;

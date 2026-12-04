@@ -15,7 +15,8 @@
 // El detalle de Bsale ya trae product.name y variant.code: una sola llamada
 // por cada 50 líneas, sin consultas extra por variante (evita el 429).
 //
-// Seguridad: exige sesión de usuario del ERP (no basta la anon key pública).
+// Seguridad: exige sesión de usuario del ERP (no basta la anon key pública) y
+// solo lee documentos que ya están en com_cotizaciones.
 // Token Bsale: config_sistema.bsale_token (igual que bsale-proxy).
 // DEPLOY: verify_jwt = true.
 // ════════════════════════════════════════════════════════════════════════════
@@ -54,6 +55,7 @@ async function bsaleGet(path: string): Promise<any> {
       const r = await fetch(BSALE + path, { headers: { access_token: await tokenBsale() } });
       if (r.ok) return await r.json();
       ultimo = `Bsale respondió ${r.status}`;
+      if (r.status === 401 || r.status === 403) _token = null; // el token pudo rotar: se relee en la próxima llamada
       if (r.status !== 429 && r.status < 500) break;
     } catch (e) {
       ultimo = `Sin conexión con Bsale: ${String(e).slice(0, 120)}`;
@@ -110,6 +112,10 @@ Deno.serve(async (req: Request) => {
     if (body?.accion === "cot_detalle") {
       const id = String(body.doc_id ?? "").replace(/\D/g, "");
       if (!id) return json({ ok: false, error: "Falta el documento" }, 400);
+      // Solo cotizaciones que el ERP ya conoce: esta función no es una puerta a cualquier documento de Bsale
+      const sb = createClient(URL_SB, SRV);
+      const { data: cot } = await sb.from("com_cotizaciones").select("id").eq("id", id).maybeSingle();
+      if (!cot) return json({ ok: false, error: "La cotización no está en el ERP: sincroniza las cotizaciones." }, 404);
       const items: any[] = [];
       for (let offset = 0; offset < 500; offset += 50) {
         const d = await bsaleGet(`/documents/${id}/details.json?limit=50&offset=${offset}`);

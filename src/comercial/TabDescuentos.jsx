@@ -97,9 +97,11 @@ function Modal({ children, onClose, ancho = 620 }) {
 const Cerrar = ({ onClose }) => <button onClick={onClose} aria-label="Cerrar" style={{ width: 30, height: 30, borderRadius: 15, background: '#f2f2f7', border: 'none', fontSize: 14, cursor: 'pointer', color: '#8b88a8', flexShrink: 0 }}>✕</button>
 
 /* ─── Perfil para descuentos (espejo de fn_com_desc_actor en la base) ─── */
-export function perfilDescuento(perfil, prm) {
+export function perfilDescuento(perfil, prm, cu) {
   if (!perfil) return null
   if (perfil.rol === 'gerente') return 'gerente'
+  // La base reconoce la ficha solo por usuario vinculado; una coincidencia por nombre no basta
+  if (cu?.id && perfil.vendedor && perfil.vendedor.usuario_id !== cu.id) return null
   if (perfil.rol === 'jefe') return 'jefe'
   if (perfil.rol === 'coordinador') return prm?.coordinador_como === 'jefe' ? 'jefe' : 'ejecutivo'
   return perfil.vendedor ? 'ejecutivo' : null
@@ -173,7 +175,7 @@ export function useDescPendientes({ cu, perfil }) {
     const contar = async () => {
       try {
         const cat = await leerCatalogo(false)
-        const pd = perfilDescuento(perfil, cat.prm)
+        const pd = perfilDescuento(perfil, cat.prm, cu)
         const { data, error } = await supabase.from('com_desc_solicitudes')
           .select('id,estado,sucursal_id,solicitante_id,vence_at').in('estado', ABIERTAS).limit(500)
         if (error || !vivo) return
@@ -182,7 +184,7 @@ export function useDescPendientes({ cu, perfil }) {
           const mia = s.solicitante_id === cu.id
           if (mia && (s.estado === 'aprobada' || s.estado === 'vencida')) k++
           else if (!mia && pd === 'gerente' && s.estado === 'pendiente_gerente') k++
-          else if (!mia && pd === 'jefe' && s.estado === 'pendiente_jefe' && s.sucursal_id === perfil?.sucursal) k++
+          else if (!mia && pd === 'jefe' && s.estado === 'pendiente_jefe' && (perfil?.permitidas || []).includes(s.sucursal_id)) k++
         })
         setN(k)
       } catch (e) { /* sin módulo aún: sin contador */ }
@@ -190,7 +192,7 @@ export function useDescPendientes({ cu, perfil }) {
     contar()
     const t = setInterval(contar, 60000)
     return () => { vivo = false; clearInterval(t) }
-  }, [cu?.id, perfil?.rol, perfil?.sucursal])
+  }, [cu?.id, perfil?.rol, (perfil?.permitidas || []).join(',')])
   return n
 }
 
@@ -199,7 +201,7 @@ export function useDescPendientes({ cu, perfil }) {
    ═══════════════════════════════════════════════════════════════════════════ */
 export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDescuentos }) {
   const { cats, tramos, prm, err: errCat } = useCatalogo()
-  const perfilD = perfilDescuento(perfil, prm)
+  const perfilD = perfilDescuento(perfil, prm, cu)
   const catsAct = useMemo(() => cats.filter(c => c.activo), [cats])
   const [lineas, setLineas] = useState(null)
   const [errLineas, setErrLineas] = useState('')
@@ -284,6 +286,7 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
   const compPrecio = montoIn(comp.precio)
   const pctComp = motivo === 'competencia' && compPrecio > 0 && precioLista > 0 ? Math.round((1 - compPrecio / precioLista) * 10000) / 100 : null
   const haySegunda = selLs.some(l => l.segunda)
+  const otraCat = cat ? selLs.filter(l => l.sugerida !== cat.categoria) : []
 
   let destino = null, bloqueo = ''
   if (pct > 0 && cat && cantidad > 0) {
@@ -325,8 +328,9 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
     const v = validar()
     if (v) { setErr(v); return }
     setEnviando(true)
+    let path = null, creadaOk = false
     try {
-      let path = null, nombreArch = null
+      let nombreArch = null
       if (motivo === 'competencia') {
         const f = comp.archivo
         if (f.size > 10 * 1024 * 1024) throw new Error('El archivo pesa más de 10 MB.')
@@ -339,7 +343,7 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
       const p = {
         cot_id: cot.id, categoria, cantidad, precio_lista: precioLista, precio_fuente: manual ? 'manual' : 'bsale',
         pct_actual_cot: manual ? null : pctActual, pct_pedido: pct, motivo, comentario: comentario.trim() || null,
-        lineas: selLs.map(l => ({ sku: l.sku, producto: l.producto, variante: l.variante, tipo: l.tipo, cantidad: l.cantidad,
+        lineas: selLs.map(l => ({ sku: l.sku, producto: l.producto, variante: l.variante, tipo: l.tipo, sugerida: l.sugerida || null, cantidad: l.cantidad,
           precio_lista_unit: l.precio_lista_unit, total_lista: l.total_lista, descuento_pct: l.descuento_pct, total: l.total })),
       }
       if (motivo === 'competencia') Object.assign(p, {
@@ -349,9 +353,14 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
       })
       const { data, error } = await supabase.rpc('com_desc_crear', { p })
       if (error) throw new Error(error.message)
+      creadaOk = true
       setCreada(data)
       if (onCreada) onCreada(data)
-    } catch (e) { setErr(String(e?.message || e)) } finally { setEnviando(false) }
+    } catch (e) {
+      setErr(String(e?.message || e))
+      // La solicitud no se creó: no dejar el archivo de la competencia suelto en el almacenamiento
+      if (path && !creadaOk) supabase.storage.from('com-descuentos').remove([path]).then(() => {}, () => {})
+    } finally { setEnviando(false) }
   }
 
   if (creada) return (
@@ -441,6 +450,8 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
         </Campo>
       </div>
       {cat?.nota && <Aviso tono="info">{cat.nota}</Aviso>}
+      {otraCat.length > 0 && <Aviso tono="warn">{otraCat.length === 1 ? 'Un producto marcado no parece' : `${otraCat.length} productos marcados no parecen`} de {cat.categoria} ({otraCat.slice(0, 2).map(l => l.producto).join(', ')}{otraCat.length > 2 ? '…' : ''}). El tramo se calcula con la cantidad de una sola categoría: quien aprueba verá esta advertencia.</Aviso>}
+      {cat && cantSug !== null && cantEditada && cantidad > 0 && Math.abs(cantidad - cantSug) > 0.01 && <Aviso tono="warn">Cambiaste la cantidad: la cotización trae {fNum(cantSug)} {cat.unidad} y pides con {fNum(cantidad)}. Quien aprueba verá las dos.</Aviso>}
       {cat && cantidad > 0 && (
         <div style={{ fontSize: 12.5, color: '#16213E', background: '#f3f6ff', border: '1px solid #dfe4fb', borderRadius: 9, padding: '7px 11px', marginBottom: 10 }}>
           Tu tabla para {fNum(cantidad)} {cat.unidad}: <b>{fPct(pctMia)}</b>{tr ? ` (tramo ${tramoTxt(tr)})` : ' (bajo el primer tramo)'}. Hasta ahí lo aplicas tú en Bsale.
@@ -603,6 +614,14 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
       <span style={{ color: '#8b88a8' }}>{l}</span><span style={{ fontWeight: 600, textAlign: 'right' }}>{v}</span>
     </div>
   )
+  // Lo que puede mover la solicitud a un tramo o a un tope que no le corresponde
+  const alertas = []
+  if (s.cantidad_bsale !== null && s.cantidad_bsale !== undefined && Math.abs(Number(s.cantidad_bsale) - Number(s.cantidad)) > 0.01)
+    alertas.push(`La cantidad se cambió a mano: la cotización trae ${fNum(s.cantidad_bsale)} ${s.unidad || ''} y la solicitud usa ${fNum(s.cantidad)} (de eso depende el tramo de la tabla).`)
+  const ajenas = (s.lineas || []).filter(l => l.sugerida !== undefined && l.sugerida !== s.categoria)
+  if (ajenas.length) alertas.push(`${ajenas.length === 1 ? 'Un producto incluido no parece' : `${ajenas.length} productos incluidos no parecen`} de ${s.categoria}: ${ajenas.slice(0, 3).map(l => l.producto).join(', ')}${ajenas.length > 3 ? '…' : ''}.`)
+  if (s.motivo === 'competencia' && Number(s.pct_pedido) > Number(s.pct_competencia))
+    alertas.push(`Pide ${fPct(s.pct_pedido)} y la competencia está ${fPct(s.pct_competencia)} más barata: con ${fPct(s.pct_competencia)} ya se iguala su precio.`)
   const esperaMin = s.estado === 'pendiente_jefe' ? minDesde(s.created_at) : s.estado === 'pendiente_gerente' ? minDesde(s.derivada_at || s.created_at) : null
   const sla = s.estado === 'pendiente_jefe' ? Number(prm?.sla_jefe_min ?? 30) : Number(prm?.sla_gerente_min ?? 60)
 
@@ -633,7 +652,8 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
         </div>
       )}
       {est === 'vencida' && <Aviso tono="warn">Pasaron {prm?.vigencia_horas ?? 24} horas desde la aprobación sin boleta ni factura registrada. Ciérrala como vendida (con el N°) o como perdida.</Aviso>}
-      {s.precio_fuente === 'manual' && <Aviso tono="warn">El precio de lista se ingresó a mano (no se pudo leer la cotización en Bsale): revísalo antes de aprobar.</Aviso>}
+      {s.precio_fuente === 'manual' && <Aviso tono="warn">El precio de lista y la cantidad se ingresaron a mano (no se pudo leer la cotización en Bsale): revísalos antes de aprobar.</Aviso>}
+      {alertas.length > 0 && est.startsWith('pendiente') && <Aviso tono="warn"><b>Revisa antes de resolver:</b>{alertas.map((a, i) => <div key={i}>· {a}</div>)}</Aviso>}
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(300px,1fr))', gap: '0 22px' }}>
         <div>
@@ -643,6 +663,7 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
           {fila('Categoría', s.categoria)}
           {fila('Cantidad', `${fNum(s.cantidad)} ${s.unidad || ''}`)}
           {fila('Precio de lista con IVA', fmt(s.precio_lista))}
+          {(Number(s.pct_aprobado ?? s.pct_pedido) > 0) && fila(s.pct_aprobado !== null && s.pct_aprobado !== undefined ? 'Precio final con IVA' : 'Precio final con IVA si se aprueba', fmt(Number(s.precio_lista) * (1 - Number(s.pct_aprobado ?? s.pct_pedido) / 100)))}
           {Number(s.pct_actual_cot) > 0 && fila('Descuento que ya trae la cotización', fPct(s.pct_actual_cot))}
         </div>
         <div>
@@ -729,7 +750,7 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
       {accion && (
         <div style={{ border: '1px solid #e0def0', borderRadius: 12, padding: '10px 12px', background: '#fbfbfe' }}>
           {accion === 'aprobar' && (
-            <Campo l={`% a aprobar (máximo ${fPct(maxAprob)})`} ayuda={`Descuento: ${fmt(Number(s.precio_lista) * numIn(pctAp) / 100)} · vale ${prm?.vigencia_horas ?? 24} horas desde ahora`}>
+            <Campo l={`% a aprobar (más de ${fPct(s.pct_tabla_solicitante)}, que ya es su tabla, y hasta ${fPct(maxAprob)})`} ayuda={`Descuento: ${fmt(Number(s.precio_lista) * numIn(pctAp) / 100)} · vale ${prm?.vigencia_horas ?? 24} horas desde ahora`}>
               <input className="com-inp" inputMode="decimal" value={pctAp} onChange={e => setPctAp(e.target.value)} style={{ maxWidth: 140, fontWeight: 800 }} />
             </Campo>
           )}
@@ -867,7 +888,7 @@ function BuscarCotizacion({ perfil, perfilD, sucursales, onElegir, onClose }) {
 export function TabDescuentos({ cu, perfil, sucursales, isMobile, abrirNumero, onAbierto }) {
   const catalogo = useCatalogo()
   const { prm, err: errCat } = catalogo
-  const perfilD = perfilDescuento(perfil, prm)
+  const perfilD = perfilDescuento(perfil, prm, cu)
   const esApr = perfilD === 'jefe' || perfilD === 'gerente'
   const verReportes = esApr || perfil?.rol === 'coordinador'
   const [vista, setVista] = useState('solicitudes')
@@ -914,16 +935,20 @@ export function TabDescuentos({ cu, perfil, sucursales, isMobile, abrirNumero, o
     const r = rows.find(x => Number(x.numero) === n)
     if (r) { setSel(r); onAbierto && onAbierto(); return }
     supabase.from('com_desc_solicitudes').select('*').eq('numero', n).maybeSingle()
-      .then(({ data }) => { if (data) setSel(data); onAbierto && onAbierto() }, () => onAbierto && onAbierto())
+      .then(({ data }) => { if (data) setSel(data); else setErr(`La solicitud ${sd(n)} no existe o no está a tu alcance (es de otra sucursal o de otra persona).`); onAbierto && onAbierto() }, () => onAbierto && onAbierto())
     // eslint-disable-next-line
   }, [abrirNumero, cargando])
 
-  // Alcance: gerente todas; jefe y coordinador su sucursal activa (+ las propias); ejecutivo las suyas (RLS)
+  // Alcance: gerente todas; jefe todas las sucursales que cubre (una pendiente de otra tienda no puede
+  // quedar escondida detrás del selector de sucursal); coordinador su sucursal activa; ejecutivo las suyas (RLS)
+  const permitidasK = (perfil?.permitidas || []).join(',')
   const enAlcance = useMemo(() => rows.filter(r => {
     if (perfilD === 'gerente') return !fSuc || r.sucursal_id === fSuc
-    if (perfil?.rol === 'jefe' || perfil?.rol === 'coordinador') return r.sucursal_id === perfil?.sucursal || r.solicitante_id === cu?.id
+    if (perfilD === 'jefe') return (perfil?.permitidas || []).includes(r.sucursal_id) || r.solicitante_id === cu?.id
+    if (perfil?.rol === 'coordinador') return r.sucursal_id === perfil?.sucursal || r.solicitante_id === cu?.id
     return r.solicitante_id === cu?.id
-  }), [rows, perfilD, perfil?.rol, perfil?.sucursal, fSuc, cu?.id])
+    // eslint-disable-next-line
+  }), [rows, perfilD, perfil?.rol, perfil?.sucursal, permitidasK, fSuc, cu?.id])
 
   const porAprobar = enAlcance.filter(r => r.solicitante_id !== cu?.id && (
     (perfilD === 'gerente' && r.estado === 'pendiente_gerente') ||
@@ -997,6 +1022,7 @@ export function TabDescuentos({ cu, perfil, sucursales, isMobile, abrirNumero, o
       </div>
       {errCat && <Aviso tono="err">El módulo de descuentos aún no está instalado en la base de datos ({errCat}). Hay que aplicar la migración comercial_descuentos.</Aviso>}
       {!perfilD && !errCat && <Aviso tono="warn">Tu usuario no está vinculado a un vendedor de Bsale: puedes verificar autorizaciones, pero no pedir descuentos. Pide a gerencia comercial que active tu ficha.</Aviso>}
+      {err && !errCat && <Aviso tono="err">{err}</Aviso>}
 
       {vista === 'solicitudes' && (
         <>
@@ -1012,7 +1038,7 @@ export function TabDescuentos({ cu, perfil, sucursales, isMobile, abrirNumero, o
 
           {esApr && (
             <div style={{ ...card, border: porAprobar.length ? '1px solid #FFD9A8' : card.border }}>
-              <div style={tit}>⏳ Por aprobar · {porAprobar.length}{perfilD === 'jefe' ? ` · ${nombreSuc(perfil?.sucursal)}` : ''} <span style={{ textTransform: 'none', fontWeight: 600 }}>(más antigua arriba · plazo {perfilD === 'jefe' ? `${prm?.sla_jefe_min ?? 30} min` : `${prm?.sla_gerente_min ?? 60} min`})</span></div>
+              <div style={tit}>⏳ Por aprobar · {porAprobar.length}{perfilD === 'jefe' ? ` · ${(perfil?.permitidas || []).map(nombreSuc).join(', ')}` : ''} <span style={{ textTransform: 'none', fontWeight: 600 }}>(más antigua arriba · plazo {perfilD === 'jefe' ? `${prm?.sla_jefe_min ?? 30} min` : `${prm?.sla_gerente_min ?? 60} min`})</span></div>
               {porAprobar.length === 0 ? <div style={{ padding: '4px 14px 12px', fontSize: 12.5, color: '#1D7A3E', fontWeight: 700 }}>✓ Nada pendiente.</div> : (
                 <div style={{ overflow: 'auto' }}>
                   <table className="com">{encab('Esperando')}
@@ -1052,7 +1078,6 @@ export function TabDescuentos({ cu, perfil, sucursales, isMobile, abrirNumero, o
             <input className="com-inp" style={{ flex: 1, minWidth: 180 }} value={q} onChange={e => setQ(e.target.value)} placeholder="Buscar N°, cotización, cliente, categoría o persona…" />
             <button onClick={() => exportarSolicitudes(filtradas, nombreSuc, `Descuentos_${hoyCL()}`)} disabled={!filtradas.length} style={btnSec}>⬇️ Excel</button>
           </div>
-          {err && <Aviso tono="err">{err}</Aviso>}
           <div style={{ ...card, overflow: 'auto', maxHeight: '60vh' }}>
             <table className="com">{encab()}
               <tbody>
@@ -1080,7 +1105,7 @@ function exportarSolicitudes(lista, nombreSuc, archivo) {
   const datos = lista.map(r => ({
     'N°': sd(r.numero), 'Fecha': fechaHora(r.created_at), 'Sucursal': nombreSuc(r.sucursal_id), 'Solicitante': r.solicitante_nombre,
     'Perfil': r.solicitante_perfil, 'Cotización': r.cot_numero, 'Cliente': r.cliente_nombre, 'Categoría': r.categoria,
-    'Cantidad': Number(r.cantidad), 'Unidad': r.unidad, 'Precio lista c/IVA': Number(r.precio_lista), 'Precio a mano': r.precio_fuente === 'manual' ? 'Sí' : 'No',
+    'Cantidad': Number(r.cantidad), 'Cantidad en Bsale': r.cantidad_bsale === null || r.cantidad_bsale === undefined ? '' : Number(r.cantidad_bsale), 'Unidad': r.unidad, 'Precio lista c/IVA': Number(r.precio_lista), 'Precio a mano': r.precio_fuente === 'manual' ? 'Sí' : 'No',
     '% tabla solicitante': Number(r.pct_tabla_solicitante), '% pedido': Number(r.pct_pedido),
     '% aprobado': r.pct_aprobado === null || r.pct_aprobado === undefined ? '' : Number(r.pct_aprobado), 'Monto descuento': Math.round(montoDesc(r)),
     'Motivo': MOTIVO_D[r.motivo], 'Competencia': r.comp_empresa || '', '% competencia': r.pct_competencia === null || r.pct_competencia === undefined ? '' : Number(r.pct_competencia),
