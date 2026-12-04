@@ -337,9 +337,10 @@ begin
   if v_suc is null then
     raise exception 'No se pudo identificar la sucursal de la cotización (oficina Bsale %).', coalesce(v_cot->>'office_id', '—');
   end if;
-  -- Especificación: "Crear solicitud sobre su cotización" (ejecutivo y jefe de tienda)
-  if coalesce(v_cot->>'vendedor_bsale_id', '') <> coalesce(a->>'bsale_user_id', '-') then
-    raise exception 'Solo puedes pedir descuento sobre tus propias cotizaciones.';
+  -- Cualquier cotización de la propia tienda (pedido de F. León, 04-dic-2026): en tienda la cotización
+  -- puede quedar a nombre de quien estaba en el puesto, no de quien atiende al cliente
+  if not coalesce((a->'sucursales') ? v_suc, false) then
+    raise exception 'La cotización #% es de otra sucursal: pide el descuento en las cotizaciones de tu tienda.', v_cot->>'numero';
   end if;
 
   v_cat := (select to_jsonb(c) from public.com_desc_categorias c where c.categoria = p->>'categoria' and c.activo);
@@ -983,7 +984,7 @@ insert into public.com_desc_categorias (categoria, unidad, factor_bsale, tipo_bs
   ('Pisos SPC',                         'cajas',            1,    'PISOS',                    null, 8),
   ('Pisos Flotantes Hidrófugos',        'cajas',            1,    'PISOS',                    null, 9),
   ('Porcelanato',                       'cajas',            1,    'PORCELANATO',              null, 10),
-  ('Siding metálico',                   'cajas de 8 unid.', 8,    'SIDING',                   'Bsale vende por unidad: 8 unidades = 1 caja', 11),
+  ('Siding metálico',                   'unidades',         1,    'SIDING',                   null, 11),
   ('Wall Panel',                        'cajas',            null, 'WALL PANEL',               'Pendiente: confirmar cuántas unidades trae una caja (Bsale vende por unidad)', 12),
   ('Planchas UV',                       'unidades',         1,    'REVESTIMIENTOS',           'Panel UV', 13),
   ('Cielo',                             'unidades',         1,    'CIELO',                    null, 14),

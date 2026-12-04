@@ -4,7 +4,7 @@ import { jsPDF } from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import * as XLSX from 'xlsx'
 import { TabValidaciones } from './TabValidaciones'
-import { TabDescuentos, SheetPedirDescuento, useDescPendientes, esCotPropia } from './TabDescuentos'
+import { TabDescuentos, SheetPedirDescuento, useDescPendientes, esCotDeMiTienda } from './TabDescuentos'
 import { deepLink } from '../core/deeplink'
 import { PmoGestion, PmoResumenHoy } from '../proyectos/ProyectosApp'
 import { PanelValidacionCierre } from '../rrhh/asistencia/PanelValidacionCierre'
@@ -1398,7 +1398,7 @@ function TabCotizaciones({ sucursales, vendedores, sucSel, setSucSel, seg, setSe
       </div>
 
       {sel && <SheetSeguimiento cot={sel} onClose={() => setSel(null)} cu={cu} sucSel={sel.sucursal_id || sucSel} puedeDescartar={puedeDescartar}
-        onPedirDescuento={perfilC.rol !== 'gerente' && esCotPropia(sel, perfilC) ? () => { setPedirDesc(sel); setSel(null) } : null}
+        onPedirDescuento={perfilC.rol !== 'gerente' && esCotDeMiTienda(sel, perfilC, sucursales) ? () => { setPedirDesc(sel); setSel(null) } : null}
         onSaved={(row) => { setSeg(prev => { const o = prev.filter(x => x.doc_id !== row.doc_id); return [...o, row] }); setSel(null) }} />}
       {pedirDesc && <SheetPedirDescuento cot={pedirDesc} cu={cu} perfil={perfilC} onClose={() => setPedirDesc(null)}
         onIrDescuentos={irDescuentos ? () => { setPedirDesc(null); irDescuentos() } : null} />}
@@ -4701,8 +4701,8 @@ const GUIAS = {
       '"Radar" muestra el pipeline en riesgo, la antigüedad por etapa, el ranking por vendedor y el cierre asistido de las cotizaciones de 21+ días.',
       'Regla de oro: toda gestión registra un resultado. "Sin contactar" es solo el estado inicial.'] },
   descuentos: { t: 'Descuentos · autorizaciones fuera de tabla',
-    vendedor: ['Dentro de tu tabla ("Mi tabla") el descuento se aplica directo en Bsale: no se registra aquí.',
-      'Si el cliente necesita más, abre tu cotización y pulsa "Pedir descuento". Según el % va al jefe de tienda o al gerente comercial.',
+    vendedor: ['Apruebas hasta tu tabla ("Mi tabla"): ese descuento se aplica directo en Bsale y no se registra aquí.',
+      'Sobre eso se deriva a tu jefatura directa: abre la cotización y pulsa "Pedir descuento".',
       'Si el motivo es un precio de la competencia, adjunta su cotización (15 días o menos).',
       'Aprobada, vale 24 horas: aplícala en Bsale y cierra la solicitud con el N° de boleta o factura, o márcala como perdida.'],
     jefe: ['"Por aprobar" muestra las solicitudes de tu tienda con el tiempo de espera: el plazo de respuesta es de 30 minutos.',
@@ -4750,7 +4750,8 @@ function GuiaPestana({ tab, rol, vista }) {
   const [oculta, setOculta] = useState(() => { try { return localStorage.getItem(clave) === '1' } catch (e) { return false } })
   useEffect(() => { try { setOculta(localStorage.getItem(clave) === '1') } catch (e) { setOculta(false) } }, [clave])
   if (!g) return null
-  const esVend = rol === 'vendedor'
+  // En Descuentos el coordinador pide como ejecutivo: ve la guía del vendedor
+  const esVend = rol === 'vendedor' || (tab === 'descuentos' && rol === 'coordinador')
   let puntos = (esVend ? g.vendedor : g.jefe) || g.jefe || g.vendedor || []
   let titulo = g.t
   if (tab === 'cotizaciones' && vista === 'radar') { titulo = 'Radar · salud del pipeline'; puntos = esVend

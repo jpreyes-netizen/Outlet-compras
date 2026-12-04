@@ -114,8 +114,15 @@ const limpiaEmpresa = t => String(t || '').trim().replace(/\s+/g, ' ')
 /* ─── Perfil para descuentos (espejo de fn_com_desc_actor en la base) ─── */
 // Sucursal que autoriza y ve el jefe de tienda: la de su ficha (especificación: "su sucursal")
 export const sucDelJefe = perfil => perfil?.sucPropia || perfil?.vendedor?.sucursal_id || null
-// Cada uno pide descuento sobre su propia cotización (especificación)
-export const esCotPropia = (cot, perfil) => !!perfil?.vendedor && String(cot?.seller?.id ?? cot?.vendedor_bsale_id ?? '') === String(perfil.vendedor.bsale_user_id)
+// Sucursal de una cotización según su oficina en Bsale
+export const sucDeCot = (cot, sucursales) => {
+  const off = String(cot?.office?.id ?? cot?.office_id ?? '')
+  const s = (sucursales || []).find(x => x.bsale_office_id && String(x.bsale_office_id) === off)
+  return s?.sucursal_id || cot?.sucursal_id || null
+}
+// Se pide descuento sobre cualquier cotización de la propia tienda (pedido de F. León, 04-dic-2026):
+// en tienda la cotización puede quedar a nombre de quien estaba en el puesto, no de quien atiende
+export const esCotDeMiTienda = (cot, perfil, sucursales) => !!perfil?.vendedor && !!sucDelJefe(perfil) && sucDeCot(cot, sucursales) === sucDelJefe(perfil)
 
 export function perfilDescuento(perfil, prm, cu) {
   if (!perfil) return null
@@ -311,7 +318,7 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
   let destino = null, bloqueo = ''
   if (pct > 0 && cat && cantidad > 0) {
     if (pct <= pctMia) bloqueo = `Está dentro de tu tabla (${fPct(pctMia)} para ${fNum(cantidad)} ${cat.unidad}): aplícalo directo en Bsale, sin solicitud.`
-    else if (motivo === 'competencia' && pct > topeG) bloqueo = `Por precio de la competencia se autoriza hasta ${fPct(topeG)}.`
+    else if (motivo === 'competencia' && pct > topeG) bloqueo = perfilD === 'jefe' ? `Por precio de la competencia se autoriza hasta ${fPct(topeG)}.` : 'Ese % pasa lo que se autoriza por precio de la competencia: pide uno menor.'   // el ejecutivo no necesita conocer los topes
     else if (motivo === 'competencia') destino = perfilD === 'ejecutivo' && pct <= topeJ ? 'jefe' : 'gerente'
     else destino = perfilD === 'ejecutivo' && pct <= Number(tr?.pct_jefe || 0) ? 'jefe' : 'gerente'
   }
@@ -857,9 +864,9 @@ function BuscarCotizacion({ perfil, perfilD, sucursales, onElegir, onClose }) {
     const { data, error } = await supabase.from('com_cotizaciones')
       .select('id,numero,fecha,total,cliente_nombre,vendedor_bsale_id,vendedor_nombre,office_id,office_nombre').eq('numero', n).eq('vigente', true).limit(10)
     if (error) { setErr(error.message); return }
-    // Especificación: cada uno pide sobre su propia cotización
-    const mias = (data || []).filter(c => esCotPropia(c, perfil))
-    if (!mias.length) { setErr(data?.length ? `La cotización #${n} no es tuya: el descuento lo pide quien la hizo.` : `No encontré la cotización #${n}. Si es de hoy, sincroniza en Cotizaciones.`); return }
+    // Cualquier cotización de la propia tienda
+    const mias = (data || []).filter(c => sucDeOffice[String(c.office_id)] === sucDelJefe(perfil))
+    if (!mias.length) { setErr(data?.length ? `La cotización #${n} es de otra sucursal: pide el descuento en las cotizaciones de tu tienda.` : `No encontré la cotización #${n}. Si es de hoy, sincroniza en Cotizaciones.`); return }
     setRes(mias)
   }
   const aCot = c => ({ id: c.id, number: c.numero, date: c.fecha, total: Number(c.total || 0), cliente: { name: c.cliente_nombre || 'Sin cliente' }, seller: { id: c.vendedor_bsale_id, name: c.vendedor_nombre }, sucursal_id: sucDeOffice[String(c.office_id)] || null })
@@ -1173,7 +1180,7 @@ function VistaTablas({ catalogo, perfilD, cu, isMobile }) {
   return (
     <div>
       <Aviso tono="info">
-        {perfilD === 'ejecutivo' && <>Esta es <b>tu tabla</b>: lo que aplicas en Bsale sin pedir autorización, por cantidad de la misma categoría en la cotización. Lo que pase tu tabla lo pides al jefe de tienda; por precio de la competencia, el jefe autoriza hasta {fPct(topeJ)} y el gerente hasta {fPct(topeG)}.</>}
+        {perfilD === 'ejecutivo' && <>Esta es <b>tu tabla</b>: apruebas hasta tu tabla y lo aplicas en Bsale sin pedir autorización, por cantidad de la misma categoría en la cotización. Sobre eso se deriva a tu jefatura directa con <b>Pedir descuento</b>.</>}
         {perfilD === 'jefe' && <>Esta es <b>tu tabla</b>: lo que aplicas sin pedir y hasta donde autorizas a tus ejecutivos. Por precio de la competencia autorizas hasta {fPct(topeJ)}; sobre eso, el gerente comercial hasta {fPct(topeG)}.</>}
         {esGer && <>Tabla del ejecutivo y del jefe de tienda con el margen bruto de los últimos 12 meses. Las columnas de margen aplican el descuento adicional sobre el precio realizado (que ya trae los descuentos dados): {'<'}15% en naranjo, negativo en rojo.</>}
         {!perfilD && 'Tabla de descuentos vigente.'}
