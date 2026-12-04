@@ -5,7 +5,7 @@
 --
 -- Diseño de control
 --  · Las tablas se LEEN con RLS. Nadie escribe directo: crear, aprobar, rechazar,
---    derivar, cerrar, anular y editar tablas pasa por funciones SECURITY DEFINER
+--    derivar, cerrar y editar tablas pasa por funciones SECURITY DEFINER
 --    que validan perfil, sucursal, tope y estado. Así el tope no se puede saltar
 --    desde la consola del navegador.
 --  · El perfil sale de la ficha comercial (com_vendedores) y del acceso a la app
@@ -240,7 +240,7 @@ begin
             where a.usuario_id = v_u->>'id' and a.app_codigo = 'comercial'
               and a.rol_id = 'comercial.gerente' and coalesce(a.activo, true));
   v_f := (select to_jsonb(x) from (
-            select bsale_user_id, sucursal_id, rol, coalesce(sucursales_extra, '{}'::text[]) as sucursales_extra
+            select bsale_user_id, sucursal_id, rol
             from public.com_vendedores
             where usuario_id = v_u->>'id' and coalesce(activo, true)
             order by bsale_user_id limit 1) x);
@@ -262,8 +262,8 @@ begin
                          when 'coordinador' then v_coord when 'vendedor' then 'ejecutivo' else null end,
     'bsale_user_id', v_f->>'bsale_user_id',
     'sucursal_id', v_f->>'sucursal_id',
-    'sucursales', case when v_f is null then '[]'::jsonb
-                       else jsonb_build_array(v_f->>'sucursal_id') || coalesce(v_f->'sucursales_extra', '[]'::jsonb) end
+    -- Especificación: el jefe autoriza y ve su sucursal; las sucursales extra de la ficha no cuentan aquí
+    'sucursales', case when v_f is null then '[]'::jsonb else jsonb_build_array(v_f->>'sucursal_id') end
   );
 end $fn$;
 
@@ -276,10 +276,10 @@ create or replace function public.fn_com_desc_uid()
 returns text language sql stable security definer set search_path = public as $fn$
   select public.fn_com_desc_actor()->>'usuario_id'
 $fn$;
--- Jefes y coordinadores ven las solicitudes de sus sucursales; el ejecutivo, solo las suyas
+-- El jefe de tienda ve las solicitudes de su sucursal; el ejecutivo (y el coordinador tratado como ejecutivo), solo las suyas
 create or replace function public.fn_com_desc_sucs_visibles()
 returns text[] language sql stable security definer set search_path = public as $fn$
-  select case when (a->>'rol_app') in ('jefe', 'coordinador')
+  select case when (a->>'perfil') = 'jefe'
               then array(select jsonb_array_elements_text(a->'sucursales'))
               else '{}'::text[] end
   from (select public.fn_com_desc_actor() as a) x
@@ -337,11 +337,9 @@ begin
   if v_suc is null then
     raise exception 'No se pudo identificar la sucursal de la cotización (oficina Bsale %).', coalesce(v_cot->>'office_id', '—');
   end if;
-  if (a->>'rol_app') = 'vendedor' and coalesce(v_cot->>'vendedor_bsale_id', '') <> coalesce(a->>'bsale_user_id', '-') then
+  -- Especificación: "Crear solicitud sobre su cotización" (ejecutivo y jefe de tienda)
+  if coalesce(v_cot->>'vendedor_bsale_id', '') <> coalesce(a->>'bsale_user_id', '-') then
     raise exception 'Solo puedes pedir descuento sobre tus propias cotizaciones.';
-  end if;
-  if (a->>'rol_app') <> 'vendedor' and not ((a->'sucursales') ? v_suc) then
-    raise exception 'La cotización es de otra sucursal.';
   end if;
 
   v_cat := (select to_jsonb(c) from public.com_desc_categorias c where c.categoria = p->>'categoria' and c.activo);
@@ -625,33 +623,6 @@ begin
   return (select to_jsonb(x) from public.com_desc_solicitudes x where x.id = p_id);
 end $fn$;
 
--- ─── 7. Anular (quien la pidió, mientras está pendiente) ───────────────────
-create or replace function public.com_desc_anular(p_id uuid, p_motivo text)
-returns jsonb language plpgsql security definer set search_path = public as $fn$
-declare
-  a        jsonb := public.fn_com_desc_actor();
-  s        jsonb;
-  v_estado text;
-  v_mot    text := nullif(trim(coalesce(p_motivo, '')), '');
-begin
-  if a is null then raise exception 'Sesión no válida: vuelve a ingresar al ERP.'; end if;
-  perform 1 from public.com_desc_solicitudes where id = p_id for update;
-  s := (select to_jsonb(x) from public.com_desc_solicitudes x where x.id = p_id);
-  if s is null then raise exception 'Solicitud no encontrada.'; end if;
-  v_estado := s->>'estado';
-  if a->>'usuario_id' <> s->>'solicitante_id' then raise exception 'Solo quien pidió la solicitud puede anularla.'; end if;
-  if v_estado not in ('pendiente_jefe', 'pendiente_gerente') then
-    raise exception 'Solo se anula una solicitud pendiente (estado actual: %).', public.fn_com_desc_estado_label(v_estado);
-  end if;
-  if v_mot is null then raise exception 'Escribe por qué la anulas.'; end if;
-  update public.com_desc_solicitudes set
-    estado = 'anulada', anulada_at = now(), anulada_por_nombre = a->>'nombre', anulada_motivo = v_mot, updated_at = now()
-  where id = p_id;
-  insert into public.com_desc_eventos (solicitud_id, evento, estado_desde, estado_hasta, actor_id, actor_nombre, actor_perfil, detalle)
-  values (p_id, 'anulada', v_estado, 'anulada', a->>'usuario_id', a->>'nombre', a->>'perfil', v_mot);
-  return (select to_jsonb(x) from public.com_desc_solicitudes x where x.id = p_id);
-end $fn$;
-
 -- ─── 8. Verificar un N° (caja) ─────────────────────────────────────────────
 -- Cualquier usuario del ERP puede verificar un N° de solicitud: la caja aplica
 -- un descuento fuera de tabla solo con un N° aprobado y vigente.
@@ -843,19 +814,13 @@ begin
           else 'tabla de jefatura' end,
       case when new.comentario is not null then '· Comentario: ' || new.comentario end);
 
-    -- Jefes de la sucursal con acceso a Comercial (respaldo: jefes con la sucursal como extra; luego gerencia)
+    -- Jefes de la sucursal con acceso a Comercial (si no hay, avisa a gerencia)
     v_jefes := (select coalesce(jsonb_agg(distinct jsonb_build_object('correo', lower(u.correo), 'nombre', u.nombre)), '[]'::jsonb)
       from public.com_vendedores v join public.usuarios u on u.id = v.usuario_id
       where coalesce(v.activo, true) and v.sucursal_id = new.sucursal_id
         and (v.rol in ('jefe', 'gerencia') or (v.rol = 'coordinador' and prm->>'coordinador_como' = 'jefe'))
         and coalesce(u.activo, true) and u.correo like '%@%'
         and exists (select 1 from public.usuario_acceso ua where ua.usuario_id = u.id and ua.app_codigo = 'comercial' and coalesce(ua.activo, true)));
-    if jsonb_array_length(v_jefes) = 0 then
-      v_jefes := (select coalesce(jsonb_agg(distinct jsonb_build_object('correo', lower(u.correo), 'nombre', u.nombre)), '[]'::jsonb)
-        from public.com_vendedores v join public.usuarios u on u.id = v.usuario_id
-        where coalesce(v.activo, true) and new.sucursal_id = any(coalesce(v.sucursales_extra, '{}'::text[]))
-          and v.rol in ('jefe', 'gerencia') and coalesce(u.activo, true) and u.correo like '%@%');
-    end if;
     v_ger := (select coalesce(jsonb_agg(jsonb_build_object('correo', lower(u.correo), 'nombre', u.nombre)), '[]'::jsonb)
       from public.usuarios u
       where u.id = any(array(select jsonb_array_elements_text(prm->'notificar_gerente_ids')))
@@ -962,12 +927,12 @@ revoke all on public.com_desc_categorias, public.com_desc_tramos, public.com_des
 
 revoke execute on function public.fn_com_desc_actor(), public.fn_com_desc_ve_todo(), public.fn_com_desc_uid(),
   public.fn_com_desc_sucs_visibles(), public.com_desc_crear(jsonb), public.com_desc_decidir(uuid, text, numeric, text),
-  public.com_desc_cerrar(uuid, text, text, text, text), public.com_desc_anular(uuid, text), public.com_desc_verificar(bigint),
+  public.com_desc_cerrar(uuid, text, text, text, text), public.com_desc_verificar(bigint),
   public.com_desc_guardar_categoria(jsonb), public.com_desc_guardar_parametros(jsonb), public.fn_com_desc_vencer()
   from public, anon;
 grant execute on function public.fn_com_desc_actor(), public.fn_com_desc_ve_todo(), public.fn_com_desc_uid(),
   public.fn_com_desc_sucs_visibles(), public.com_desc_crear(jsonb), public.com_desc_decidir(uuid, text, numeric, text),
-  public.com_desc_cerrar(uuid, text, text, text, text), public.com_desc_anular(uuid, text), public.com_desc_verificar(bigint),
+  public.com_desc_cerrar(uuid, text, text, text, text), public.com_desc_verificar(bigint),
   public.com_desc_guardar_categoria(jsonb), public.com_desc_guardar_parametros(jsonb)
   to authenticated;
 -- El vencimiento lo corre solo la tarea programada (Supabase da EXECUTE a authenticated por defecto)

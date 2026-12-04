@@ -97,6 +97,11 @@ function Modal({ children, onClose, ancho = 620 }) {
 const Cerrar = ({ onClose }) => <button onClick={onClose} aria-label="Cerrar" style={{ width: 30, height: 30, borderRadius: 15, background: '#f2f2f7', border: 'none', fontSize: 14, cursor: 'pointer', color: '#8b88a8', flexShrink: 0 }}>✕</button>
 
 /* ─── Perfil para descuentos (espejo de fn_com_desc_actor en la base) ─── */
+// Sucursal que autoriza y ve el jefe de tienda: la de su ficha (especificación: "su sucursal")
+export const sucDelJefe = perfil => perfil?.sucPropia || perfil?.vendedor?.sucursal_id || null
+// Cada uno pide descuento sobre su propia cotización (especificación)
+export const esCotPropia = (cot, perfil) => !!perfil?.vendedor && String(cot?.seller?.id ?? cot?.vendedor_bsale_id ?? '') === String(perfil.vendedor.bsale_user_id)
+
 export function perfilDescuento(perfil, prm, cu) {
   if (!perfil) return null
   if (perfil.rol === 'gerente') return 'gerente'
@@ -184,7 +189,7 @@ export function useDescPendientes({ cu, perfil }) {
           const mia = s.solicitante_id === cu.id
           if (mia && (s.estado === 'aprobada' || s.estado === 'vencida')) k++
           else if (!mia && pd === 'gerente' && s.estado === 'pendiente_gerente') k++
-          else if (!mia && pd === 'jefe' && s.estado === 'pendiente_jefe' && (perfil?.permitidas || []).includes(s.sucursal_id)) k++
+          else if (!mia && pd === 'jefe' && s.estado === 'pendiente_jefe' && s.sucursal_id === sucDelJefe(perfil)) k++
         })
         setN(k)
       } catch (e) { /* sin módulo aún: sin contador */ }
@@ -192,7 +197,7 @@ export function useDescPendientes({ cu, perfil }) {
     contar()
     const t = setInterval(contar, 60000)
     return () => { vivo = false; clearInterval(t) }
-  }, [cu?.id, perfil?.rol, (perfil?.permitidas || []).join(',')])
+  }, [cu?.id, perfil?.rol, sucDelJefe(perfil)])
   return n
 }
 
@@ -541,20 +546,19 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
-   DETALLE DE UNA SOLICITUD · aprobar / rechazar / derivar / cerrar / anular
+   DETALLE DE UNA SOLICITUD · aprobar / rechazar / derivar / cerrar
    ═══════════════════════════════════════════════════════════════════════════ */
 function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onCambio }) {
   const s = sol
   const est = estadoEf(s)
   const esGer = perfilD === 'gerente'
-  const esJefeSuc = perfilD === 'jefe' && (perfil?.permitidas || []).includes(s.sucursal_id)
+  const esJefeSuc = perfilD === 'jefe' && s.sucursal_id === sucDelJefe(perfil)
   const mia = s.solicitante_id === cu?.id
   const puedeDecidir = !mia && ((s.estado === 'pendiente_jefe' && (esGer || esJefeSuc)) || (s.estado === 'pendiente_gerente' && esGer))
   const cap = esGer ? (s.motivo === 'competencia' ? Number(prm?.tope_comp_gerente ?? 20) : Number(s.pct_pedido))
     : (s.motivo === 'competencia' ? Number(prm?.tope_comp_jefe ?? 10) : Number(s.pct_tabla_jefe))
   const maxAprob = Math.min(Number(s.pct_pedido), cap)
   const puedeCerrar = (s.estado === 'aprobada' || s.estado === 'vencida') && (mia || esGer || esJefeSuc)
-  const puedeAnular = mia && (s.estado === 'pendiente_jefe' || s.estado === 'pendiente_gerente')
   const [ev, setEv] = useState([])
   const [costos, setCostos] = useState(null)
   const [accion, setAccion] = useState(null)
@@ -593,7 +597,6 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
       else if (accion === 'rechazar') r = await supabase.rpc('com_desc_decidir', { p_id: s.id, p_accion: 'rechazar', p_pct: null, p_comentario: coment })
       else if (accion === 'derivar') r = await supabase.rpc('com_desc_decidir', { p_id: s.id, p_accion: 'derivar', p_pct: null, p_comentario: coment.trim() || null })
       else if (accion === 'cerrar') r = await supabase.rpc('com_desc_cerrar', { p_id: s.id, p_resultado: resCierre, p_doc_tipo: resCierre === 'vendida' ? docTipo : null, p_doc_numero: resCierre === 'vendida' ? docNum : null, p_comentario: coment.trim() || null })
-      else if (accion === 'anular') r = await supabase.rpc('com_desc_anular', { p_id: s.id, p_motivo: coment })
       if (!r) return
       if (r.error) throw new Error(r.error.message)
       setAccion(null); setComent('')
@@ -735,9 +738,8 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
       </div>
 
       {/* Acciones */}
-      {(puedeDecidir || puedeCerrar || puedeAnular) && !accion && (
+      {(puedeDecidir || puedeCerrar) && !accion && (
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-          {puedeAnular && <button onClick={() => setAccion('anular')} style={btnSec}>Anular</button>}
           {puedeDecidir && <button onClick={() => setAccion('rechazar')} style={btn('#B91C1C')}>Rechazar</button>}
           {puedeDecidir && !esGer && s.estado === 'pendiente_jefe' && <button onClick={() => setAccion('derivar')} style={btn('#9A3412')}>Derivar al gerente</button>}
           {puedeDecidir && maxAprob > 0 && <button onClick={() => setAccion('aprobar')} style={btn('#1D7A3E')}>Aprobar</button>}
@@ -773,14 +775,14 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
               )}
             </>
           )}
-          <Campo l={accion === 'rechazar' ? 'Motivo del rechazo (obligatorio)' : accion === 'anular' ? 'Por qué la anulas (obligatorio)' : 'Comentario (opcional)'}>
+          <Campo l={accion === 'rechazar' ? 'Motivo del rechazo (obligatorio)' : 'Comentario (opcional)'}>
             <textarea className="com-inp" rows={2} value={coment} onChange={e => setComent(e.target.value)} style={{ resize: 'vertical' }} />
           </Campo>
           {err && <Aviso tono="err">{err}</Aviso>}
           <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
             <button onClick={() => { setAccion(null); setErr('') }} style={btnSec}>Volver</button>
             <button onClick={ejecutar} disabled={guardando} style={btn(accion === 'rechazar' ? '#B91C1C' : accion === 'aprobar' ? '#1D7A3E' : accion === 'derivar' ? '#9A3412' : undefined)}>
-              {guardando ? 'Guardando…' : accion === 'aprobar' ? `Aprobar ${fPct(numIn(pctAp))}` : accion === 'rechazar' ? 'Rechazar' : accion === 'derivar' ? 'Derivar al gerente' : accion === 'anular' ? 'Anular solicitud' : resCierre === 'vendida' ? 'Cerrar como vendida' : 'Cerrar como perdida'}
+              {guardando ? 'Guardando…' : accion === 'aprobar' ? `Aprobar ${fPct(numIn(pctAp))}` : accion === 'rechazar' ? 'Rechazar' : accion === 'derivar' ? 'Derivar al gerente' : resCierre === 'vendida' ? 'Cerrar como vendida' : 'Cerrar como perdida'}
             </button>
           </div>
         </div>
@@ -846,12 +848,9 @@ function BuscarCotizacion({ perfil, perfilD, sucursales, onElegir, onClose }) {
     const { data, error } = await supabase.from('com_cotizaciones')
       .select('id,numero,fecha,total,cliente_nombre,vendedor_bsale_id,vendedor_nombre,office_id,office_nombre').eq('numero', n).eq('vigente', true).limit(10)
     if (error) { setErr(error.message); return }
-    const mias = (data || []).filter(c => {
-      const suc = sucDeOffice[String(c.office_id)]
-      if (perfil?.rol === 'vendedor') return String(c.vendedor_bsale_id) === String(perfil?.vendedor?.bsale_user_id)
-      return (perfil?.permitidas || []).includes(suc)
-    })
-    if (!mias.length) { setErr(data?.length ? `La cotización #${n} no es ${perfil?.rol === 'vendedor' ? 'tuya' : 'de tus sucursales'}.` : `No encontré la cotización #${n}. Si es de hoy, sincroniza en Cotizaciones.`); return }
+    // Especificación: cada uno pide sobre su propia cotización
+    const mias = (data || []).filter(c => esCotPropia(c, perfil))
+    if (!mias.length) { setErr(data?.length ? `La cotización #${n} no es tuya: el descuento lo pide quien la hizo.` : `No encontré la cotización #${n}. Si es de hoy, sincroniza en Cotizaciones.`); return }
     setRes(mias)
   }
   const aCot = c => ({ id: c.id, number: c.numero, date: c.fecha, total: Number(c.total || 0), cliente: { name: c.cliente_nombre || 'Sin cliente' }, seller: { id: c.vendedor_bsale_id, name: c.vendedor_nombre }, sucursal_id: sucDeOffice[String(c.office_id)] || null })
@@ -890,7 +889,7 @@ export function TabDescuentos({ cu, perfil, sucursales, isMobile, abrirNumero, o
   const { prm, err: errCat } = catalogo
   const perfilD = perfilDescuento(perfil, prm, cu)
   const esApr = perfilD === 'jefe' || perfilD === 'gerente'
-  const verReportes = esApr || perfil?.rol === 'coordinador'
+  const verReportes = esApr   // especificación: el ejecutivo no ve reportes; jefe su sucursal, gerente todas
   const [vista, setVista] = useState('solicitudes')
   const [rows, setRows] = useState([])
   const [cargando, setCargando] = useState(true)
@@ -941,18 +940,16 @@ export function TabDescuentos({ cu, perfil, sucursales, isMobile, abrirNumero, o
 
   // Alcance: gerente todas; jefe todas las sucursales que cubre (una pendiente de otra tienda no puede
   // quedar escondida detrás del selector de sucursal); coordinador su sucursal activa; ejecutivo las suyas (RLS)
-  const permitidasK = (perfil?.permitidas || []).join(',')
   const enAlcance = useMemo(() => rows.filter(r => {
     if (perfilD === 'gerente') return !fSuc || r.sucursal_id === fSuc
-    if (perfilD === 'jefe') return (perfil?.permitidas || []).includes(r.sucursal_id) || r.solicitante_id === cu?.id
-    if (perfil?.rol === 'coordinador') return r.sucursal_id === perfil?.sucursal || r.solicitante_id === cu?.id
+    if (perfilD === 'jefe') return r.sucursal_id === sucDelJefe(perfil) || r.solicitante_id === cu?.id
     return r.solicitante_id === cu?.id
     // eslint-disable-next-line
-  }), [rows, perfilD, perfil?.rol, perfil?.sucursal, permitidasK, fSuc, cu?.id])
+  }), [rows, perfilD, perfil?.sucPropia, perfil?.vendedor?.sucursal_id, fSuc, cu?.id])
 
   const porAprobar = enAlcance.filter(r => r.solicitante_id !== cu?.id && (
     (perfilD === 'gerente' && r.estado === 'pendiente_gerente') ||
-    (perfilD === 'jefe' && r.estado === 'pendiente_jefe' && (perfil?.permitidas || []).includes(r.sucursal_id))))
+    (perfilD === 'jefe' && r.estado === 'pendiente_jefe' && r.sucursal_id === sucDelJefe(perfil))))
     .sort((a, b) => new Date(a.derivada_at || a.created_at) - new Date(b.derivada_at || b.created_at))
   const pendGerente = perfilD === 'gerente' ? enAlcance.filter(r => r.estado === 'pendiente_jefe') : []
   const porCerrar = enAlcance.filter(r => (r.estado === 'aprobada' || r.estado === 'vencida') && (r.solicitante_id === cu?.id || esApr))
@@ -983,7 +980,7 @@ export function TabDescuentos({ cu, perfil, sucursales, isMobile, abrirNumero, o
       <tr key={r.id} className="click" onClick={() => setSel(r)}>
         <td style={{ fontWeight: 800, color: C2, whiteSpace: 'nowrap' }}>{sd(r.numero)}</td>
         <td style={{ whiteSpace: 'nowrap' }}>{fechaHora(r.created_at)}</td>
-        {(perfilD === 'gerente' || (perfil?.permitidas || []).length > 1) && <td style={{ fontSize: 11.5 }}>{nombreSuc(r.sucursal_id)}</td>}
+        {perfilD === 'gerente' && <td style={{ fontSize: 11.5 }}>{nombreSuc(r.sucursal_id)}</td>}
         <td style={{ whiteSpace: 'nowrap' }}>{r.solicitante_nombre}</td>
         <td style={{ whiteSpace: 'nowrap' }}>#{r.cot_numero}</td>
         <td style={{ maxWidth: 170, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.cliente_nombre}</td>
@@ -1001,7 +998,7 @@ export function TabDescuentos({ cu, perfil, sucursales, isMobile, abrirNumero, o
   }
   const encab = (ultima = 'Vigencia / documento') => (
     <thead><tr>
-      <th>N°</th><th>Fecha</th>{(perfilD === 'gerente' || (perfil?.permitidas || []).length > 1) && <th>Sucursal</th>}<th>Solicitante</th><th>Cotiz.</th><th>Cliente</th><th>Categoría</th>
+      <th>N°</th><th>Fecha</th>{perfilD === 'gerente' && <th>Sucursal</th>}<th>Solicitante</th><th>Cotiz.</th><th>Cliente</th><th>Categoría</th>
       <th style={{ textAlign: 'right' }}>Cant.</th><th style={{ textAlign: 'right' }}>Lista c/IVA</th><th style={{ textAlign: 'right' }}>% tabla</th><th style={{ textAlign: 'right' }}>% pedido</th><th style={{ textAlign: 'right' }}>% aprob.</th><th>Motivo</th><th>Estado</th><th>{ultima}</th>
     </tr></thead>
   )
@@ -1038,7 +1035,7 @@ export function TabDescuentos({ cu, perfil, sucursales, isMobile, abrirNumero, o
 
           {esApr && (
             <div style={{ ...card, border: porAprobar.length ? '1px solid #FFD9A8' : card.border }}>
-              <div style={tit}>⏳ Por aprobar · {porAprobar.length}{perfilD === 'jefe' ? ` · ${(perfil?.permitidas || []).map(nombreSuc).join(', ')}` : ''} <span style={{ textTransform: 'none', fontWeight: 600 }}>(más antigua arriba · plazo {perfilD === 'jefe' ? `${prm?.sla_jefe_min ?? 30} min` : `${prm?.sla_gerente_min ?? 60} min`})</span></div>
+              <div style={tit}>⏳ Por aprobar · {porAprobar.length}{perfilD === 'jefe' ? ` · ${nombreSuc(sucDelJefe(perfil))}` : ''} <span style={{ textTransform: 'none', fontWeight: 600 }}>(más antigua arriba · plazo {perfilD === 'jefe' ? `${prm?.sla_jefe_min ?? 30} min` : `${prm?.sla_gerente_min ?? 60} min`})</span></div>
               {porAprobar.length === 0 ? <div style={{ padding: '4px 14px 12px', fontSize: 12.5, color: '#1D7A3E', fontWeight: 700 }}>✓ Nada pendiente.</div> : (
                 <div style={{ overflow: 'auto' }}>
                   <table className="com">{encab('Esperando')}
@@ -1377,7 +1374,7 @@ function VistaReportes({ perfil, perfilD, prm, sucursales, nombreSuc, isMobile }
     })()
     return () => { vivo = false }
   }, [mes])
-  const base = rows.filter(r => esGer ? (!fSuc || r.sucursal_id === fSuc) : r.sucursal_id === perfil?.sucursal)
+  const base = rows.filter(r => esGer ? (!fSuc || r.sucursal_id === fSuc) : r.sucursal_id === sucDelJefe(perfil))
   const aprobadas = base.filter(r => r.pct_aprobado !== null && r.pct_aprobado !== undefined)
   const vendidas = base.filter(r => r.estado === 'cerrada_vendida')
   const agrupar = (lista, clave) => {
@@ -1432,7 +1429,7 @@ function VistaReportes({ perfil, perfilD, prm, sucursales, nombreSuc, isMobile }
             <option value="">Todas las sucursales</option>
             {(sucursales || []).filter(s => s.bsale_office_id && s.activa).map(s => <option key={s.sucursal_id} value={s.sucursal_id}>{s.nombre}</option>)}
           </select>
-        ) : <span style={{ fontSize: 12.5, fontWeight: 700, color: '#5a5a6e' }}>{nombreSuc(perfil?.sucursal)}</span>}
+        ) : <span style={{ fontSize: 12.5, fontWeight: 700, color: '#5a5a6e' }}>{nombreSuc(sucDelJefe(perfil))}</span>}
         <button onClick={exportar} disabled={!base.length} style={{ ...btnSec, marginLeft: 'auto' }}>⬇️ Excel del mes</button>
       </div>
       {cargando ? <div style={{ color: '#8b88a8', padding: 20 }}>Cargando…</div> : (
