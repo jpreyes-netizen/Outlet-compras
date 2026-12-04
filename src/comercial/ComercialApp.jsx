@@ -4,6 +4,8 @@ import { jsPDF } from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import * as XLSX from 'xlsx'
 import { TabValidaciones } from './TabValidaciones'
+import { TabDescuentos, SheetPedirDescuento, useDescPendientes } from './TabDescuentos'
+import { deepLink } from '../core/deeplink'
 import { PmoGestion, PmoResumenHoy } from '../proyectos/ProyectosApp'
 import { PanelValidacionCierre } from '../rrhh/asistencia/PanelValidacionCierre'
 
@@ -171,7 +173,9 @@ export function ComercialApp({ cu, setAppActual }) {
     return () => window.removeEventListener('resize', on)
   }, [])
 
-  const [tab, setTab] = useState('dashboard')
+  // Enlace directo desde correos: #go/comercial/descuentos?sol=N (core/deeplink.js)
+  const [tab, setTab] = useState(() => (deepLink?.app === 'comercial' && deepLink.modulo === 'descuentos') ? 'descuentos' : 'dashboard')
+  const [dlSol, setDlSol] = useState(() => (deepLink?.app === 'comercial' && deepLink.modulo === 'descuentos') ? (deepLink.params?.sol || null) : null)
   const [cotVista, setCotVista] = useState('lista')   // 'lista' | 'radar' dentro de Cotizaciones
   const [esGerente, setEsGerente] = useState(['admin', 'dir_general'].includes(cu?.rol))
 
@@ -253,6 +257,7 @@ export function ComercialApp({ cu, setAppActual }) {
       .then(({ data }) => setDelegs(data || []), () => {})
   }, [])
   const perfilNav = resolverPerfil(cu, vendedores, esGerente)
+  const nDesc = useDescPendientes({ cu, perfil: perfilNav })   // descuentos que esperan una acción tuya
   const normD = t => (t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim()
   const miDelegacion = useMemo(() => {
     const nn = normD(cu?.nombre), cc = normD(cu?.correo)
@@ -275,6 +280,7 @@ export function ComercialApp({ cu, setAppActual }) {
     { k: 'dashboard', l: 'Dashboard', ic: '📊' },
     { k: 'metas', l: 'Metas de venta', ic: '🎯' },
     { k: 'cotizaciones', l: 'Cotizaciones', ic: '📋' },
+    { k: 'descuentos', l: 'Descuentos', ic: '🏷️', n: nDesc },
     { k: 'despachos', l: 'Despachos', ic: '🚚' },
     { k: 'validaciones', l: 'Validar pagos', ic: '🔐' },
     { k: 'vendedores', l: 'Vendedores', ic: '👤' },
@@ -345,12 +351,13 @@ export function ComercialApp({ cu, setAppActual }) {
           <button key={t.k} className="com-tab" onClick={() => setTab(t.k)}
             style={{ background: tab === t.k ? '#f4f4fb' : 'transparent', color: tab === t.k ? C2 : '#b9bce0', border: 'none', padding: '10px 16px', fontSize: 12.5, fontWeight: 700, cursor: 'pointer', borderRadius: '8px 8px 0 0', whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: 6 }}>
             <span>{t.ic}</span>{t.l}
+            {t.n > 0 && <span title="Esperan una acción tuya" style={{ background: '#FF3B30', color: '#fff', borderRadius: 9, fontSize: 10.5, fontWeight: 800, padding: '1px 6px', lineHeight: '15px' }}>{t.n}</span>}
           </button>
         ))}
       </div>
 
       {/* ═══ CONTENIDO ═══ */}
-      <div style={{ padding: isMobile ? '12px 12px 40px' : '18px 28px 48px', maxWidth: ['vambe', 'midia', 'dashboard', 'metas', 'cotizaciones'].includes(tab) ? 'none' : 1280, margin: '0 auto' }} className={['vambe', 'midia', 'dashboard', 'metas', 'cotizaciones'].includes(tab) ? 'com-amplio' : undefined}>
+      <div style={{ padding: isMobile ? '12px 12px 40px' : '18px 28px 48px', maxWidth: ['vambe', 'midia', 'dashboard', 'metas', 'cotizaciones', 'descuentos'].includes(tab) ? 'none' : 1280, margin: '0 auto' }} className={['vambe', 'midia', 'dashboard', 'metas', 'cotizaciones', 'descuentos'].includes(tab) ? 'com-amplio' : undefined}>
             <AyudaGlobal />
             <ControlTablas />
             <GuiaPestana tab={tab} rol={perfilNav.rol} vista={cotVista} />
@@ -367,7 +374,8 @@ export function ComercialApp({ cu, setAppActual }) {
             {tab === 'gestion' && <PmoGestion cu={cu} area="comercial" />}
             {tab === 'dashboard' && perfilNav.rol !== 'vendedor' && <TabDashboard {...{ onIr: t => setTab(t), sucursales, vendedores, metas, seg, cu, esGerente, anio, setAnio, mes, setMes, feriados, isMobile }} />}
             {tab === 'metas' && <TabMetas {...{ sucursales, vendedores, feriados, metas, cu, esGerente, anio, setAnio, mes, setMes, isMobile }} />}
-            {tab === 'cotizaciones' && <TabCotizaciones {...{ sucursales, vendedores, sucSel, setSucSel, seg, setSeg, cu, esGerente, isMobile, vista: cotVista, setVista: setCotVista }} />}
+            {tab === 'cotizaciones' && <TabCotizaciones {...{ sucursales, vendedores, sucSel, setSucSel, seg, setSeg, cu, esGerente, isMobile, vista: cotVista, setVista: setCotVista, irDescuentos: () => setTab('descuentos') }} />}
+            {tab === 'descuentos' && <TabDescuentos {...{ cu, perfil: perfilNav, sucursales, isMobile, abrirNumero: dlSol, onAbierto: () => setDlSol(null) }} />}
             {tab === 'despachos' && <TabDespachos {...{ sucursales, vendedores, sucSel, setSucSel, cu, esGerente, isMobile }} />}
             {tab === 'validaciones' && <TabValidaciones {...{ sucursales, sucSel, setSucSel, cu, esGerente, isMobile }} />}
             {tab === 'vendedores' && <TabVendedores {...{ sucursales, vendedores, seg, cu, esGerente, anio, setAnio, mes, setMes, isMobile }} />}
@@ -848,8 +856,9 @@ const KPI = ({ l, v, c }) => (
 /* ═══════════════════════════════════════════════════════════════════════════
    TAB 2 — COTIZACIONES (seguimiento del vendedor)
    ═══════════════════════════════════════════════════════════════════════════ */
-function TabCotizaciones({ sucursales, vendedores, sucSel, setSucSel, seg, setSeg, cu, esGerente, isMobile, vista = 'lista', setVista = () => {} }) {
+function TabCotizaciones({ sucursales, vendedores, sucSel, setSucSel, seg, setSeg, cu, esGerente, isMobile, vista = 'lista', setVista = () => {}, irDescuentos = null }) {
   const perfilC = resolverPerfil(cu, vendedores, esGerente)
+  const [pedirDesc, setPedirDesc] = useState(null)   // cotización sobre la que se pide descuento
   const esVendC = perfilC.rol === 'vendedor'
   const miIdC = perfilC.vendedor ? String(perfilC.vendedor.bsale_user_id) : null
   const hoyStr = new Date().toLocaleDateString('en-CA')
@@ -1389,7 +1398,10 @@ function TabCotizaciones({ sucursales, vendedores, sucSel, setSucSel, seg, setSe
       </div>
 
       {sel && <SheetSeguimiento cot={sel} onClose={() => setSel(null)} cu={cu} sucSel={sel.sucursal_id || sucSel} puedeDescartar={puedeDescartar}
+        onPedirDescuento={perfilC.rol !== 'gerente' ? () => { setPedirDesc(sel); setSel(null) } : null}
         onSaved={(row) => { setSeg(prev => { const o = prev.filter(x => x.doc_id !== row.doc_id); return [...o, row] }); setSel(null) }} />}
+      {pedirDesc && <SheetPedirDescuento cot={pedirDesc} cu={cu} perfil={perfilC} onClose={() => setPedirDesc(null)}
+        onIrDescuentos={irDescuentos ? () => { setPedirDesc(null); irDescuentos() } : null} />}
     </div>
   )
 }
@@ -1434,7 +1446,7 @@ const GUIA_NOTA = {
     chips: ['Cotización de prueba', 'Duplicada', 'Error de emisión', 'Reemplazada por otra cotización'] },
 }
 
-function SheetSeguimiento({ cot, onClose, cu, sucSel, onSaved, puedeDescartar = false }) {
+function SheetSeguimiento({ cot, onClose, cu, sucSel, onSaved, puedeDescartar = false, onPedirDescuento = null }) {
   const [estado, setEstado] = useState(cot.estado || 'sin_contactar')
   const [fechaProx, setFechaProx] = useState(cot.fecha_proximo || '')
   const [fechaDesp, setFechaDesp] = useState(cot.fecha_despacho || '')
@@ -1560,6 +1572,10 @@ function SheetSeguimiento({ cot, onClose, cu, sucSel, onSaved, puedeDescartar = 
           })() : <span style={{ color: '#B25000', fontWeight: 600 }}>📵 sin teléfono registrado en BSALE</span>}
           {cot.cliente?.email && <span>✉️ {cot.cliente.email}</span>}
           <span style={{ color: '#8b88a8' }}>👤 {cot.seller?.name}</span>
+          {onPedirDescuento && (
+            <button onClick={onPedirDescuento} title="El cliente necesita más que tu tabla: pide autorización con esta cotización"
+              style={{ marginLeft: 'auto', background: '#5856D612', color: '#3d3ba3', border: '1px solid #d9d7f5', borderRadius: 8, padding: '5px 11px', fontSize: 12, fontWeight: 800, cursor: 'pointer' }}>🏷️ Pedir descuento</button>
+          )}
         </div>
 
         <div style={{ marginBottom: 12 }}>
@@ -4684,6 +4700,15 @@ const GUIAS = {
       'La columna "Alerta" indica la salud de cada cotización; "escalada" significa que ya pasó a tu responsabilidad.',
       '"Radar" muestra el pipeline en riesgo, la antigüedad por etapa, el ranking por vendedor y el cierre asistido de las cotizaciones de 21+ días.',
       'Regla de oro: toda gestión registra un resultado. "Sin contactar" es solo el estado inicial.'] },
+  descuentos: { t: 'Descuentos · autorizaciones fuera de tabla',
+    vendedor: ['Dentro de tu tabla ("Mi tabla") el descuento se aplica directo en Bsale: no se registra aquí.',
+      'Si el cliente necesita más, abre la cotización y pulsa "Pedir descuento". Según el % va al jefe de tienda o al gerente comercial.',
+      'Si el motivo es un precio de la competencia, adjunta su cotización (15 días o menos).',
+      'Aprobada, vale 24 horas: aplícala en Bsale y cierra la solicitud con el N° de boleta o factura, o márcala como perdida.'],
+    jefe: ['"Por aprobar" muestra las solicitudes de tu tienda con el tiempo de espera: el plazo de respuesta es de 30 minutos.',
+      'Apruebas hasta tu tabla y hasta 10% por precio de la competencia; sobre eso, deriva al gerente comercial.',
+      '"Verificar N°" es para la caja: confirma que un descuento fuera de tabla está aprobado y vigente.',
+      '"Reportes": solicitudes del mes, resultado, competencia y tiempos de respuesta.'] },
   despachos: { t: 'Despachos · pedidos por entregar',
     vendedor: ['Pedidos de tus clientes que están por despacharse o retirarse, con el estado del picking en bodega.'],
     jefe: ['Pedidos de la tienda por despachar o retirar. Revisa los atrasados y coordina con bodega.'] },
