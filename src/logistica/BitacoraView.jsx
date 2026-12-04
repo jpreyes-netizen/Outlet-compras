@@ -26,6 +26,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react'
 import { supabase } from '../supabase'
 import { PanelValidacionCierre } from '../rrhh/asistencia/PanelValidacionCierre'
 import { css, subInicial, useNavMenu } from './ui_compartida.jsx'
+import PlanDelDiaBitacora from './PlanDelDiaBitacora.jsx'
 
 // ── Paleta institucional (misma del módulo Inventario) ──────────────────────
 const BV = {
@@ -284,7 +285,7 @@ function BvSeg({opciones, valor, onChange, ancho}) {
 // administración del sistema ven el consolidado.
 const BITA_TABS = ['dia','hist','cumpl','riesgo']  // subpantallas navegables desde el menú superior
 
-export default function BitacoraView({cu, sucs = [], soloSuc = undefined, onBack, nav, onSub, embebido = false}) {
+export default function BitacoraView({cu, sucs = [], soloSuc = undefined, onBack, nav, onSub, embebido = false, planPerm = null, onAbrirPlan}) {
   // Fallback defensivo por si el módulo se monta sin la prop (no debería ocurrir)
   const ROLES_GLOBAL = ['admin','admin_sistema','dir_general','gerente','director']
   const alcance = useMemo(() => {
@@ -396,6 +397,9 @@ export default function BitacoraView({cu, sucs = [], soloSuc = undefined, onBack
         </div>
       )}
 
+      {/* Plan del día desde la planificación de turnos y tareas (solo con acceso a la planificación) */}
+      {vista==='dia' && planPerm && <PlanDelDiaBitacora bodega={bodega} fecha={fecha}
+                                       onAbrir={onAbrirPlan ? ()=>salir(onAbrirPlan) : undefined}/>}
       {vista==='dia'   && <VistaDia    cu={cu} bodega={bodega} fecha={fecha} flash={flash} esGlobal={esGlobal}
                                        sucs={sucs} onSucio={v=>{ sucioRef.current = v }}/>}
       {vista==='hist'  && <VistaHist   cu={cu} bodega={bodega} flash={flash} esGlobal={esGlobal} scope={scope}

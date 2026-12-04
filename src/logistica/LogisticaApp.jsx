@@ -112,6 +112,7 @@ import { DataGrid } from '../finanzas/conciliacion/DataGrid'
 import PickingView from './PickingView.jsx'
 import BitacoraView from './BitacoraView.jsx'
 import { PanelControlOps } from './PanelControlOps.jsx'
+import PlanificadorView from './PlanificadorView.jsx'
 import { PmoGestion, PmoResumenHoy } from '../proyectos/ProyectosApp'
 import InvAjusteRespaldo from './InvAjusteRespaldo.jsx'
 import InvCorregirFecha, { leerMetaBD, hoyCL, fmtFechaCL, AVISO_FECHA_EXCEL } from './InvCorregirFecha.jsx'
@@ -612,6 +613,10 @@ const WMS_MODULES = [
    roles:['admin','jefe_bodega','coordinador','jefe_sucursal','coordinador_suc']},
   {k:'gestion',ic:'🎯', l:'Gestión',     desc:'Mis tareas, compromisos y reuniones', status:'active', group:'operaciones',
    roles:['admin','jefe_bodega','coordinador','jefe_sucursal','coordinador_suc']},
+  // Planificación de turnos y tareas (paquete de Christian Reyes, 04-12-2026). El menú la muestra
+  // solo si la base da permiso (planificador_mi_permiso): marcha blanca con dirección y gerencia.
+  {k:'planif',ic:'🗓️', l:'Planificación', desc:'Turnos y tareas de la semana', status:'active', group:'operaciones',
+   roles:['admin','jefe_bodega','coordinador','jefe_sucursal','coordinador_suc']},
 ]
 
 // ─── MENÚ SUPERIOR (30-sep-2026) — arquitectura de información ─────────────
@@ -627,6 +632,7 @@ const LOG_MENU = [
       {l:'Qué hacer hoy', hoja:'home'},
       {l:'Tareas y reuniones', hoja:'gestion'},
       {l:'Bitácora del día', hoja:'bitacora', sub:'dia'},
+      {l:'Planificación de turnos y tareas', hoja:'planif', si:c=>!!c.planPerm},
     ]},
   ]},
   {k:'recepcion', l:'Recepción', grupos:[
@@ -706,6 +712,7 @@ const LOG_MENU = [
       {l:'Histórico', hoja:'bitacora', sub:'hist'},
       {l:'Cumplimiento', hoja:'bitacora', sub:'cumpl'},
       {l:'Prioridad de inventario', hoja:'bitacora', sub:'riesgo'},
+      {l:'Planificación de turnos y tareas', hoja:'planif', si:c=>!!c.planPerm},
     ]},
   ]},
   {k:'config', l:'Configuración', grupos:[
@@ -42948,6 +42955,20 @@ export function LogisticaApp({cu:cuErp, setAppActual}) {
     return()=>{vivo=false}
   },[cuErp?.id])
 
+  // Planificación de turnos y tareas: el acceso y el rol los decide la base
+  // (accesos de Logística + marcha blanca), con la identidad real del login.
+  const [planPerm,setPlanPerm]=useState(null)
+  useEffect(()=>{
+    let vivo=true
+    const leer=async()=>{
+      if(!cuErp?.id){setPlanPerm(null);return}
+      const {data,error}=await supabase.rpc('planificador_mi_permiso')
+      if(vivo) setPlanPerm(!error&&Array.isArray(data)&&data[0]?.rol?data[0]:null)
+    }
+    leer().catch(()=>{if(vivo) setPlanPerm(null)})
+    return()=>{vivo=false}
+  },[cuErp?.id])
+
   useEffect(()=>{if(cu) loadAll()},[cu])
 
   // Escuchar evento de acceso PIN desde LoginScreen
@@ -43100,7 +43121,7 @@ export function LogisticaApp({cu:cuErp, setAppActual}) {
   const hayBodegaAux=ctxSuc?.tipo_ubicacion==='bodega_auxiliar'||sucs.some(x=>x.tipo_ubicacion==='bodega_auxiliar'&&x.codigo_padre===ctxCod)
   const hojaOk=h=>{const m=WMS_MODULES.find(x=>x.k===h);return !!m&&m.status==='active'&&(!m.roles||m.roles.includes(rolEf))}
   const puedeJefe=canOperarComoJefe(cuEfectivo,sucs)
-  const itemOk=it=>hojaOk(it.hoja)&&(!it.roles||it.roles.includes(rolMenu))&&(!it.si||it.si({hayBodegaAux,puedeJefe}))
+  const itemOk=it=>hojaOk(it.hoja)&&(!it.roles||it.roles.includes(rolMenu))&&(!it.si||it.si({hayBodegaAux,puedeJefe,planPerm}))
   const menu=LOG_MENU
     .map(m=>({...m,grupos:m.grupos.map(g=>({...g,items:g.items.filter(itemOk)})).filter(g=>g.items.length)}))
     .filter(m=>m.grupos.length)
@@ -43173,12 +43194,15 @@ export function LogisticaApp({cu:cuErp, setAppActual}) {
       case 'bitacora': return wrapEB('bitacora', <>
         {/* Franja 'Tu gestión' (solo lectura pmo_*, identidad real del login). BitacoraView no se modifica. */}
         {cuErp?.id && <PmoResumenHoy cu={cuErp} onAbrir={()=>setTab('gestion')}/>}
-        <BitacoraView key={`bit-${repoKey}`} cu={cuRender} sucs={sucs} nav={navEf} onSub={onSub} embebido/>
+        <BitacoraView key={`bit-${repoKey}`} cu={cuRender} sucs={sucs} nav={navEf} onSub={onSub} embebido
+          planPerm={planPerm} onAbrirPlan={()=>ir('planif')}/>
       </>)
       // Gestión (PMO embebido): usa cuErp = identidad real del login (usuarios.id), no el rol logístico ni el simulado
       case 'gestion': return wrapEB('gestion', cuErp?.id
         ? <PmoGestion cu={cuErp} area="operacion"/>
         : <div style={css.empty}>Gestión requiere sesión del ERP.</div>)
+      // Planificación: página propia en un marco, con la sesión real del login (no el rol simulado)
+      case 'planif': return wrapEB('planif', <PlanificadorView/>)
 
       // ── NIVEL 3: Analítica y rendimiento ─────────────────────────────────
       case 'bi':   return wrapEB('bi', <ReportesBIView
