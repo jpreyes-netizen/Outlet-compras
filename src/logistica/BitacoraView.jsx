@@ -11,8 +11,15 @@
 // Tablas: log_bitacora, log_bitacora_lineas, log_bitacora_linea_trab,
 //         log_bitacora_turnos, log_bit_actividades, log_bit_temas,
 //         log_bit_motivos, log_bit_actividad_sucursal
-// Vistas: v_log_bit_checklist, v_log_bit_operarios,
-//         v_log_bit_turno_sugerido, v_log_bitacora_resumen
+// Vistas: v_log_bit_checklist, v_log_bit_evidencia, v_log_bitacora_resumen
+// RPC:    fn_log_bit_dotacion(bodega, fecha) — dotación vigente según Personas,
+//         turno de Workera, presencia sugerida por la marcación y HH.EE. de Personas
+//
+// Reglas v2 (desde config_sistema.bitacora_reglas_v2_desde, 04-12-2026):
+//   · "No aplica" exige motivo; Charla, Orden y Limpieza no lo admiten
+//   · un "No aplica" que contradice al WMS cuenta como no realizado
+//   · las HH.EE. no se digitan: se muestran las autorizadas en Personas
+//   · la bitácora enviada sin desvíos se valida sola (fn_log_bit_autovalidar)
 // ═══════════════════════════════════════════════════════════════════════════
 
 import React, { useState, useEffect, useMemo, useRef } from 'react'
@@ -45,6 +52,19 @@ const PRESENCIAS = [
   {k:'LICENCIA',          l:'Licencia',        c:BV.azul},
   {k:'APOYO_OTRA_BODEGA', l:'Apoyo en otra',   c:BV.slate},
 ]
+// Novedades de Workera / Personas que explican un día sin marcas
+const NOVEDADES = {
+  licencia_medica:'Licencia', vacaciones:'Vacaciones', permiso_con_goce:'Permiso',
+  permiso_sin_goce:'Permiso sin goce', otro:'Novedad en Personas',
+}
+// Evidencia del WMS por actividad (log_bit_actividades.evidencia ↔ columnas de v_log_bit_evidencia)
+const EVIDENCIA = {
+  entradas:      {uno:'recepción',          varios:'recepciones'},
+  despachos:     {uno:'despacho',           varios:'despachos'},
+  retiros:       {uno:'retiro entregado',   varios:'retiros entregados'},
+  inv_ciclicos:  {uno:'inventario cíclico', varios:'inventarios cíclicos'},
+  inv_generales: {uno:'inventario general', varios:'inventarios generales'},
+}
 const FLUJOS = [
   {k:'ENTRADA',  l:'Entradas',   c:'#1E7A44', d:'Recepciones de proveedor, CD o traslados entrantes'},
   {k:'SALIDA',   l:'Salidas',    c:'#175CD3', d:'Picking, retiros de cliente y despachos'},
@@ -67,23 +87,26 @@ const GUIA = {
       'Una fila por actividad del turno. El tema precisa dónde o sobre qué se trabajó: "Orden" no dice nada, "Orden — Bodega importaciones" sí.',
       'Marca el avance con un clic. Si quedó Parcial o No realizado, el motivo es obligatorio: es el dato que después muestra qué frena la operación mes a mes.',
       'Asigna operarios tocando sus nombres. Sirve para ver carga de trabajo real, no para controlar a nadie.',
-      'Usa "No aplica" cuando la actividad no correspondía ese día, no cuando se olvidó. Un olvido es "No realizado".',
+      'Usa "No aplica" solo cuando la actividad no correspondía ese día, y elige por qué. Un olvido es "No realizado". Charla, Orden y Limpieza son diarias: no admiten "No aplica".',
+      'Si el WMS registró movimiento (recepciones, despachos, retiros, inventarios) y marcas "No aplica", la fila se pone roja y cuenta como no realizada.',
     ],
     ej:[
       ['Bien', 'Cambios de pallets — Paneles acústicos — Parcial — Falta de insumos — Andrés G., Mauricio V.'],
-      ['Mal',  'Cambios de pallets — (sin tema) — Parcial — (sin motivo)'],
+      ['Bien', 'Inventario general — No aplica — No estaba programada para hoy'],
+      ['Mal',  'Recepción — No aplica — (el WMS registra 3 recepciones ese día)'],
     ],
   },
   turnos: {
     t:'Cómo registrar la dotación',
     p:[
-      'El turno programado lo trae Workera. Solo corrige si el día fue distinto a lo planificado.',
+      'La lista sale de Personas: quien ya egresó no aparece. El turno programado y la marcación vienen de Workera.',
+      'La presencia viene sugerida por la marcación. Revísala y corrígela solo si el día fue distinto.',
       'Si alguien no estuvo presente, la observación es obligatoria: quién lo reemplazó o cómo se cubrió el trabajo.',
-      'Las horas extra que anotes acá son declarativas y sirven para anticipar el mes. Las que se pagan son las que valida RRHH desde la marcación.',
+      'Las horas extra no se digitan: se muestran las autorizadas en Personas. Las pendientes se validan en "Validación de jornada de tu equipo".',
       'Si vino alguien de otra bodega a apoyar, márcalo en su bodega de origen como "Apoyo en otra".',
     ],
     ej:[
-      ['Bien', 'Pedro Maraboli — Turno mañana — Ausente — Licencia médica, lo cubrió Sebastián R.'],
+      ['Bien', 'Pedro Maraboli — Ausente (sin marcación) — "No vino, lo cubrió Sebastián R. en despacho"'],
       ['Mal',  'Pedro Maraboli — Ausente — (sin observación)'],
     ],
   },
@@ -136,8 +159,8 @@ function GuiaPanel({seccion, abierto, onToggle}) {
           <ul style={{margin:'10px 0 12px', paddingLeft:18, fontSize:12, color:BV.ink, lineHeight:1.65}}>
             {g.p.map((x,i)=><li key={i} style={{marginBottom:4}}>{x}</li>)}
           </ul>
-          {g.ej.map(([tipo, txt]) => (
-            <div key={tipo} style={{display:'flex', gap:8, alignItems:'flex-start', marginBottom:5}}>
+          {g.ej.map(([tipo, txt], i) => (
+            <div key={i} style={{display:'flex', gap:8, alignItems:'flex-start', marginBottom:5}}>
               <span style={{fontSize:9.5, fontWeight:800, letterSpacing:0.5, minWidth:34,
                 textAlign:'center', borderRadius:2, padding:'2px 4px', marginTop:1,
                 color: tipo==='Bien' ? BV.verde : BV.rojo,
@@ -374,7 +397,7 @@ export default function BitacoraView({cu, sucs = [], soloSuc = undefined, onBack
       )}
 
       {vista==='dia'   && <VistaDia    cu={cu} bodega={bodega} fecha={fecha} flash={flash} esGlobal={esGlobal}
-                                       onSucio={v=>{ sucioRef.current = v }}/>}
+                                       sucs={sucs} onSucio={v=>{ sucioRef.current = v }}/>}
       {vista==='hist'  && <VistaHist   cu={cu} bodega={bodega} flash={flash} esGlobal={esGlobal} scope={scope}
                                        onAbrir={(f)=>{setFecha(f); setVista('dia')}}/>}
       {vista==='cumpl'  && <VistaCumpl  bodegas={bodegasVisibles} esGlobal={esGlobal} scope={scope}/>}
@@ -384,7 +407,7 @@ export default function BitacoraView({cu, sucs = [], soloSuc = undefined, onBack
 }
 
 // ═══════════════════════ VISTA DÍA — captura ═══════════════════════════════
-function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
+function VistaDia({cu, bodega, fecha, flash, esGlobal, sucs = [], onSucio}) {
   const [loading, setLoading]   = useState(true)
   const [guardando, setGuard]   = useState(false)
   const [bit, setBit]           = useState(null)
@@ -392,7 +415,16 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
   const [lineas, setLineas]     = useState({})   // actividad_codigo → {tema, avance, motivo, observacion, trabajadores:[]}
   const [operarios, setOper]    = useState([])
   const [turnos, setTurnos]     = useState({})   // trabajador_id → {turno, presencia, hh_extra, observacion}
-  const [motivos, setMotivos]   = useState([])
+  const [motivos, setMotivos]   = useState([])   // motivos de incumplimiento (Parcial / No realizado)
+  const [motivosNA, setMotNA]   = useState([])   // motivos de "No aplica"
+  const [evid, setEvid]         = useState(null) // evidencia del WMS del día (v_log_bit_evidencia)
+  const [v2Desde, setV2Desde]   = useState(null) // config_sistema.bitacora_reglas_v2_desde
+  const reglasV2 = !!v2Desde && fecha >= v2Desde
+  // Las reglas de "No aplica" rigen desde esa fecha: una bitácora anterior se lee con sus reglas
+  const aplicaV2 = !v2Desde || fecha >= v2Desde
+  // Sucursal + bodega auxiliar = una sola unidad (R6-TOTAL)
+  const familia = useMemo(() => [bodega, ...sucs.filter(s => s.codigo_padre === bodega).map(s => s.codigo)],
+    [bodega, sucs])
   const [obsGeneral, setObsGen] = useState('')
   const [secc, setSecc]         = useState('checklist')
   const [sist, setSist]         = useState(null)   // resumen del WMS ese día
@@ -432,19 +464,27 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
     setSnap('')
     setLoading(true)
     try {
-      const [chk, ops, mot, cab, ccat] = await Promise.all([
+      const [chk, ops0, mot, cab, ccat, cfgV2] = await Promise.all([
         supabase.from('v_log_bit_checklist').select('*').eq('sucursal_codigo', bodega).order('orden'),
-        supabase.from('v_log_bit_turno_sugerido').select('*').eq('bodega_codigo', bodega),
-        supabase.from('log_bit_motivos').select('motivo').eq('activo', true).order('orden'),
+        // Dotación del día de la bitácora (no la de hoy): Logística ∩ Personas, sin egresados
+        supabase.rpc('fn_log_bit_dotacion', {p_bodega: bodega, p_fecha: fecha}),
+        supabase.from('log_bit_motivos').select('motivo, aplica_a').eq('activo', true).order('orden'),
         supabase.from('log_bitacora').select('*').eq('id', bitId).maybeSingle(),
         supabase.from('log_bit_check_categorias').select('categoria, orden').eq('sucursal_codigo', bodega)
           .eq('activo', true).order('orden'),
+        supabase.from('config_sistema').select('valor').eq('clave', 'bitacora_reglas_v2_desde').maybeSingle(),
       ])
+      setV2Desde(cfgV2?.data?.valor || null)
+      // Respaldo: si la función no responde se usa la vista anterior (sin presencia ni HH.EE. de Personas)
+      const ops = ops0.error
+        ? await supabase.from('v_log_bit_turno_sugerido').select('*').eq('bodega_codigo', bodega)
+        : ops0
       if (miReq !== reqRef.current) return
       setCatCats((ccat.data || []).map(c => c.categoria))
       setCheck(chk.data || [])
       setOper((ops.data || []).sort((a,b)=>a.nombre_completo.localeCompare(b.nombre_completo)))
-      setMotivos((mot.data || []).map(m=>m.motivo))
+      setMotivos((mot.data || []).filter(m => (m.aplica_a || 'INCUMPLIMIENTO') === 'INCUMPLIMIENTO').map(m=>m.motivo))
+      setMotNA((mot.data || []).filter(m => m.aplica_a === 'NO_APLICA').map(m=>m.motivo))
       setBit(cab.data || null)
       setObsGen(cab.data?.observacion || '')
 
@@ -455,7 +495,10 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
       const baseT = {}
       ;(ops.data || []).forEach(o => {
         baseT[o.trabajador_id] = {
-          turno:'COMPLETO', presencia:'PRESENTE', hh_extra:0, observacion:'',
+          turno:'COMPLETO',
+          presencia: o.presencia_sug || 'PRESENTE',     // sugerida por la marcación de Workera
+          hh_extra: Number(o.hhee_aut) || 0,             // HH.EE. autorizadas en Personas (no se digitan)
+          observacion: o.obs_sug || '',
           sugerido:o.turno_workera || null,
         }
       })
@@ -490,7 +533,9 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
         ;(tur.data || []).forEach(t => {
           if (baseT[t.trabajador_id]) baseT[t.trabajador_id] = {
             ...baseT[t.trabajador_id], turno:t.turno, presencia:t.presencia,
-            hh_extra:Number(t.hh_extra) || 0, observacion:t.observacion || '',
+            // Con la dotación de Personas disponible, las HH.EE. son siempre las autorizadas allá
+            hh_extra: ops0.error ? (Number(t.hh_extra) || 0) : baseT[t.trabajador_id].hh_extra,
+            observacion:t.observacion || '',
           }
         })
       }
@@ -510,18 +555,23 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
   // ── Libro de movimientos del día (lo que efectivamente registró el WMS) ──
   async function cargarSistema() {
     try {
-      const { data, error } = await supabase.from('v_log_movimientos_dia')
-        .select('*').eq('sucursal_codigo', bodega).eq('fecha', fecha)
-        .order('hora', {ascending:true}).limit(1000)
-      if (error) throw error
-      const lista = data || []
+      const [mv, ev, invAct] = await Promise.all([
+        supabase.from('v_log_movimientos_dia')
+          .select('*').in('sucursal_codigo', familia).eq('fecha', fecha)
+          .order('hora', {ascending:true}).limit(1000),
+        // Misma evidencia que usan Cumplimiento y la validación automática
+        supabase.from('v_log_bit_evidencia').select('*').eq('sucursal_codigo', bodega).eq('fecha', fecha).maybeSingle(),
+        supabase.from('log_inv_cabeceras')
+          .select('id, estado, fecha_planificada').in('sucursal_codigo', familia)
+          .neq('estado','CERRADO').eq('es_prueba', false).limit(50),
+      ])
+      if (mv.error) throw mv.error
+      const lista = mv.data || []
       setMovs(lista)
+      setEvid(ev.error ? null : (ev.data || {}))
 
       // Resumen por flujo, para el contraste con lo declarado
       const por = k => lista.filter(m => m.flujo === k)
-      const invAct = await supabase.from('log_inv_cabeceras')
-        .select('id, estado, fecha_planificada').eq('sucursal_codigo', bodega)
-        .neq('estado','CERRADO').eq('es_prueba', false).limit(50)
       setSist({
         entradas:     por('ENTRADA').length,
         salidas:      por('SALIDA').length,
@@ -534,7 +584,7 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
         invActivos:   (invAct.data || []).length,
         invDelDia:    (invAct.data || []).filter(i => i.fecha_planificada === fecha).length,
       })
-    } catch (e) { setSist(null); setMovs([]) }
+    } catch (e) { setSist(null); setMovs([]); setEvid(null) }
   }
 
   // Inventarios próximos sobre categorías con observaciones abiertas (aviso preventivo del día).
@@ -591,27 +641,21 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
   const cierreObs = catCats.filter(c => catObservada(catChecks[c])).length
 
   // ── Contraste declarado vs sistema (patrón cuadratura) ──
-  const contrasteDe = (act, l) => {
-    if (!sist || !l?.avance) return null
-    const temaEsNo = (l.tema || '').toLowerCase().startsWith('sin')
-    if (act === 'RECEPCION') {
-      if ((temaEsNo || l.avance === 'NO_APLICA') && sist.entradas > 0)
-        return {t:`El WMS registra ${sist.entradas} recepción(es) hoy`, sev:'alto'}
-      if (l.avance === 'REALIZADO' && !temaEsNo && sist.entradas === 0)
-        return {t:'Sin recepciones registradas en el WMS', sev:'info'}
-    }
-    if (act === 'DESPACHO' && (temaEsNo || l.avance === 'NO_APLICA') && sist.salidas > 0)
-      return {t:`El WMS registra ${sist.salidas} salida(s) hoy`, sev:'alto'}
-    if (act === 'REPOSICIONES' && (temaEsNo || l.avance === 'NO_APLICA') && sist.traslados > 0)
-      return {t:`Hay ${sist.traslados} traslado(s) del día`, sev:'alto'}
-    if (act === 'LIMPIEZA' && l.avance === 'NO_APLICA' && sist.bajas > 0)
-      return {t:`Se registraron ${sist.bajas} baja(s) hoy`, sev:'info'}
-    if (act === 'INV_CICLICO' && l.avance === 'NO_APLICA' && sist.invDelDia > 0)
-      return {t:`Hay ${sist.invDelDia} inventario(s) planificados hoy en la app`, sev:'alto'}
+  // Misma regla que v_log_bit_lineas_eval: si el WMS registró movimiento de la actividad ese día,
+  // "No aplica" (o un tema "Sin …") contradice al sistema y cuenta como no realizada.
+  const contrasteDe = (c, l) => {
+    if (!evid || !l?.avance || !c?.evidencia) return null
+    const ev = EVIDENCIA[c.evidencia]
+    const n = Number(evid[c.evidencia]) || 0
+    const temaEsNo = /^(sin |no aplica$)/.test((l.tema || '').toLowerCase())
+    if ((l.avance === 'NO_APLICA' || temaEsNo) && n > 0)
+      return {t:`El WMS registra ${n} ${n === 1 ? ev.uno : ev.varios} este día${aplicaV2 ? ': cuenta como no realizada' : ''}`, sev:'alto'}
+    if (l.avance === 'REALIZADO' && n === 0)
+      return {t:`Sin ${ev.varios} en el WMS este día`, sev:'info'}
     return null
   }
   const contrastesAltos = checklist
-    .map(c => contrasteDe(c.actividad_codigo, lineas[c.actividad_codigo]))
+    .map(c => contrasteDe(c, lineas[c.actividad_codigo]))
     .filter(x => x && x.sev === 'alto').length
 
   // ── Informe del día (para WhatsApp / correo a dirección) ──
@@ -622,7 +666,7 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
     const L = []
     L.push(`BITÁCORA ${bn.toUpperCase()} — ${fmtF(fecha)}`)
     L.push(`Estado: ${bit?.estado || 'BORRADOR'} · Responsable: ${bit?.responsable_nombre || cu?.nombre || '—'}`)
-    L.push(`Actividades: ${completadas}/${checklist.length} · Dotación: ${presentes}/${operarios.length} presentes · HH extra: ${hhExtra.toFixed(1)}`)
+    L.push(`Actividades: ${completadas}/${checklist.length} · Dotación: ${presentes}/${operarios.length} presentes · HH.EE. autorizadas (Personas): ${hhExtra.toFixed(1)}`)
     if (sist) L.push(`Movimientos WMS: ${sist.entradas} entradas · ${sist.salidas} salidas · ${sist.traslados} traslados · ${sist.bajas} bajas · ${sist.conteos} conteos · ${sist.pendientes} pendientes`)
     if (inc.length) {
       L.push('', 'INCUMPLIMIENTOS')
@@ -680,6 +724,10 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
       if (!l || !l.avance) return
       if (['PARCIAL','NO_REALIZADO'].includes(l.avance) && !l.motivo)
         e.push(`${c.actividad} requiere motivo`)
+      if (aplicaV2 && l.avance === 'NO_APLICA' && c.admite_no_aplica === false)
+        e.push(`${c.actividad} es diaria: no admite "No aplica"`)
+      else if (aplicaV2 && l.avance === 'NO_APLICA' && !l.motivo)
+        e.push(`${c.actividad}: indica por qué no aplicó`)
       if (l.avance !== 'NO_APLICA' && !l.tema && (c.temas || []).length)
         e.push(`${c.actividad} requiere tema`)
     })
@@ -699,11 +747,12 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
     if (!esGlobal && valJor.puede && valJor.pendientes > 0)
       e.push(`Validación de jornada: ${valJor.pendientes} pendiente(s) de tu equipo`)
     return e
-  }, [checklist, lineas, turnos, operarios, catCats, catChecks, valJor, esGlobal])  // FIX-BIT-02: el cierre no recalculaba y ENVIAR quedaba bloqueado
+  }, [checklist, lineas, turnos, operarios, catCats, catChecks, valJor, esGlobal, aplicaV2])  // FIX-BIT-02: el cierre no recalculaba y ENVIAR quedaba bloqueado
 
   const completadas = checklist.filter(c => lineas[c.actividad_codigo]?.avance).length
   const presentes   = Object.values(turnos).filter(t => t.presencia === 'PRESENTE').length
-  const hhExtra     = Object.values(turnos).reduce((s,t)=>s + (Number(t.hh_extra)||0), 0)
+  const hhExtra     = Object.values(turnos).reduce((s,t)=>s + (Number(t.hh_extra)||0), 0)   // autorizadas en Personas
+  const hhPend      = operarios.reduce((s,o)=>s + (Number(o.hhee_pend)||0), 0)               // por validar en Personas
 
   async function guardar(nuevoEstado) {
     if (nuevoEstado !== 'BORRADOR' && errores.length) {
@@ -741,8 +790,9 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
           const l = lineas[c.actividad_codigo]
           return {
             bitacora_id:bitId, actividad_codigo:c.actividad_codigo,
-            tema:l.tema || null, avance:l.avance,
-            motivo:['PARCIAL','NO_REALIZADO'].includes(l.avance) ? (l.motivo || null) : null,
+            // El tema dice qué se hizo; en "No aplica" el porqué va en el motivo
+            tema:l.avance === 'NO_APLICA' ? null : (l.tema || null), avance:l.avance,
+            motivo:['PARCIAL','NO_REALIZADO','NO_APLICA'].includes(l.avance) ? (l.motivo || null) : null,
             observacion:l.observacion || null,
           }
         })
@@ -819,7 +869,8 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
                c={completadas===checklist.length?BV.verde:BV.ambar} sub="registradas"/>
         <BvKpi label="Dotación presente" value={`${presentes}/${operarios.length}`}
                c={presentes===operarios.length?BV.verde:BV.ambar}/>
-        <BvKpi label="Horas extra" value={hhExtra.toFixed(1)} c={hhExtra>0?BV.ambar:BV.slate}/>
+        <BvKpi label="HH.EE. (Personas)" value={hhExtra.toFixed(1)} c={hhExtra>0?BV.ambar:BV.slate}
+               sub={hhPend>0 ? `${hhPend.toFixed(1)} h por validar` : 'autorizadas'}/>
         <BvKpi label="Cierre de bodega" value={`${cierreRev}/${catCats.length}`}
                c={cierreRev===catCats.length?BV.verde:BV.ambar}
                sub={cierreObs>0?`${cierreObs} observada(s)`:'categorías revisadas'}/>
@@ -926,9 +977,15 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
             aparecen en rojo.
           </div>
           <div style={{marginTop:8}}>
+            <strong>No aplica:</strong> solo cuando la actividad no correspondía ese día, y siempre con su
+            motivo. <em>Charla, Orden y Limpieza</em> son diarias: no tienen esa opción.
+            <Ej>No llegó ningún camión → Recepción, <em>No aplica</em>, motivo <em>No hubo movimiento ese día</em>.</Ej>
+          </div>
+          <div style={{marginTop:8}}>
             <strong>Si la fila se pone roja:</strong> falta el motivo, o lo declarado no calza con lo que
-            registra el sistema. En ese caso revisa: quizá hubo movimiento que no anotaste, o la actividad
-            sí se hizo y corresponde corregir el avance.
+            registra el sistema. Un <em>No aplica</em> en un día en que el WMS registró recepciones,
+            despachos, retiros o un inventario cuenta como <em>no realizado</em> y la bitácora pasa a
+            revisión del director. Revisa: quizá la actividad sí se hizo y corresponde corregir el avance.
           </div>
         </BvGuia>
         <div style={{border:`1px solid ${BV.line}`, borderRadius:4, background:'#fff', overflowX:'auto'}}>
@@ -946,10 +1003,15 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
               {checklist.map((c, i) => {
                 const l = lineas[c.actividad_codigo] || {}
                 const pideMotivo = ['PARCIAL','NO_REALIZADO'].includes(l.avance)
-                const ctr = contrasteDe(c.actividad_codigo, l)
+                const esNA = l.avance === 'NO_APLICA'
+                const naNoAdmitido = aplicaV2 && esNA && c.admite_no_aplica === false
+                const ctr = contrasteDe(c, l)
+                // Charla, Orden y Limpieza son diarias: no muestran "No aplica"
+                const opciones = aplicaV2 && c.admite_no_aplica === false ? AVANCES.filter(a => a.k !== 'NO_APLICA') : AVANCES
                 return (
                   <tr key={c.actividad_codigo} style={{borderBottom:`1px solid ${BV.lineSoft}`,
-                    boxShadow: (pideMotivo && !l.motivo) || ctr?.sev==='alto' ? `inset 3px 0 0 ${BV.rojo}` : 'none'}}>
+                    boxShadow: (pideMotivo && !l.motivo) || (aplicaV2 && esNA && !l.motivo) || naNoAdmitido || ctr?.sev==='alto'
+                      ? `inset 3px 0 0 ${BV.rojo}` : 'none'}}>
                     <td style={{...tdS, color:BV.slate, fontVariantNumeric:'tabular-nums'}}>{i+1}</td>
                     <td style={{...tdS, fontWeight:700, minWidth:170}}>
                       {c.actividad}
@@ -970,27 +1032,45 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
                       )}
                     </td>
                     <td style={tdS}>
-                      <select style={bvInput(180)} value={l.tema || ''} disabled={cerrada}
-                        onChange={e=>setL(c.actividad_codigo, 'tema', e.target.value)}>
-                        <option value="">— seleccionar —</option>
-                        {(c.temas || []).map(t=><option key={t} value={t}>{t}</option>)}
-                      </select>
+                      {esNA ? <span style={{color:BV.slate}}>—</span> : (
+                        <select style={bvInput(180)} value={l.tema || ''} disabled={cerrada}
+                          onChange={e=>setL(c.actividad_codigo, 'tema', e.target.value)}>
+                          <option value="">— seleccionar —</option>
+                          {/* un tema histórico que ya no está en el catálogo se sigue mostrando */}
+                          {l.tema && !(c.temas || []).includes(l.tema) && <option value={l.tema}>{l.tema}</option>}
+                          {(c.temas || []).map(t=><option key={t} value={t}>{t}</option>)}
+                        </select>
+                      )}
                     </td>
                     <td style={tdS}>
-                      <BvSeg opciones={AVANCES} valor={l.avance} ancho={62}
+                      <BvSeg opciones={opciones} valor={l.avance} ancho={62}
                         onChange={v=>{
+                          if (cerrada) return
                           setL(c.actividad_codigo, 'avance', v)
-                          if (!['PARCIAL','NO_REALIZADO'].includes(v)) setL(c.actividad_codigo, 'motivo', '')
-                          if (v === 'NO_APLICA') setL(c.actividad_codigo, 'trabajadores', [])
+                          // el motivo cambia de lista al pasar de incumplimiento a "No aplica" y viceversa
+                          const grupo = x => x === 'NO_APLICA' ? 'NA' : ['PARCIAL','NO_REALIZADO'].includes(x) ? 'INC' : null
+                          if (grupo(v) !== grupo(l.avance)) setL(c.actividad_codigo, 'motivo', '')
+                          if (v === 'NO_APLICA') {
+                            setL(c.actividad_codigo, 'trabajadores', [])
+                            setL(c.actividad_codigo, 'tema', '')
+                          }
                         }}/>
+                      {naNoAdmitido && (
+                        <div style={{fontSize:10, fontWeight:600, marginTop:3, color:BV.rojo}}>
+                          Actividad diaria: elige otro avance
+                        </div>
+                      )}
                     </td>
                     <td style={tdS}>
-                      {pideMotivo ? (
-                        <select style={{...bvInput(150), borderColor: l.motivo ? BV.line : BV.rojo}}
+                      {pideMotivo || (esNA && !naNoAdmitido) ? (
+                        <select style={{...bvInput(170), borderColor: l.motivo ? BV.line : BV.rojo}}
                           value={l.motivo || ''} disabled={cerrada}
                           onChange={e=>setL(c.actividad_codigo, 'motivo', e.target.value)}>
-                          <option value="">— obligatorio —</option>
-                          {motivos.map(m=><option key={m} value={m}>{m}</option>)}
+                          <option value="">{esNA ? '— ¿por qué no aplicó? —' : '— obligatorio —'}</option>
+                          {/* un motivo histórico que ya no está en la lista se sigue mostrando */}
+                          {l.motivo && !(esNA ? motivosNA : motivos).includes(l.motivo) &&
+                            <option value={l.motivo}>{l.motivo}</option>}
+                          {(esNA ? motivosNA : motivos).map(m=><option key={m} value={m}>{m}</option>)}
                         </select>
                       ) : <span style={{color:BV.slate}}>—</span>}
                     </td>
@@ -1036,48 +1116,60 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
           oficial para sueldos y Dirección del Trabajo. Acá se declara la dotación operativa: con quién
           contaste realmente hoy.
           <div style={{marginTop:8}}>
-            <strong>Turno programado:</strong> lo trae Workera solo. Si dice <em>sin programación</em>,
-            esa persona no está mapeada al reloj — avísale a Gestión de Personas.
+            <strong>Quiénes aparecen:</strong> la dotación de la bodega según Personas. Quien egresó deja
+            de aparecer solo. Si falta alguien o sobra alguien, avísale a Gestión de Personas.
           </div>
           <div style={{marginTop:8}}>
-            <strong>Turno:</strong> corrígelo solo si difiere de lo programado.
-            <Ej>Entró a las 08:00 pero se retiró a las 14:00 por hora médica → turno <em>Parcial</em>,
-            presencia <em>Presente</em>, y la explicación en Observación.</Ej>
+            <strong>Turno programado y marcación:</strong> los trae Workera, en hora de Chile. Si dice
+            <em> sin programación</em>, esa persona no está mapeada al reloj.
           </div>
           <div style={{marginTop:8}}>
-            <strong>Presencia:</strong> cualquier cosa distinta de <em>Presente</em> exige nota.
-            Usa <em>Apoyo en otra</em> cuando la persona fue a reforzar otra bodega — así no cuenta como
-            ausencia y queda el registro del traslado.
+            <strong>Presencia:</strong> viene sugerida por la marcación (y por vacaciones, permisos o
+            licencias registrados). Corrígela solo si el día fue distinto. Cualquier cosa distinta de
+            <em> Presente</em> exige nota: quién cubrió o cómo se cubrió el trabajo. Usa
+            <em> Apoyo en otra</em> cuando la persona fue a reforzar otra bodega.
           </div>
           <div style={{marginTop:8}}>
-            <strong>HH extra:</strong> horas efectivamente trabajadas de más, en decimales
-            (1.5 = una hora y media). Se declaran acá para tenerlas el mismo día; la validación formal
-            sigue el flujo de RRHH.
+            <strong>HH.EE.:</strong> no se digitan. Se muestran las autorizadas en Personas; las
+            pendientes se validan en <em>Validación de jornada de tu equipo</em>, más abajo.
           </div>
         </BvGuia>
         <div style={{border:`1px solid ${BV.line}`, borderRadius:4, background:'#fff', overflowX:'auto'}}>
-          <table style={{width:'100%', borderCollapse:'collapse', minWidth:920}}>
+          <table style={{width:'100%', borderCollapse:'collapse', minWidth:1020}}>
             <thead><tr style={{background:BV.bgHead}}>
               <th style={thS()}>Operario</th>
               <th style={thS()}>Función</th>
               <th style={thS()}>Turno programado</th>
+              <th style={thS()}>Marcación</th>
               <th style={thS()}>Turno</th>
               <th style={thS()}>Presencia</th>
-              <th style={{...thS(true), width:90}}>HH extra</th>
+              <th style={{...thS(true), width:110}}>HH.EE. Personas</th>
               <th style={thS()}>Observación</th>
             </tr></thead>
             <tbody>
               {operarios.map(o => {
                 const t = turnos[o.trabajador_id] || {}
                 const faltaObs = t.presencia !== 'PRESENTE' && !t.observacion
+                const egresado = o.fecha_egreso && o.fecha_egreso < fecha
+                const pend = Number(o.hhee_pend) || 0
                 return (
                   <tr key={o.trabajador_id} style={{borderBottom:`1px solid ${BV.lineSoft}`,
                     boxShadow: faltaObs ? `inset 3px 0 0 ${BV.rojo}` : 'none'}}>
                     <td style={{...tdS, fontWeight:700, whiteSpace:'nowrap'}}>
                       {o.nombre_completo}
-                      {o.sucursal_origen !== o.bodega_codigo && (
+                      {o.sucursal_origen && o.sucursal_origen !== o.bodega_codigo && (
                         <span style={{fontSize:9.5, fontWeight:700, color:BV.slate, marginLeft:6,
                           border:`1px solid ${BV.line}`, borderRadius:2, padding:'1px 4px'}}>BODEGA AUX</span>
+                      )}
+                      {egresado && (
+                        <span title={`Egresó el ${o.fecha_egreso} según Personas`}
+                          style={{fontSize:9.5, fontWeight:700, color:BV.rojo, marginLeft:6,
+                          border:`1px solid ${BV.rojo}55`, borderRadius:2, padding:'1px 4px'}}>EGRESADO</span>
+                      )}
+                      {o.en_personas === false && (
+                        <span title="Sin RUT que calce con una ficha de Personas: no se puede cruzar su marcación ni sus HH.EE."
+                          style={{fontSize:9.5, fontWeight:700, color:BV.ambar, marginLeft:6,
+                          border:`1px solid ${BV.ambar}55`, borderRadius:2, padding:'1px 4px'}}>SIN FICHA EN PERSONAS</span>
                       )}
                     </td>
                     <td style={{...tdS, color:BV.slate}}>{o.rol_operativo}</td>
@@ -1085,6 +1177,13 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
                       {o.turno_workera
                         ? <>{o.turno_workera}{o.hora_inicio_sug ? ` · ${String(o.hora_inicio_sug).slice(0,5)}–${String(o.hora_fin_sug||'').slice(0,5)}` : ''}</>
                         : <span style={{color:BV.ambar}}>sin programación</span>}
+                    </td>
+                    <td style={{...tdS, color:BV.slate, whiteSpace:'nowrap', fontVariantNumeric:'tabular-nums'}}>
+                      {o.entrada_real || o.salida_real
+                        ? `${o.entrada_real ? String(o.entrada_real).slice(0,5) : '—'}–${o.salida_real ? String(o.salida_real).slice(0,5) : '—'}`
+                        : o.novedad
+                          ? <span style={{color:BV.azul}}>{NOVEDADES[o.novedad] || o.novedad}</span>
+                          : o.cod_contaline ? <span style={{color:BV.ambar}}>sin marcas</span> : '—'}
                     </td>
                     <td style={tdS}>
                       <select style={bvInput(105)} value={t.turno || 'COMPLETO'} disabled={cerrada}
@@ -1099,11 +1198,20 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
                         onChange={e=>setT(o.trabajador_id, 'presencia', e.target.value)}>
                         {PRESENCIAS.map(p=><option key={p.k} value={p.k}>{p.l}</option>)}
                       </select>
+                      {o.presencia_sug && o.presencia_sug !== t.presencia && (
+                        <div style={{fontSize:10, color:BV.ambar, marginTop:2}}>
+                          Workera sugiere: {PRESENCIAS.find(p=>p.k===o.presencia_sug)?.l || o.presencia_sug}
+                        </div>
+                      )}
                     </td>
-                    <td style={{...tdS, textAlign:'right'}}>
-                      <input type="number" step="0.5" min="0" max="12" disabled={cerrada}
-                        style={{...bvInput(60), textAlign:'right'}} value={t.hh_extra ?? 0}
-                        onChange={e=>setT(o.trabajador_id, 'hh_extra', e.target.value)}/>
+                    <td style={{...tdS, textAlign:'right', whiteSpace:'nowrap', fontVariantNumeric:'tabular-nums'}}
+                      title="Horas extra autorizadas en Personas. Las pendientes se validan en Validación de jornada.">
+                      <span style={{fontWeight:700, color:(Number(t.hh_extra)||0) > 0 ? BV.ambar : BV.slate}}>
+                        {(Number(t.hh_extra) || 0).toFixed(1)}
+                      </span>
+                      {pend > 0 && (
+                        <div style={{fontSize:10, color:BV.azul, marginTop:2}}>+{pend.toFixed(1)} por validar</div>
+                      )}
                     </td>
                     <td style={tdS}>
                       <input style={{...bvInput(190), borderColor: faltaObs ? BV.rojo : BV.line}}
@@ -1117,8 +1225,8 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
             </tbody>
           </table>
           <div style={{padding:'8px 12px', fontSize:11, color:BV.slate, borderTop:`1px solid ${BV.lineSoft}`}}>
-            El turno programado viene de Workera. La marcación real sigue registrándose ahí:
-            acá solo se declara la dotación operativa del día.
+            Turno, marcación y novedades vienen de Workera; las HH.EE. son las autorizadas en Personas.
+            La marcación sigue registrándose en el reloj: acá se declara la dotación operativa del día.
           </div>
         </div>
       </>)}
@@ -1393,6 +1501,9 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
                   whiteSpace:'nowrap'}}>{t.prioridad}</span>
                 <div style={{flex:1, minWidth:0}}>
                   <div style={{fontSize:12.5, fontWeight:700, color:BV.ink}}>{t.titulo}</div>
+                  {t.origen_tipo && t.descripcion && (
+                    <div style={{fontSize:11.5, color:BV.ink, marginTop:2, lineHeight:1.5}}>{t.descripcion}</div>
+                  )}
                   <div style={{fontSize:11, color:BV.slate, marginTop:1}}>
                     {t.fecha_limite && <span style={{color:vencida?BV.rojo:BV.slate,
                       fontWeight:vencida?700:400}}>Límite {t.fecha_limite}{vencida?' — VENCIDA':''} · </span>}
@@ -1401,9 +1512,17 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
                     {t.creado_nombre && ` · creada por ${t.creado_nombre}`}
                   </div>
                 </div>
-                <button onClick={()=>cerrarTarea(t.id)}
-                  style={{...bvBtn('outline'), padding:'4px 10px', color:BV.verde,
-                    borderColor:`${BV.verde}70`}}>COMPLETAR</button>
+                {t.origen_tipo ? (
+                  <span title="La crea y la cierra el sistema según los datos: se cierra sola cuando se regulariza"
+                    style={{fontSize:9.5, fontWeight:700, letterSpacing:0.5, color:BV.slate,
+                      border:`1px solid ${BV.line}`, borderRadius:2, padding:'3px 7px', whiteSpace:'nowrap'}}>
+                    SE CIERRA SOLA
+                  </span>
+                ) : (
+                  <button onClick={()=>cerrarTarea(t.id)}
+                    style={{...bvBtn('outline'), padding:'4px 10px', color:BV.verde,
+                      borderColor:`${BV.verde}70`}}>COMPLETAR</button>
+                )}
               </div>
             )
           })}
@@ -1459,6 +1578,18 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
               {errores.slice(0,3).join(' · ')}{errores.length>3 ? ` · y ${errores.length-3} más` : ''}
             </div>
           )}
+          {!cerrada && reglasV2 && contrastesAltos > 0 && (
+            <div style={{fontSize:11.5, color:BV.rojo, marginBottom:8, lineHeight:1.5}}>
+              <strong>{contrastesAltos === 1 ? 'Una actividad contradice' : `${contrastesAltos} actividades contradicen`} al WMS.</strong>{' '}
+              Se puede enviar, pero cuenta como no realizada y la bitácora queda para revisión del director.
+            </div>
+          )}
+          {!cerrada && reglasV2 && bit?.estado !== 'VALIDADO' && (
+            <div style={{fontSize:11, color:BV.slate, marginBottom:8, lineHeight:1.5}}>
+              Enviada a tiempo, completa y sin desvíos (incumplimientos, "No aplica" sin motivo o
+              contradicciones con el WMS), se valida sola al día siguiente. Con desvíos, la revisa el director.
+            </div>
+          )}
           {!cerrada && (
             <div style={{display:'flex', gap:8, flexWrap:'wrap'}}>
               <button onClick={copiarInforme} style={bvBtn('ghost')}>COPIAR INFORME</button>
@@ -1484,7 +1615,9 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, onSucio}) {
           {cerrada && (
             <div style={{display:'flex', gap:10, alignItems:'center', flexWrap:'wrap'}}>
               <div style={{fontSize:11.5, color:BV.verde, fontWeight:600}}>
-                Bitácora validada{bit?.validado_nombre ? ` por ${bit.validado_nombre}` : ''}. Solo lectura.
+                {bit?.validado_por === 'SISTEMA'
+                  ? 'Bitácora validada automáticamente: sin desvíos. Solo lectura.'
+                  : `Bitácora validada${bit?.validado_nombre ? ` por ${bit.validado_nombre}` : ''}. Solo lectura.`}
               </div>
               <button onClick={copiarInforme} style={bvBtn('outline')}>COPIAR INFORME</button>
             </div>
@@ -1523,6 +1656,9 @@ function VistaHist({cu, bodega, flash, esGlobal, scope = [], onAbrir}) {
   }
 
   const pendientes = filas.filter(f => f.estado === 'ENVIADO').length
+  const conDesvios = filas.filter(f => f.requiere_revision).length
+  const [soloDesv, setSoloDesv] = useState(false)
+  const visibles = soloDesv ? filas.filter(f => f.requiere_revision) : filas
 
   return (
     <>
@@ -1536,18 +1672,26 @@ function VistaHist({cu, bodega, flash, esGlobal, scope = [], onAbrir}) {
             {todas ? 'INCLUYE BODEGA AUXILIAR' : 'INCLUIR BODEGA AUXILIAR'}
           </button>
         ) : null}
-        {pendientes > 0 && (
-          <span style={{fontSize:11.5, fontWeight:700, color:BV.azul}}>
-            {pendientes} {pendientes===1?'bitácora espera':'bitácoras esperan'} validación
+        {conDesvios > 0 && (
+          <button onClick={()=>setSoloDesv(v=>!v)}
+            style={{...bvBtn(soloDesv?'solid':'outline'),
+              ...(soloDesv ? {background:BV.rojo, borderColor:BV.rojo} : {color:BV.rojo, borderColor:`${BV.rojo}70`})}}>
+            {soloDesv ? 'VIENDO SOLO CON DESVÍOS' : `${conDesvios} CON DESVÍOS POR REVISAR`}
+          </button>
+        )}
+        {pendientes - conDesvios > 0 && (
+          <span style={{fontSize:11.5, fontWeight:700, color:BV.azul}}
+            title="Las bitácoras enviadas a tiempo, completas y sin desvíos se validan solas al día siguiente">
+            {pendientes - conDesvios} {pendientes - conDesvios === 1 ? 'enviada espera' : 'enviadas esperan'} validación
           </span>
         )}
         <span style={{marginLeft:'auto', fontSize:11.5, color:BV.slate, fontVariantNumeric:'tabular-nums'}}>
-          {filas.length} registros
+          {visibles.length} registros
         </span>
       </div>
 
       <div style={{border:`1px solid ${BV.line}`, borderRadius:4, background:'#fff', overflowX:'auto'}}>
-        <table style={{width:'100%', borderCollapse:'collapse', minWidth:820}}>
+        <table style={{width:'100%', borderCollapse:'collapse', minWidth:960}}>
           <thead><tr style={{background:BV.bgHead}}>
             <th style={thS()}>Fecha</th>
             {todas && <th style={thS()}>Bodega</th>}
@@ -1556,18 +1700,20 @@ function VistaHist({cu, bodega, flash, esGlobal, scope = [], onAbrir}) {
             <th style={thS(true)}>Actividades</th>
             <th style={thS(true)}>Incumplidas</th>
             <th style={thS(true)}>Cumplimiento</th>
+            <th style={thS()}>Desvíos</th>
             <th style={thS()}></th>
           </tr></thead>
           <tbody>
             {loading ? (
-              <tr><td colSpan={8} style={{padding:'28px 14px', textAlign:'center', color:BV.slate, fontSize:12.5}}>
+              <tr><td colSpan={9} style={{padding:'28px 14px', textAlign:'center', color:BV.slate, fontSize:12.5}}>
                 Cargando…</td></tr>
-            ) : filas.length === 0 ? (
-              <tr><td colSpan={8} style={{padding:'28px 14px', textAlign:'center', color:BV.slate, fontSize:12.5}}>
+            ) : visibles.length === 0 ? (
+              <tr><td colSpan={9} style={{padding:'28px 14px', textAlign:'center', color:BV.slate, fontSize:12.5}}>
                 Sin bitácoras registradas.</td></tr>
-            ) : filas.map(f => {
+            ) : visibles.map(f => {
               const pct = f.pct_cumplimiento === null ? null : Number(f.pct_cumplimiento)
               const inc = (f.parciales || 0) + (f.no_realizadas || 0)
+              const desv = f.desvios || []
               return (
                 <tr key={f.id}
                   onMouseEnter={e=>e.currentTarget.style.background=BV.bgHover}
@@ -1576,16 +1722,29 @@ function VistaHist({cu, bodega, flash, esGlobal, scope = [], onAbrir}) {
                   <td style={{...tdS, fontWeight:700, whiteSpace:'nowrap', cursor:'pointer'}}
                       onClick={()=>onAbrir(f.fecha)}>{f.fecha}</td>
                   {todas && <td style={tdS}>{BODEGAS.find(b=>b.k===f.sucursal_codigo)?.l || f.sucursal_codigo}</td>}
-                  <td style={tdS}><BvPunto estado={f.estado}/></td>
+                  <td style={tdS}>
+                    <BvPunto estado={f.estado}/>
+                    {f.validacion_auto && (
+                      <div style={{fontSize:9.5, fontWeight:700, color:BV.slate, marginTop:2, letterSpacing:0.3}}
+                        title="Validada por el sistema: enviada a tiempo, completa y sin desvíos">AUTOMÁTICA</div>
+                    )}
+                  </td>
                   <td style={{...tdS, color:BV.slate}}>{f.responsable_nombre || '—'}</td>
-                  <td style={{...tdS, textAlign:'right', fontVariantNumeric:'tabular-nums'}}>
-                    {f.realizadas}/{(f.actividades || 0) - (f.no_aplica || 0)}
+                  <td style={{...tdS, textAlign:'right', fontVariantNumeric:'tabular-nums'}}
+                    title="Realizadas / actividades que correspondían (descontando los No aplica válidos)">
+                    {f.realizadas}/{(f.actividades || 0) - (f.na_validos ?? f.no_aplica ?? 0)}
                   </td>
                   <td style={{...tdS, textAlign:'right', fontVariantNumeric:'tabular-nums',
                     color:inc>0?BV.rojo:BV.slate, fontWeight:inc>0?700:400}}>{inc || '—'}</td>
                   <td style={{...tdS, textAlign:'right', fontVariantNumeric:'tabular-nums', fontWeight:700,
                     color: pct===null ? BV.slate : pct>=90 ? BV.verde : pct>=70 ? BV.ambar : BV.rojo}}>
                     {pct === null ? '—' : pct + '%'}
+                  </td>
+                  <td style={{...tdS, fontSize:11, maxWidth:240, color: f.requiere_revision ? BV.rojo : BV.slate,
+                    fontWeight: f.requiere_revision ? 600 : 400}} title={desv.join(' · ')}>
+                    {f.desvios === null || f.desvios === undefined ? '—'
+                      : desv.length === 0 ? <span style={{color:BV.verde}}>Sin desvíos</span>
+                      : desv.slice(0,2).join(' · ') + (desv.length > 2 ? ` · +${desv.length-2}` : '')}
                   </td>
                   <td style={{...tdS, textAlign:'right', whiteSpace:'nowrap'}}>
                     {esGlobal && f.estado === 'ENVIADO' && (
@@ -1608,6 +1767,7 @@ function VistaCumpl({bodegas, esGlobal, scope = []}) {
   const [loading, setLoading] = useState(true)
   const [comp, setComp]       = useState([])
   const [mot,  setMot]        = useState([])
+  const [motNA, setMotNA]     = useState([])
   const [sinRep, setSinRep]   = useState([])
   const [pend, setPend]       = useState([])
 
@@ -1623,9 +1783,10 @@ function VistaCumpl({bodegas, esGlobal, scope = []}) {
       // FIX-BIT-05: un borrador no cuenta como reporte
       const fBits = supabase.from('log_bitacora').select('sucursal_codigo, fecha')
         .eq('fecha', hoyISO()).in('estado', ['ENVIADO','VALIDADO'])
-      // Los motivos se leen a través de la cabecera para poder filtrar por bodega
+      // Los motivos se leen a través de la cabecera para poder filtrar por bodega.
+      // "Frenos" = solo incumplimientos; los motivos de "No aplica" van en su propio ranking.
       const fLin  = supabase.from('log_bitacora_lineas')
-        .select('motivo, actividad_codigo, log_bitacora!inner(sucursal_codigo, fecha)')
+        .select('motivo, avance, actividad_codigo, log_bitacora!inner(sucursal_codigo, fecha)')
         .not('motivo','is',null).gte('log_bitacora.fecha', d0).limit(5000)
       const [res, lin, bits] = await Promise.all([
         esGlobal ? fRes  : fRes.in('sucursal_codigo', scope),
@@ -1644,9 +1805,13 @@ function VistaCumpl({bodegas, esGlobal, scope = []}) {
         pct: porSuc[b.k]?.n ? Math.round(porSuc[b.k].suma / porSuc[b.k].n) : null,
       })))
 
-      const cnt = {}
-      ;(lin.data || []).forEach(l => { cnt[l.motivo] = (cnt[l.motivo] || 0) + 1 })
+      const cnt = {}, cntNA = {}
+      ;(lin.data || []).forEach(l => {
+        if (l.avance === 'NO_APLICA') cntNA[l.motivo] = (cntNA[l.motivo] || 0) + 1
+        else cnt[l.motivo] = (cnt[l.motivo] || 0) + 1
+      })
       setMot(Object.entries(cnt).sort((a,b)=>b[1]-a[1]))
+      setMotNA(Object.entries(cntNA).sort((a,b)=>b[1]-a[1]))
 
       const hoyBod = new Set((bits.data || []).map(b=>b.sucursal_codigo))
       setSinRep(bodegas.filter(b => !hoyBod.has(b.k)))
@@ -1794,6 +1959,24 @@ function VistaCumpl({bodegas, esGlobal, scope = []}) {
           </div>
         ))}
       </div>
+
+      {motNA.length > 0 && (<>
+        <div style={{fontSize:10.5, fontWeight:700, letterSpacing:0.8, color:BV.slate,
+          textTransform:'uppercase', margin:'20px 0 8px'}}>Por qué no aplicaron las actividades</div>
+        <div style={{border:`1px solid ${BV.line}`, borderRadius:4, background:'#fff', padding:'4px 0'}}>
+          {motNA.map(([m, n]) => (
+            <div key={m} style={{display:'flex', alignItems:'center', gap:12, padding:'7px 14px',
+              borderBottom:`1px solid ${BV.lineSoft}`}}>
+              <div style={{fontSize:12, fontWeight:600, minWidth:170, color:BV.ink}}>{m}</div>
+              <div style={{flex:1, height:12, background:BV.lineSoft, borderRadius:2, overflow:'hidden', maxWidth:340}}>
+                <div style={{width:`${(n/motNA[0][1])*100}%`, height:'100%', background:BV.slate}}/>
+              </div>
+              <div style={{fontSize:12, fontWeight:700, fontVariantNumeric:'tabular-nums',
+                minWidth:30, textAlign:'right'}}>{n}</div>
+            </div>
+          ))}
+        </div>
+      </>)}
     </>
   )
 }
