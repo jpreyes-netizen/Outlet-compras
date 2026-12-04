@@ -18,7 +18,7 @@
 
 -- ─── 1. Formatos para mensajes ─────────────────────────────────────────────
 create or replace function public.fn_com_desc_num(x numeric)
-returns text language sql immutable as $fn$
+returns text language sql immutable set search_path = public as $fn$
   select case
     when x is null then '—'
     when x = trunc(x) then translate(to_char(x, 'FM999,999,999,990'), ',', '.')
@@ -27,20 +27,20 @@ returns text language sql immutable as $fn$
 $fn$;
 
 create or replace function public.fn_com_desc_pct(x numeric)
-returns text language sql immutable as $fn$ select public.fn_com_desc_num(x) || '%' $fn$;
+returns text language sql immutable set search_path = public as $fn$ select public.fn_com_desc_num(x) || '%' $fn$;
 
 create or replace function public.fn_com_desc_clp(x numeric)
-returns text language sql immutable as $fn$ select '$' || public.fn_com_desc_num(round(x)) $fn$;
+returns text language sql immutable set search_path = public as $fn$ select '$' || public.fn_com_desc_num(round(x)) $fn$;
 
 create or replace function public.fn_com_desc_plazo(m int)
-returns text language sql immutable as $fn$
+returns text language sql immutable set search_path = public as $fn$
   select case when m is null then '—'
               when m % 60 = 0 then (m / 60)::text || case when m = 60 then ' hora' else ' horas' end
               else m::text || ' minutos' end
 $fn$;
 
 create or replace function public.fn_com_desc_estado_label(e text)
-returns text language sql immutable as $fn$
+returns text language sql immutable set search_path = public as $fn$
   select case e
     when 'pendiente_jefe' then 'Pendiente jefe de tienda'
     when 'pendiente_gerente' then 'Pendiente gerente'
@@ -201,7 +201,7 @@ create table if not exists public.com_desc_tablas_log (
 
 -- Tramos que se cruzan dentro de una misma categoría: no se permiten
 create or replace function public.fn_com_desc_tramos_check()
-returns trigger language plpgsql as $fn$
+returns trigger language plpgsql set search_path = public as $fn$
 begin
   if exists (
     select 1 from public.com_desc_tramos t
@@ -228,6 +228,7 @@ declare
   v_ger  boolean;
   v_rol  text;
   v_coord text;
+  v_acc  boolean;
 begin
   if v_uid is null then return null; end if;
   v_u := (select to_jsonb(x) from (
@@ -243,9 +244,12 @@ begin
             from public.com_vendedores
             where usuario_id = v_u->>'id' and coalesce(activo, true)
             order by bsale_user_id limit 1) x);
+  -- La ficha comercial cuenta solo con acceso activo a la app Comercial (igual que la pantalla y los avisos)
+  v_acc := exists (select 1 from public.usuario_acceso a
+                   where a.usuario_id = v_u->>'id' and a.app_codigo = 'comercial' and coalesce(a.activo, true));
   v_rol := case
     when v_ger then 'gerente'
-    when v_f is null then null
+    when v_f is null or not v_acc then null
     when (v_f->>'rol') in ('jefe', 'gerencia') then 'jefe'
     when (v_f->>'rol') = 'coordinador' then 'coordinador'
     else 'vendedor' end;
@@ -496,8 +500,9 @@ begin
     raise exception 'La solicitud ya no está pendiente (estado: %).', public.fn_com_desc_estado_label(v_estado);
   end if;
   if a->>'usuario_id' = s->>'solicitante_id' then raise exception 'No puedes resolver tu propia solicitud.'; end if;
-  v_ger  := (a->>'perfil') = 'gerente';
-  v_jefe := (a->>'perfil') = 'jefe' and ((a->'sucursales') ? (s->>'sucursal_id'));
+  -- coalesce: sin perfil comercial el resultado debe ser "no", no NULL (un NULL saltaba los controles)
+  v_ger  := coalesce(a->>'perfil', '') = 'gerente';
+  v_jefe := coalesce(a->>'perfil', '') = 'jefe' and coalesce((a->'sucursales') ? (s->>'sucursal_id'), false);
   if v_estado = 'pendiente_gerente' and not v_ger then
     raise exception 'Esta solicitud la resuelve el gerente comercial.';
   end if;
@@ -587,9 +592,9 @@ begin
   if v_estado not in ('aprobada', 'vencida') then
     raise exception 'Solo se cierran solicitudes aprobadas (estado actual: %).', public.fn_com_desc_estado_label(v_estado);
   end if;
-  if not (a->>'usuario_id' = s->>'solicitante_id'
-          or (a->>'perfil') = 'gerente'
-          or ((a->>'perfil') = 'jefe' and ((a->'sucursales') ? (s->>'sucursal_id')))) then
+  if not (coalesce(a->>'usuario_id' = s->>'solicitante_id', false)
+          or coalesce(a->>'perfil', '') = 'gerente'
+          or (coalesce(a->>'perfil', '') = 'jefe' and coalesce((a->'sucursales') ? (s->>'sucursal_id'), false))) then
     raise exception 'Solo quien la pidió, el jefe de tienda de la sucursal o el gerente comercial pueden cerrarla.';
   end if;
 
@@ -965,6 +970,10 @@ grant execute on function public.fn_com_desc_actor(), public.fn_com_desc_ve_todo
   public.com_desc_cerrar(uuid, text, text, text, text), public.com_desc_anular(uuid, text), public.com_desc_verificar(bigint),
   public.com_desc_guardar_categoria(jsonb), public.com_desc_guardar_parametros(jsonb)
   to authenticated;
+-- El vencimiento lo corre solo la tarea programada (Supabase da EXECUTE a authenticated por defecto)
+revoke execute on function public.fn_com_desc_vencer() from authenticated;
+-- Funciones de disparo: solo las usa la base, no se llaman desde la API
+revoke execute on function public.fn_com_desc_avisos(), public.fn_com_desc_tramos_check() from public, anon, authenticated;
 
 -- Archivos de la cotización de la competencia (privado, 10 MB, PDF o imagen)
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
