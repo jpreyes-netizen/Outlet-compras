@@ -36,6 +36,12 @@ const ES_DESCONTINUADO = it=>/(^|[^A-ZÁÉÍÓÚ0-9])DESCONTINUAD[OA]S?([^A-ZÁ�
 const zonaItem = it => (ES_SEGUNDA_TIPO(it?.tipo_producto)||ES_DESCONTINUADO(it)||MOTIVO_SKU(it)) ? 'segunda' : 'bodega'
 const ZONA_L = {bodega:'🏬 ZONA BODEGA · PRIMERA', segunda:'⚠ ZONA SEGUNDA / DESCONTINUADOS'}
 const ZONA_C = {bodega:'#175CD3', segunda:'#B25E09'}
+// ¿El ítem ya salió en un acto anterior de la entrega por zonas? Lo entregado no se
+// vuelve a entregar ni a timbrar aunque el producto cambie de zona entre actos
+// (06-dic-2026: las KALA pasaron de segunda a primera con el pedido web #2399 a medio
+// entregar). Match por SKU + nombre: la orden agrupa por variante, una línea por SKU.
+const enActoPrevio = (it, actos)=>(actos||[]).some(a=>(a?.items||[]).some(x=>
+  String(x?.sku??'').trim()===String(it?.sku??'').trim() && String(x?.producto??'')===String(it?.producto??'')))
 const EST_PICK = {
   pendiente:  {l:'EN COLA',   c:'#B25E09'},
   asignada:   {l:'ASIGNADA',  c:'#175CD3'},
@@ -910,11 +916,11 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
     // ── Entrega por zonas (Maipú): zona='bodega'|'segunda' entrega SOLO esa zona;
     //    el acto que deja cero zonas pendientes CIERRA la orden ──
     const actosPrev = Array.isArray(sel?.entregas_parciales)?sel.entregas_parciales:[]
-    const itemsActo = zona ? items.filter(i=>zonaItem(i)===zona) : items
+    const pendActo = i=>!enActoPrevio(i,actosPrev)        // lo de actos anteriores no se repite
+    const itemsActo = (zona ? items.filter(i=>zonaItem(i)===zona) : items).filter(pendActo)
     if(zona && !itemsActo.length){ flash('⚠️ Esa zona no tiene productos'); return }
     const otrasPend = zona ? ['bodega','segunda'].filter(z=>z!==zona
-      && !actosPrev.some(a=>a.zona===z)
-      && items.some(i=>zonaItem(i)===z && Math.min(Number(i.cantidad_confirmada),Number(i.cantidad))>0)) : []
+      && items.some(i=>zonaItem(i)===z && pendActo(i) && Math.min(Number(i.cantidad_confirmada),Number(i.cantidad))>0)) : []
     const cierra = !zona || otrasPend.length===0
     // Entrega PARCIAL (faltantes reales): exige NC — pero SOLO en el acto que cierra
     const hayFaltantes = items.some(i=>Number(i.cantidad_confirmada)<Number(i.cantidad))
@@ -1312,7 +1318,8 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
       && new Set(items.filter(i=>!ES_FLETE(i)).map(zonaItem)).size>1
     const zonasEntregables = esMixta ? ['bodega','segunda'].filter(z=>
       items.some(i=>zonaItem(i)===z && Math.min(Number(i.cantidad_confirmada),Number(i.cantidad))>0)) : []
-    const zonasPend = zonasEntregables.filter(z=>!actosZona.some(a=>a.zona===z))
+    const zonasPend = zonasEntregables.filter(z=>items.some(i=>zonaItem(i)===z && !enActoPrevio(i,actosZona)
+      && Math.min(Number(i.cantidad_confirmada),Number(i.cantidad))>0))
     // Regla de negocio: NO se despacha parcial. Si falta cantidad, no sale.
     const salidaOK = !!choferSel && !!guiaNum.trim() && faltantes.length===0
     const cierreOK = !!guiaFile && !!receptor.trim()
@@ -1445,7 +1452,7 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
                       fontSize:10,fontWeight:900,color:zonaItem(it)==='segunda'?'#B25000':ZONA_C[zonaItem(it)],letterSpacing:'0.05em',
                       borderTop:`2px solid ${ZONA_C[zonaItem(it)]}40`}}>
                       {ZONA_L[zonaItem(it)]}
-                      {actosZona.some(a=>a.zona===zonaItem(it))&&<span style={{marginLeft:8,color:'#1E7A44'}}>✔ ENTREGADA</span>}
+                      {actosZona.some(a=>a.zona===zonaItem(it))&&!zonasPend.includes(zonaItem(it))&&<span style={{marginLeft:8,color:'#1E7A44'}}>✔ ENTREGADA</span>}
                     </td></tr>
                   )}
                   <tr style={{background: flashRow?'#1E7A4425': conMotivo?'#B4231806': entOK?'#1E7A4408': valOK?'#6941C608':'transparent',
