@@ -100,7 +100,8 @@
 // ============================================================
 import React, { useState, useEffect, useMemo, useRef } from 'react'
 import { supabase, signOut } from '../supabase'
-import { fetchArribosOC, registrarRecepcionEnCompras, validarRecepcionContraOC, generarInformeOC, PUEDE_RECEPCIONAR_OC } from '../lib/recepcionOC'
+import { fetchArribosOC, registrarRecepcionEnCompras, validarRecepcionContraOC, generarInformeOC, PUEDE_RECEPCIONAR_OC,
+  fetchLogVinculadas, recepcionSinOC, esRecepcionProveedor } from '../lib/recepcionOC'
 import Plano3DView from './Plano3DBodega.jsx'
 import { LOGO_B64 } from './logo_b64.js'
 import { MermasView } from './MermasView.jsx'
@@ -118,6 +119,7 @@ import InvAjusteRespaldo from './InvAjusteRespaldo.jsx'
 import InvCorregirFecha, { leerMetaBD, hoyCL, fmtFechaCL, AVISO_FECHA_EXCEL } from './InvCorregirFecha.jsx'
 import InvAnular, { anularInventario, restaurarInventario, esAdminLog, tieneRespaldoBsale } from './InvAnular.jsx'
 import InvDocumentos, { subirDocumento } from './InvDocumentos.jsx'
+import VincularOCPanel from './VincularRecepcionOC.jsx'
 // ── Librerías pesadas — lazy load bajo demanda ────────────────────────────
 // jsPDF (~500KB) + autotable (~100KB) + XLSX (~800KB) = ~1.4MB que NO se cargan
 // al iniciar la app. Solo se descargan la primera vez que el usuario genera un
@@ -1762,6 +1764,7 @@ const HELP_DATA=[
   {area:'Modulo Recepcion',icon:'📥',color:'#1E7A44',items:[
     {ic:'📥',t:'Pipeline unico de entradas',d:'El modulo centraliza todos los ingresos fisicos: Proveedor Nacional, Proveedor Internacional, Reposicion desde CD, Recepcion Sucursal y Devoluciones de clientes. Todos siguen el flujo: crear → asignar trabajadores → completar (actualiza stock WMS).'},
     {ic:'🔄',t:'Reposicion recibida — vinculacion automatica',d:'Al seleccionar tipo "Reposicion desde CD", el sistema muestra las solicitudes en estado Despachado pendientes de recepcion. Al vincular, los items se pre-cargan automaticamente. La solicitud queda trazada via sol_rep_id.'},
+    {ic:'🔗',t:'OC creada despues de recibir',d:'Si la mercaderia llego sin OC, registrala igual (queda marcada "sin OC"). Cuando la OC exista y este aprobada en Abastecimiento, abre la recepcion y usa "Asociar a OC": eliges la OC, confirmas el par de cada linea (mismo SKU, o cantidad + costo + nombre cuando la OC tiene SKU manual) y la OC queda recibida con ese documento, sin volver a ingresar stock. Puedes corregir en la OC el SKU manual por el SKU real. Queda en la bitacora de la OC y en la auditoria.'},
     {ic:'📋',t:'Estados de completitud',d:'Conforme (stock se actualiza), Recepcion Parcial (stock se actualiza, OC queda abierta) o Rechazado (stock NO se actualiza, se coordina devolucion). Parcial y Rechazado requieren motivo obligatorio.'},
     {ic:'📄',t:'Formulario de Ingreso PDF',d:'Al completar se habilita el PDF formal requerido por el manual de protocolos: cabecera, responsables, trabajadores del anden, inspeccion fisica, tabla de items y seccion de firmas.'},
     {ic:'👷',t:'Trazabilidad de trabajadores',d:'Los trabajadores del anden se registran con hora_inicio al asignarlos. Al completar se cierra hora_fin automaticamente. Los tiempos quedan en el modulo Rendimiento → filtro Recepcion CD.'},
@@ -23610,7 +23613,7 @@ function ArribosOCPanel({cu, onVolver, onRecepcionar}) {
 // conciliadas (vinculadas 1 a 1), cuáles parciales y cuáles no se vinculan.
 // Carga solo metadata del lado Compras — nunca blobs.
 // ════════════════════════════════════════════════════════════════════════════
-function ConciliacionOCView({recs, onVolver}){
+function ConciliacionOCView({recs, onVolver, onAbrir=null}){
   const [compras,setCompras]=useState(null)   // recepciones del lado Compras (metadata)
   useEffect(()=>{(async()=>{
     const{data}=await supabase.from('recepciones')
@@ -23625,9 +23628,13 @@ function ConciliacionOCView({recs, onVolver}){
   const normOC=(t)=>{const m=String(t||'').toUpperCase().match(/(NAC|IMP)[^0-9]*([0-9]{1,7})/)
     return m?`OC-${m[1]}-${String(parseInt(m[2],10)).padStart(6,'0')}`:null}
 
-  // lado Logística: solo recepciones de proveedor
+  // lado Logística: solo recepciones de proveedor. 07-dic-2026: vinculada = cualquiera
+  // de los dos sentidos (antes solo compras_recepcion_id, que el espejo desde
+  // Logística no grababa: 146 recepciones vinculadas salían como "sin vínculo")
+  const logDesdeCompras=new Set(compras.map(c=>c.log_recepcion_id).filter(Boolean))
   const logProv=recs.filter(r=>['proveedor_nacional','proveedor_internacional'].includes(r.tipo_recepcion))
-  const logSinVinc=logProv.filter(r=>!r.compras_recepcion_id&&(r.creado_por||'')!=='espejo_compras')
+  const logVinc=r=>!!r.compras_recepcion_id||logDesdeCompras.has(r.id)
+  const logSinVinc=logProv.filter(r=>recepcionSinOC(r,logDesdeCompras.has(r.id))&&(r.creado_por||'')!=='espejo_compras')
   // lado Compras: guías (las facturas no cruzan a Logística por diseño)
   const guias=compras.filter(c=>c.tipo!=='factura')
   const guiasSinEspejo=guias.filter(c=>!c.log_recepcion_id)
@@ -23640,7 +23647,7 @@ function ConciliacionOCView({recs, onVolver}){
   logProv.forEach(r=>{const k=normOC(r.orden_compra)||(r.orden_compra?r.orden_compra:'(sin OC)')
     ocs[k]=ocs[k]||{oc:k,prov:'',gC:0,gV:0,lSin:0}
     if(!ocs[k].prov&&r.proveedor)ocs[k].prov=r.proveedor
-    if(!r.compras_recepcion_id&&(r.creado_por||'')!=='espejo_compras')ocs[k].lSin++})
+    if(!logVinc(r)&&r.estado!=='rechazado'&&(r.creado_por||'')!=='espejo_compras')ocs[k].lSin++})
   const filas=Object.values(ocs).sort((a,b)=>(b.lSin+(b.gC-b.gV))-(a.lSin+(a.gC-a.gV))||String(a.oc).localeCompare(b.oc))
   const estadoOC=(f)=>f.gC>0&&f.gV===f.gC&&f.lSin===0?['✓ CONCILIADA','#248A3D','#1E7A4415']
     :(f.gV>0?['◐ PARCIAL','#B36B00','#B25E0915']:['✗ SIN VÍNCULO','#C93400','#B4231812'])
@@ -23660,7 +23667,7 @@ function ConciliacionOCView({recs, onVolver}){
 
     <div style={{display:'flex',gap:10,flexWrap:'wrap',marginBottom:14}}>
       <K v={logProv.length} l="RECEPCIONES LOGÍSTICA (PROV.)"/>
-      <K v={logProv.length-logSinVinc.length} l="VINCULADAS A COMPRAS" c="#248A3D"/>
+      <K v={logProv.filter(logVinc).length} l="VINCULADAS A COMPRAS" c="#248A3D"/>
       <K v={logSinVinc.length} l="LOGÍSTICA SIN VÍNCULO" c={logSinVinc.length?'#C93400':'#248A3D'}/>
       <K v={guias.length} l="GUÍAS EN COMPRAS"/>
       <K v={guiasSinEspejo.length} l="GUÍAS SIN ESPEJO" c={guiasSinEspejo.length?'#C93400':'#248A3D'}/>
@@ -23690,7 +23697,7 @@ function ConciliacionOCView({recs, onVolver}){
 
     {logSinVinc.length>0&&(<div style={{border:'1px solid #B4231835',borderRadius:12,overflow:'hidden',background:'#fff'}}>
       <div style={{padding:'8px 12px',background:'#B4231810',fontSize:12,fontWeight:800,color:'#C93400'}}>
-        ✗ LAS QUE NO SE VINCULAN ({logSinVinc.length}) — regularizar en Compras o corregir su folio OC
+        ✗ LAS QUE NO SE VINCULAN ({logSinVinc.length}) — ábrelas y usa "Asociar a OC" cuando su OC esté aprobada
       </div>
       <table style={{width:'100%',borderCollapse:'collapse',fontSize:12}}>
         <tbody>{logSinVinc.map(r=>(
@@ -23700,6 +23707,8 @@ function ConciliacionOCView({recs, onVolver}){
             <td style={{padding:'6px 12px',color:'#6E6E73'}}>{r.orden_compra||'sin OC declarada'}</td>
             <td style={{padding:'6px 12px',color:'#767A83'}}>{r.fecha_recepcion}</td>
             <td style={{padding:'6px 12px',color:'#767A83'}}>{r.responsable||r.creado_por}</td>
+            {onAbrir&&<td style={{padding:'4px 12px',textAlign:'right'}}>
+              <Bt v="gry" sm onClick={()=>onAbrir(r)}>Abrir →</Bt></td>}
           </tr>))}
         </tbody>
       </table>
@@ -23717,6 +23726,8 @@ function RecepcionView({cu, sucs, config, nav, onSub}) {
   const [filtroEstado, setFiltroEstado] = useState('todos')
   const [filtroMes,    setFiltroMes]    = useState('')
   const [busq,         setBusq]         = useState('')
+  const [filtroOC,     setFiltroOC]     = useState('todos')    // 'todos' | 'sin_oc' | 'con_oc'
+  const [vincSet,      setVincSet]      = useState(()=>new Set()) // recepciones a las que apunta una recepción de Compras
 
   const sucCD = sucs?.find(s => s.es_centro_distribucion)
   // Acceso: CD + cualquier rol de sucursal
@@ -23742,7 +23753,11 @@ function RecepcionView({cu, sucs, config, nav, onSub}) {
     const {data} = await q
     if (data) setRecs(data)
     setLoading(false)
+    // Vínculo con Compras en el otro sentido (registros sin compras_recepcion_id)
+    const provIds = (data||[]).filter(r=>esRecepcionProveedor(r)&&!r.compras_recepcion_id).map(r=>r.id)
+    if (provIds.length) fetchLogVinculadas(provIds).then(setVincSet).catch(e=>console.error('[vinculadas]',e))
   }
+  const sinOC = r => recepcionSinOC(r, vincSet.has(r.id))
 
   const loadSolsPendientes = async () => {
     let q = supabase.from('log_solicitudes_reposicion')
@@ -23786,7 +23801,8 @@ function RecepcionView({cu, sucs, config, nav, onSub}) {
   if (vista==='nueva')   return <RecepcionNueva cu={cu} sucs={sucs} sucCD={sucCD} preloadOC={arriboSel}
     esSucursal={esSucursal} sucFiltro={sucFiltro}
     onVolver={()=>{setVista('lista');setArriboSel(null);loadRecs();loadSolsPendientes()}}/>
-  if (vista==='conciliacion') return <ConciliacionOCView recs={recs} onVolver={()=>setVista('lista')}/>
+  if (vista==='conciliacion') return <ConciliacionOCView recs={recs} onVolver={()=>setVista('lista')}
+    onAbrir={r=>{setSelRec(r);setVista('detalle')}}/>
 
   if (vista==='detalle' && selRec) return <RecepcionDetalle rec={selRec} cu={cu} sucs={sucs}
     onVolver={()=>{setVista('lista');loadRecs();loadSolsPendientes();setSelRec(null)}}
@@ -23820,6 +23836,8 @@ function RecepcionView({cu, sucs, config, nav, onSub}) {
     if (filtroTipo!=='todos' && r.tipo_recepcion!==filtroTipo) return false
     if (filtroEstado!=='todos' && r.estado!==filtroEstado) return false
     if (filtroMes && r.fecha_recepcion && !r.fecha_recepcion.startsWith(filtroMes)) return false
+    if (filtroOC==='sin_oc' && !sinOC(r)) return false
+    if (filtroOC==='con_oc' && !(r.compras_recepcion_id||vincSet.has(r.id))) return false
     if (busq.trim()) {
       const q=busq.toLowerCase()
       return (r.proveedor||'').toLowerCase().includes(q)||
@@ -23921,11 +23939,31 @@ function RecepcionView({cu, sucs, config, nav, onSub}) {
           <option value="todos">Todos los estados</option>
           {Object.entries(ESTADO_REC_COL).map(([k,v])=><option key={k} value={k}>{v.l}</option>)}
         </select>
+        <select style={{...css.select,width:'auto',padding:'5px 8px',fontSize:12}}
+          value={filtroOC} onChange={e=>setFiltroOC(e.target.value)}>
+          <option value="todos">OC: todas</option>
+          <option value="sin_oc">Sin OC asociada</option>
+          <option value="con_oc">Con OC asociada</option>
+        </select>
         <input type="month" style={{...css.input,width:'auto',padding:'5px 8px',fontSize:12}}
           value={filtroMes} onChange={e=>setFiltroMes(e.target.value)}/>
         <input style={{...css.input,flex:1,minWidth:140,padding:'5px 8px',fontSize:12}}
           placeholder="🔍 Proveedor, N° doc..." value={busq} onChange={e=>setBusq(e.target.value)}/>
       </div>
+
+      {/* Recepciones de proveedor sin OC (07-dic-2026): la OC se crea después y se asocia desde el detalle */}
+      {filtroOC!=='sin_oc'&&(()=>{
+        const n = recs.filter(r=>sinOC(r)&&r.fecha_recepcion&&
+          (Date.now()-new Date(r.fecha_recepcion+'T12:00:00').getTime())/86400000<=90).length
+        if(!n) return null
+        return (
+          <div style={{display:'flex',alignItems:'center',gap:10,flexWrap:'wrap',padding:'8px 12px',marginBottom:12,
+            borderRadius:10,background:'#B25E090D',border:'1px solid #B25E0935',fontSize:12.5}}>
+            <span style={{fontWeight:800,color:'#B25E09'}}>⚠ {n} recepción(es) de proveedor de los últimos 90 días sin OC asociada</span>
+            <span style={{color:'#6E6E73'}}>Cuando la OC esté aprobada en Abastecimiento, ábrela y usa "Asociar a OC".</span>
+            <Bt v="amb" sm onClick={()=>setFiltroOC('sin_oc')}>Ver</Bt>
+          </div>)
+      })()}
 
       {/* Lista */}
       {loading ? <div style={css.empty}><div style={{fontSize:28}}>⏳</div></div>
@@ -23944,7 +23982,8 @@ function RecepcionView({cu, sucs, config, nav, onSub}) {
                 <div style={css.sm}>
                   {r.tipo_documento} {r.numero_documento&&`N° ${r.numero_documento}`}
                   {r.orden_compra&&` · OC: ${r.orden_compra}`}
-                  {r.compras_recepcion_id&&<span style={{color:'#248A3D',fontWeight:700}}> · 🔗 vinculada a Compras</span>}
+                  {(r.compras_recepcion_id||vincSet.has(r.id))&&<span style={{color:'#248A3D',fontWeight:700}}> · 🔗 vinculada a Compras</span>}
+                  {sinOC(r)&&<span style={{color:'#B25E09',fontWeight:800}}> · ⚠ sin OC</span>}
                   {r.sucursal_nombre&&<span style={{color:'#175CD3',fontWeight:600}}> · {r.sucursal_nombre}</span>}
                 </div>
                 <div style={{...css.sm,marginTop:2}}>
@@ -24441,7 +24480,19 @@ function RecepcionNueva({cu, sucs, sucCD, esSucursal=false, sucFiltro=null, onVo
     }
   }
 
+  // 07-dic-2026: un solo guardado a la vez. El botón recién se bloqueaba después de
+  // las validaciones (inventario, OC, informe) y se podía pulsar varias veces: la
+  // factura 712051 de BASH quedó registrada 12 veces en 4 segundos el 11-nov.
+  const guardandoRef = useRef(false)
+  const guardadoRef  = useRef(false)   // ya guardada: la pantalla se cierra sola
   const guardar = async () => {
+    if (guardandoRef.current || guardadoRef.current) return
+    guardandoRef.current = true
+    setGuardando(true)
+    try { await guardarRecepcion() }
+    finally { guardandoRef.current = false; setGuardando(false) }
+  }
+  const guardarRecepcion = async () => {
     if (!proveedor.trim()) { setMsg('⚠️ El proveedor es obligatorio'); return }
     if (!nroDoc.trim())    { setMsg('⚠️ El N° de documento es obligatorio'); return }
     if (items.filter(i=>i.sku?.trim()&&i.cantidad).length===0) {
@@ -24735,9 +24786,11 @@ function RecepcionNueva({cu, sucs, sucCD, esSucursal=false, sucFiltro=null, onVo
           }).eq('id', rec.id) } catch(_e) { /* mejor esfuerzo */ }
           setMsg(`⚠️ Recepción guardada en Logística, pero NO se reflejó en Compras: ${eOC.message}. Regularizar la OC ${ocVinculadaId} desde el ERP.`)
         }
+        guardadoRef.current = true
         limpiarBorrador()
         setTimeout(()=>onVolver(), 2600)
       } else {
+        guardadoRef.current = true
         limpiarBorrador()
         setMsg('✅ Recepcion guardada'+avisoAdj)
         setTimeout(()=>onVolver(), 1200)
@@ -26206,7 +26259,7 @@ function InformeOCPanel({recId}) {
       <div onClick={()=>setAbierto(a=>!a)} style={{display:'flex',justifyContent:'space-between',alignItems:'center',cursor:'pointer',flexWrap:'wrap',gap:8}}>
         <div>
           <div style={{fontSize:13,fontWeight:800}}>📊 Informe vs OC {informe.oc_id}</div>
-          <div style={{fontSize:11,color:'#767A83',marginTop:2}}>{r.texto||''} · snapshot al recepcionar</div>
+          <div style={{fontSize:11,color:'#767A83',marginTop:2}}>{r.texto||''} · {informe.origen==='vinculo_posterior'?'foto al asociar la OC después de recibir':'snapshot al recepcionar'}</div>
         </div>
         <div style={{display:'flex',gap:6,alignItems:'center',flexWrap:'wrap'}}>
           <span style={{fontSize:10.5,fontWeight:800,color:'#1E7A44',background:'#1E7A4415',borderRadius:6,padding:'3px 8px'}}>✓ {r.completas||0}</span>
@@ -27146,7 +27199,22 @@ function RecepcionDetalle({rec: recProp, cu, sucs, onVolver, onRefresh}) {
   // Trabajadores — trazabilidad modulo_etapa_trabajadores
   const [trabList,       setTrabList]    = useState([])
   const [registrosRec,   setRegistrosRec]= useState({})
+  // 07-dic-2026: asociar a una OC creada después de recibir
+  const [showVincOC,     setShowVincOC]  = useState(false)
+  const [vincCompras,    setVincCompras] = useState(null)  // null = revisando · false = sin vínculo · {id,oc_id}
   const {toast, ToastUI} = useToast()
+
+  // ¿Ya está en una OC? compras_recepcion_id o, en registros antiguos, la recepción
+  // de Compras que apunta a esta (el vínculo de vuelta no siempre quedó grabado)
+  useEffect(()=>{
+    if(!esRecepcionProveedor(rec)||rec.compras_recepcion_id){ setVincCompras(null); return }
+    let vivo=true
+    supabase.from('recepciones').select('id,oc_id').eq('log_recepcion_id',rec.id).limit(1)
+      .then(({data,error})=>{ if(vivo) setVincCompras(error?null:(data?.[0]||false)) })
+    return ()=>{ vivo=false }
+  },[rec.id, rec.compras_recepcion_id])  // eslint-disable-line react-hooks/exhaustive-deps
+  const sinOC = vincCompras===false && recepcionSinOC(rec)
+  const puedeVincularOC = PUEDE_RECEPCIONAR_OC.includes(cu?.rol)
 
   // Usar sucursal del registro si existe (para recepciones de sucursal)
   // fallback a CD Maipú para recepciones antiguas sin sucursal_codigo
@@ -27456,6 +27524,44 @@ function RecepcionDetalle({rec: recProp, cu, sucs, onVolver, onRefresh}) {
         )}
       </div>
 
+      {/* OC creada después de recibir: asociar el arribo ya registrado (07-dic-2026) */}
+      {sinOC&&(
+        <div style={{...css.card,background:'#B25E090D',border:'1.5px solid #B25E0940',padding:'12px 16px',
+          display:'flex',alignItems:'center',gap:12,flexWrap:'wrap'}}>
+          <div style={{flex:1,minWidth:260}}>
+            <div style={{fontSize:13,fontWeight:800,color:'#B25E09'}}>⚠ Recepción sin OC asociada</div>
+            <div style={{fontSize:12,color:'#6E6E73',marginTop:2,lineHeight:1.5}}>
+              {rec.orden_compra&&<>Folio anotado al recibir: <b>{rec.orden_compra}</b> (no quedó vinculado). </>}
+              Cuando la OC exista y esté aprobada en Abastecimiento, asóciala aquí: la OC queda recibida con este documento, sin volver a ingresar stock.
+            </div>
+          </div>
+          {puedeVincularOC
+            ? <Bt v="amb" sm onClick={()=>setShowVincOC(true)} dis={loading||!items.length}
+                tooltip={!items.length?'La recepción no tiene líneas':undefined}>🔗 Asociar a OC</Bt>
+            : <span style={{fontSize:11,color:'#767A83',maxWidth:240}}>La asocia un Jefe de Bodega, Coordinador CD, Jefe de Sucursal o Administrador.</span>}
+        </div>
+      )}
+      {rec.oc_vinculada_at&&(
+        <div style={{fontSize:12,color:'#1E7A44',fontWeight:600,margin:'-4px 2px 12px'}}>
+          🔗 OC {rec.orden_compra} asociada después de recibir · {rec.oc_vinculada_por} · {new Date(rec.oc_vinculada_at).toLocaleString('es-CL',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'})}
+          {rec.oc_vinculo_motivo&&<span style={{color:'#767A83',fontWeight:400}}> — {rec.oc_vinculo_motivo}</span>}
+        </div>
+      )}
+      {!rec.compras_recepcion_id&&vincCompras&&!rec.orden_compra&&(
+        <div style={{fontSize:12,color:'#1E7A44',fontWeight:600,margin:'-4px 2px 12px'}}>🔗 Registrada en la OC {vincCompras.oc_id}</div>
+      )}
+      <VincularOCPanel show={showVincOC} rec={rec} items={items}
+        onClose={()=>setShowVincOC(false)}
+        onVinculada={async res=>{
+          setShowVincOC(false)
+          const {data:fresh}=await supabase.from('log_recepciones').select('*').eq('id',rec.id).single()
+          if(fresh) setRec(fresh)
+          toast(`✅ Asociada a ${res.oc_id} · la OC queda ${res.estado} (${res.pct}% recibido)`+
+            (res.sku_corregidos?` · ${res.sku_corregidos} SKU corregido(s) en la OC`:'')+
+            (res.fuera_oc?` · ${res.fuera_oc} línea(s) fuera de OC`:''))
+          onRefresh()
+        }}/>
+
       {/* Cross-Docking — detecta SKUs recepcionados que tienen solicitudes pendientes */}
       {rec.estado!=='completado'&&(
         <CrossdockPanel
@@ -27469,7 +27575,7 @@ function RecepcionDetalle({rec: recProp, cu, sucs, onVolver, onRefresh}) {
       )}
 
       {/* Informe vs OC — discrepancias al momento de recepcionar (on-demand) */}
-      {rec.orden_compra&&<InformeOCPanel recId={rec.id}/>}
+      {rec.orden_compra&&<InformeOCPanel key={rec.compras_recepcion_id||'sin-vinculo'} recId={rec.id}/>}
 
       {/* Items — busqueda + tabla formato reposicion + totales documento */}
       <ItemsRecepcionPanel
