@@ -179,9 +179,10 @@ declare
   v_yo   text := public.fn_rrhh_sel_uid();
 begin
   if coalesce((select valor from public.config_sistema where clave = 'email_activo'), 'true') <> 'true' then return 0; end if;
-  insert into public.notificaciones (id, oc_id, tipo, destino_correo, destino_nombre, asunto, mensaje, estado, accion, usuario, fecha)
+  insert into public.notificaciones (id, oc_id, tipo, destino_correo, destino_nombre, asunto, mensaje, estado, accion, usuario, fecha, hora)
   select gen_random_uuid()::text, null, 'Email', d.correo, d.nombre, p_asunto, p_mensaje || E'\n\n' || v_link,
-         'Pendiente', 'rrhh_sel', 'Selección de personal', (now() at time zone 'America/Santiago')::date
+         'Pendiente', 'rrhh_sel', 'Selección de personal', to_char(now() at time zone 'America/Santiago', 'YYYY-MM-DD'),
+         to_char(now() at time zone 'America/Santiago', 'HH24:MI')
   from (select distinct on (lower(u.correo)) u.correo, u.nombre
         from public.usuarios u
         where u.id = any(coalesce(p_destinos, '{}'::text[])) and coalesce(u.activo, true) and u.correo like '%@%'
