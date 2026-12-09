@@ -13,6 +13,7 @@ import { CuadraturaHHEE } from './cuadratura/CuadraturaHHEE'
 import { RrhhCumplimiento } from './cumplimiento/RrhhCumplimiento'
 import { MaestroDotacion } from './maestro/MaestroDotacion'
 import { PerfilesCargo } from './perfiles/PerfilesCargo'
+import { SeleccionApp } from './seleccion/SeleccionApp'
 import { MenuSuperior, MenuMovil, menuVisible } from '../components/MenuErp'
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -60,6 +61,7 @@ const CAP_HOJA = {
   cumplimiento: null,                       // vacaciones y contratos · ex.gestor
   maestro: null,                            // maestro de dotación y bitácora del trabajador · ex.gestor (lo exige la BD)
   perfiles: 'rrhh.organigrama',             // perfiles de cargo: lo ve quien ve el organigrama; edita Gestión de Personas (RLS)
+  seleccion: null,                          // selección de personal: pide cualquier jefatura; autoriza la Gerencia General y busca Gestión de Personas (RLS y fn_rrhh_sel_*)
 }
 const HOJAS = Object.keys(CAP_HOJA)
 
@@ -107,6 +109,16 @@ const armarMenu = ex => [
       { l: 'Personas sin cargo asignado', hoja: 'organigrama', sub: 'pendientes' },
     ]},
   ]},
+  { k: 'sel', l: 'Selección', grupos: [
+    { l: 'Solicitudes de búsqueda', items: [
+      { l: 'Nueva solicitud', hoja: 'seleccion', sub: 'nueva' },
+      { l: ex.gestor || ex.aprobSel ? 'Todas las solicitudes' : 'Mis solicitudes', hoja: 'seleccion', sub: 'solicitudes' },
+    ]},
+    { l: 'Gestión', items: [
+      { l: 'Por autorizar', hoja: 'seleccion', sub: 'autorizar', si: () => ex.aprobSel },
+      { l: 'Búsquedas en curso', hoja: 'seleccion', sub: 'busquedas', si: () => ex.gestor },
+    ]},
+  ]},
   { k: 'rem', l: 'Remuneraciones', grupos: [
     { l: 'Proceso mensual', items: [
       { l: 'Cargar liquidaciones', hoja: 'remuneraciones', sub: 'cargar' },
@@ -152,8 +164,9 @@ export function RrhhApp({ cu, setAppActual }) {
   const [subs, setSubs] = useState(ini.subs)
   const [verificando, setVerificando] = useState(true)
   const [accesos, setAccesos] = useState({ remuneraciones: false, asistencia: false, organigrama: false, desempeno: false })
-  const [ex, setEx] = useState({ costo: false, dotacion: false, restringido: false, gestor: false })
+  const [ex, setEx] = useState({ costo: false, dotacion: false, restringido: false, gestor: false, aprobSel: false })
   const [nIntegridad, setNIntegridad] = useState(0)   // inconsistencias de severidad alta
+  const [selPend, setSelPend] = useState(null)        // pendientes de Selección: { por_autorizar, por_iniciar, por_revisar, observadas }
   const [pend, setPend] = useState(null)        // { hhee, ausencias } informado por Asistencia
   const [ctxAsis, setCtxAsis] = useState(null)  // "Solo La Granja · Comercial"
   const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' ? window.innerWidth < 900 : false)
@@ -186,15 +199,17 @@ export function RrhhApp({ cu, setAppActual }) {
         if (!legado) acc = { remuneraciones: false, asistencia: false, organigrama: false, desempeno: false }
       }
       // Mismas fuentes que usa AsistenciaApp para mostrar Dotación y Costo
-      const [dot, cos, ges] = await Promise.all([
+      const [dot, cos, ges, apr] = await Promise.all([
         can(cu, 'rrhh', 'rrhh.dotacion').then(s => s !== false && s != null).catch(() => ['admin', 'dir_general'].includes(cu?.rol)),
         supabase.from('rrhh_acceso_remuneracion').select('usuario_id').eq('usuario_id', cu.id).eq('activo', true).maybeSingle()
           .then(r => !!r.data, () => false),
         supabase.rpc('fn_rrhh_es_gestor').then(r => r.data === true, () => false),
+        supabase.rpc('fn_rrhh_sel_es_aprobador').then(r => r.data === true, () => false),   // autoriza búsquedas (rrhh_sel_responsables)
       ])
       if (cancel) return
       setAccesos(acc)
-      setEx({ costo: cos, dotacion: dot, restringido, gestor: ges })
+      setEx({ costo: cos, dotacion: dot, restringido, gestor: ges, aprobSel: apr })
+      supabase.rpc('fn_rrhh_sel_pendientes').then(r => { if (!cancel && !r.error) setSelPend(r.data) }, () => {})
       if (ges) supabase.from('v_rrhh_integridad').select('id', { count: 'exact', head: true }).eq('severidad', 'alta')
         .then(r => { if (!cancel) setNIntegridad(r.count || 0) }, () => {})
       setVerificando(false)
@@ -264,7 +279,11 @@ export function RrhhApp({ cu, setAppActual }) {
   )
 
   const nPend = (pend?.hhee || 0) + (pend?.ausencias || 0)
-  const badges = { 'asistencia|hhee': nPend, 'asistencia|fuera_turno': pend?.fuera_turno || 0, 'integridad|': nIntegridad }
+  const badges = {
+    'asistencia|hhee': nPend, 'asistencia|fuera_turno': pend?.fuera_turno || 0, 'integridad|': nIntegridad,
+    'seleccion|autorizar': selPend?.por_autorizar || 0, 'seleccion|busquedas': selPend?.por_iniciar || 0,
+    'seleccion|solicitudes': (selPend?.por_revisar || 0) + (selPend?.observadas || 0),
+  }
   const contexto = hojaValida === 'asistencia' && ctxAsis
     ? <span style={{ fontSize: 11.5, fontWeight: 700, padding: '2px 9px', borderRadius: 4, background: '#FEF3E2', color: '#B25E09' }}>{ctxAsis}</span>
     : null
@@ -299,6 +318,7 @@ export function RrhhApp({ cu, setAppActual }) {
         {hojaValida === 'cuadratura_hhee' && ex.gestor && accesos.remuneraciones && <CuadraturaHHEE cu={cu} />}
         {hojaValida === 'cumplimiento' && ex.gestor && <RrhhCumplimiento cu={cu} sub={sub} onSub={onSub} />}
         {hojaValida === 'maestro' && ex.gestor && <MaestroDotacion cu={cu} abrirCod={perfilCod} onAbierto={() => setPerfilCod(null)} />}
+        {hojaValida === 'seleccion' && <SeleccionApp cu={cu} sub={sub} onSub={onSub} gestor={ex.gestor} aprobador={ex.aprobSel} puedeVerPerfiles={accesos.organigrama} onPendientes={setSelPend} />}
       </main>
     </div>
   )
