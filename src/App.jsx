@@ -33,6 +33,9 @@ const hoy=()=>new Date().toLocaleDateString("en-CA",{timeZone:"America/Santiago"
 const hora=()=>{const d=new Date();return String(d.getHours()).padStart(2,'0')+":"+String(d.getMinutes()).padStart(2,'0')+":"+String(d.getSeconds()).padStart(2,'0')}
 const uid=()=>"id"+Date.now().toString(36)+Math.random().toString(36).slice(2,8)+Math.random().toString(36).slice(2,8) // 03-nov-2026: 12 caracteres aleatorios
 const pct=v=>Math.round(v*100)+"%"
+// 04-dic-2026: dominio vigente del ERP (el antiguo outlet-compras ya no existe y daba error en los correos y en la recuperación de clave)
+const APP_URL="https://outletdepuertas-erp.netlify.app"
+const urlOC=id=>`${APP_URL}/#go/compras/ordenes/detalle?oc=${encodeURIComponent(id)}` // abre la OC directo (mismo formato del Vigía OC)
 
 // ⭐ Genera link de Google Calendar con evento prellenado
 const generarLinkCalendar=(oc,provNombre,sucNombre,usersConRecibir=[])=>{
@@ -118,8 +121,8 @@ const reaprobarOC=async({oc,nivel,comment,cu,addFirma,updOC,notificarFlujo,provs
   await addFirma(oc.id,`Re-aprobada ${nivel==="neg"?"Dir. Negocios":"Dir. Finanzas"} — "${comment}"${completa?` · re-aprobación completa: la OC vuelve a su etapa (${oc.estado})`:" · pasa a re-aprobación de Dir. Finanzas"}`)
   await updOC(oc.id,up)
   if(notificarFlujo){const pv=(provs||[]).find(p=>p.id===oc.proveedor_id)
-    if(!completa)await notificarFlujo({ocId:oc.id,tipo:"Email",nuevoEstado:"Pend. Dir. Finanzas",asunto:`🔁 ${oc.id} requiere tu re-aprobación`,mensaje:`Dir. Negocios (${cu?.nombre}) re-aprobó el cambio de ítems de la OC ${oc.id} (${pv?.nombre||oc.proveedor_id}). Falta la re-aprobación de Dir. Finanzas.\n\nCambio: ${oc.reaprobacion_motivo||"—"}\nEtapa logística: ${oc.estado}\n\nhttps://outlet-compras.netlify.app`})
-    else await notificarFlujo({ocId:oc.id,tipo:"Email",nuevoEstado:"Aprobada",asunto:`✓ ${oc.id} re-aprobada`,mensaje:`El cambio de ítems de la OC ${oc.id} (${pv?.nombre||oc.proveedor_id}) quedó re-aprobado por Dir. Negocios y Dir. Finanzas. La OC vuelve a su etapa: ${oc.estado}.\n\nhttps://outlet-compras.netlify.app`})}
+    if(!completa)await notificarFlujo({ocId:oc.id,tipo:"Email",nuevoEstado:"Pend. Dir. Finanzas",asunto:`🔁 ${oc.id} requiere tu re-aprobación`,mensaje:`Dir. Negocios (${cu?.nombre}) re-aprobó el cambio de ítems de la OC ${oc.id} (${pv?.nombre||oc.proveedor_id}). Falta la re-aprobación de Dir. Finanzas.\n\nCambio: ${oc.reaprobacion_motivo||"—"}\nEtapa logística: ${oc.estado}\n\n${urlOC(oc.id)}`})
+    else await notificarFlujo({ocId:oc.id,tipo:"Email",nuevoEstado:"Aprobada",asunto:`✓ ${oc.id} re-aprobada`,mensaje:`El cambio de ítems de la OC ${oc.id} (${pv?.nombre||oc.proveedor_id}) quedó re-aprobado por Dir. Negocios y Dir. Finanzas. La OC vuelve a su etapa: ${oc.estado}.\n\n${urlOC(oc.id)}`})}
   return true
 }
 // Catálogo de todos los permisos disponibles en el sistema
@@ -290,7 +293,7 @@ function LoginScreen({onLogin,users,cargarUsuarios}){
     if(!resetEmail){setResetMsg("Ingresa tu correo corporativo");return}
     setResetLoading(true);setResetMsg("")
     const{error}=await supabase.auth.resetPasswordForEmail(resetEmail.toLowerCase().trim(),{
-      redirectTo:"https://outlet-compras.netlify.app"
+      redirectTo:APP_URL
     })
     setResetLoading(false)
     if(error){setResetMsg("Error: "+error.message)}
@@ -2447,7 +2450,7 @@ function SolView({cart,setCart,provs,users,sucursales=[],cu,setOcs,addFirma,goOC
         nuevoEstado:"Pend. Dir. Negocios",
         rolDestino:"dir_negocios",
         asunto:`Nueva OC ${id} requiere tu aprobación`,
-        mensaje:`${cu?.nombre} ha creado la orden de compra ${id} por ${isI?fU(totalUSD):fmt(totalCLP)} al proveedor ${pv?.nombre||prov} (${tipo}).\nVencimiento de la OC: ${fDMY(fVenc)}.\n\nIngresá al sistema para revisar y aprobar:\nhttps://outlet-compras.netlify.app`
+        mensaje:`${cu?.nombre} ha creado la orden de compra ${id} por ${isI?fU(totalUSD):fmt(totalCLP)} al proveedor ${pv?.nombre||prov} (${tipo}).\nVencimiento de la OC: ${fDMY(fVenc)}.\n\nIngresá al sistema para revisar y aprobar:\n${urlOC(id)}`
       })
     }
     setOcs(p=>[oc,...p]);setCart({});setManualItems([]);setDone(oc)
@@ -2898,7 +2901,7 @@ function OCListView({ocs,firmas,pagos,updOC,addFirma,setDet,cu,h,provs,setOcs,no
         tipo:"Email",
         nuevoEstado:nE,
         asunto:`${oc.id} cambió a estado "${nE}"`,
-        mensaje:`La orden de compra ${oc.id} al proveedor ${pv?.nombre||oc.proveedor_id} cambió al estado "${nE}".\n\nAcción: ${accionFull}\nActualizado por: ${cu?.nombre}\nMonto: ${fmt(oc.total_clp)}\n\nRevisá el detalle en el sistema:\nhttps://outlet-compras.netlify.app`
+        mensaje:`La orden de compra ${oc.id} al proveedor ${pv?.nombre||oc.proveedor_id} cambió al estado "${nE}".\n\nAcción: ${accionFull}\nActualizado por: ${cu?.nombre}\nMonto: ${fmt(oc.total_clp)}\n\nRevisá el detalle en el sistema:\n${urlOC(oc.id)}`
       })
     }
     setCommentOC("");setShowComment(null)
@@ -2914,7 +2917,7 @@ function OCListView({ocs,firmas,pagos,updOC,addFirma,setDet,cu,h,provs,setOcs,no
     if(!window.confirm(`¿Enviar ${oc.id} a aprobación de Dir. Negocios?`))return
     await addFirma(oc.id,"Borrador enviado a aprobación")
     await updOC(oc.id,{estado:"Pend. Dir. Negocios",fase_actual:1})
-    if(notificarFlujo)await notificarFlujo({ocId:oc.id,tipo:"Email",nuevoEstado:"Pend. Dir. Negocios",rolDestino:"dir_negocios",asunto:`Nueva OC ${oc.id} requiere tu aprobación`,mensaje:`${cu?.nombre} envió a aprobación la orden de compra ${oc.id} por ${oc.tipo_oc==="Importación"?fU(oc.total_usd||0):fmt(oc.total_clp||0)}.\n\nhttps://outlet-compras.netlify.app`})
+    if(notificarFlujo)await notificarFlujo({ocId:oc.id,tipo:"Email",nuevoEstado:"Pend. Dir. Negocios",rolDestino:"dir_negocios",asunto:`Nueva OC ${oc.id} requiere tu aprobación`,mensaje:`${cu?.nombre} envió a aprobación la orden de compra ${oc.id} por ${oc.tipo_oc==="Importación"?fU(oc.total_usd||0):fmt(oc.total_clp||0)}.\n\n${urlOC(oc.id)}`})
   }
   const descartarBorrador=async(oc)=>{
     const m=window.prompt(`Motivo para descartar el borrador ${oc.id} (queda como Anulada, no se borra):`)
@@ -3147,7 +3150,7 @@ function OCListView({ocs,firmas,pagos,updOC,addFirma,setDet,cu,h,provs,setOcs,no
           tipo:"Email",
           nuevoEstado:"Rechazada",
           asunto:`${oc.id} — OC CANCELADA por ${cu?.nombre}`,
-          mensaje:`La orden de compra ${oc.id} al proveedor ${pv?.nombre||oc.proveedor_id} fue CANCELADA por ${cu?.nombre} (${cu?.rol}).\n\nMotivo: ${cancelMotivo}\nDetalle: ${cancelDetalle.trim()}\nMonto: ${fmt(oc.total_clp||0)}\n${cancelPagos.length>0?`\n⚠ ATENCIÓN: Esta OC tenía ${cancelPagos.length} pago(s) ejecutado(s). Gestionar reembolso con proveedor.\n`:""}\nRevisá el detalle en el sistema:\nhttps://outlet-compras.netlify.app`
+          mensaje:`La orden de compra ${oc.id} al proveedor ${pv?.nombre||oc.proveedor_id} fue CANCELADA por ${cu?.nombre} (${cu?.rol}).\n\nMotivo: ${cancelMotivo}\nDetalle: ${cancelDetalle.trim()}\nMonto: ${fmt(oc.total_clp||0)}\n${cancelPagos.length>0?`\n⚠ ATENCIÓN: Esta OC tenía ${cancelPagos.length} pago(s) ejecutado(s). Gestionar reembolso con proveedor.\n`:""}\nRevisá el detalle en el sistema:\n${urlOC(oc.id)}`
         })
       }
       setCancelSheet(null); setCancelMotivo(""); setCancelDetalle(""); setCancelConfirmado(false); setCancelPagos([])
@@ -4836,7 +4839,7 @@ La OC original ${oc.id} quedó en estado "Dividida".`)
     }
     await updOC(oc.id,{reaprobacion_pendiente:true,reaprobacion_motivo:detalle,reaprobacion_desde:new Date().toISOString(),reaprobacion_neg_por:null,reaprobacion_fin_por:null})
     await addFirma(oc.id,`🔁 Vuelve a re-aprobación de Dir. Negocios y luego Dir. Finanzas: cambio de ítems con la OC en ${oc.estado} — ${detalle}`)
-    if(notificarFlujo)await notificarFlujo({ocId:oc.id,tipo:"Email",nuevoEstado:"Pend. Dir. Negocios",asunto:`🔁 ${oc.id} vuelve a tu aprobación (re-aprobación por cambio de ítems)`,mensaje:`La OC ${oc.id} (${pv?.nombre||oc.proveedor_id}) cambió sus ítems después de aprobada y vuelve a re-aprobación: primero Dir. Negocios y después Dir. Finanzas.\n\nCambio: ${detalle}\nModificado por: ${cu?.nombre}\nEtapa logística: ${oc.estado} (no avanza hasta completar la re-aprobación)\n\nhttps://outlet-compras.netlify.app`})
+    if(notificarFlujo)await notificarFlujo({ocId:oc.id,tipo:"Email",nuevoEstado:"Pend. Dir. Negocios",asunto:`🔁 ${oc.id} vuelve a tu aprobación (re-aprobación por cambio de ítems)`,mensaje:`La OC ${oc.id} (${pv?.nombre||oc.proveedor_id}) cambió sus ítems después de aprobada y vuelve a re-aprobación: primero Dir. Negocios y después Dir. Finanzas.\n\nCambio: ${detalle}\nModificado por: ${cu?.nombre}\nEtapa logística: ${oc.estado} (no avanza hasta completar la re-aprobación)\n\n${urlOC(oc.id)}`})
     alert(`${oc.id} vuelve a la etapa de Dir. Negocios para re-aprobación y después pasa a Dir. Finanzas. Conserva su etapa logística (${oc.estado}) y no avanza hasta completar la re-aprobación.`)
   }
   const saveItemEdit=async(it)=>{
@@ -4918,7 +4921,7 @@ La OC original ${oc.id} quedó en estado "Dividida".`)
         tipo:"Email",
         nuevoEstado:nE,
         asunto:`${oc.id} cambió a estado "${nE}"`,
-        mensaje:`La orden de compra ${oc.id} al proveedor ${pv?.nombre||oc.proveedor_id} cambió al estado "${nE}".\n\nAcción previa: ${accionFull}\nActualizado por: ${cu?.nombre}\nMonto: ${fmt(oc.total_clp)}\n\nRevisá el detalle en el sistema:\nhttps://outlet-compras.netlify.app`
+        mensaje:`La orden de compra ${oc.id} al proveedor ${pv?.nombre||oc.proveedor_id} cambió al estado "${nE}".\n\nAcción previa: ${accionFull}\nActualizado por: ${cu?.nombre}\nMonto: ${fmt(oc.total_clp)}\n\nRevisá el detalle en el sistema:\n${urlOC(oc.id)}`
       })
     }
     setCommentDet("")
@@ -5570,7 +5573,7 @@ La OC original ${oc.id} quedó en estado "Dividida".`)
             tipo:"Email",
             nuevoEstado:nuevoEstado,
             asunto:`${oc.id} — Proforma confirmada (${nuevoEstado})`,
-            mensaje:`La proforma de ${pv?.nombre||oc.proveedor_id} fue confirmada por ${cu?.nombre}.\n\n${accionFull}\n\nEstado actualizado: ${nuevoEstado}\nMonto: ${isI?fU(Math.round(newTotal)):fmt(newTotal)}\n\nRevisá el detalle en el sistema:\nhttps://outlet-compras.netlify.app`
+            mensaje:`La proforma de ${pv?.nombre||oc.proveedor_id} fue confirmada por ${cu?.nombre}.\n\n${accionFull}\n\nEstado actualizado: ${nuevoEstado}\nMonto: ${isI?fU(Math.round(newTotal)):fmt(newTotal)}\n\nRevisá el detalle en el sistema:\n${urlOC(oc.id)}`
           })
         }
         close()
@@ -11116,7 +11119,7 @@ function EmailLauncherView({cu,config,saveConfig}){
             destino_correo:destinatario,
             destino_nombre:cu?.nombre||"Test Admin",
             asunto:`🧪 Test de notificaciones — ${new Date().toLocaleString("es-CL")}`,
-            mensaje:`Este es un email de prueba del sistema de notificaciones de Outlet de Puertas.\n\nEnviado por: ${cu?.nombre}\nFecha: ${new Date().toLocaleString("es-CL")}\n\nSi recibís este email, el pipeline completo funciona:\n1. ✓ App crea la fila en 'notificaciones'\n2. ✓ Trigger SQL llama a la edge function\n3. ✓ Edge function envía el email\n\nSistema: outlet-compras.netlify.app`,
+            mensaje:`Este es un email de prueba del sistema de notificaciones de Outlet de Puertas.\n\nEnviado por: ${cu?.nombre}\nFecha: ${new Date().toLocaleString("es-CL")}\n\nSi recibís este email, el pipeline completo funciona:\n1. ✓ App crea la fila en 'notificaciones'\n2. ✓ Trigger SQL llama a la edge function\n3. ✓ Edge function envía el email\n\nSistema: outletdepuertas-erp.netlify.app`,
             estado:"Pendiente",
             usuario:cu?.nombre,
             rol:cu?.rol,
