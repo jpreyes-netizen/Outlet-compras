@@ -34,7 +34,7 @@ create index if not exists idx_logrec_duplicado_de on public.log_recepciones (du
 
 -- ─── 2. Guardia ────────────────────────────────────────────────────────────
 create or replace function public.tg_logrec_guardia_anulacion()
-returns trigger language plpgsql as $fn$
+returns trigger language plpgsql set search_path = public as $fn$
 begin
   if coalesce(current_setting('app.log_rec_anulacion', true), '') <> 'on' then
     if tg_op = 'INSERT' and coalesce(new.estado, '') = 'anulada' then
@@ -124,7 +124,8 @@ begin
           jsonb_build_object('estado', v_rec.estado), jsonb_build_object('estado', 'anulada'),
           'rpc:fn_log_rec_anular');
 
-  return (select l from public.log_recepciones l where l.id = p_id);
+  select * into v_rec from public.log_recepciones where id = p_id;
+  return v_rec;
 end
 $fn$;
 
@@ -189,7 +190,8 @@ begin
           jsonb_build_object('estado', v_est),
           'rpc:fn_log_rec_restaurar');
 
-  return (select l from public.log_recepciones l where l.id = p_id);
+  select * into v_rec from public.log_recepciones where id = p_id;
+  return v_rec;
 end
 $fn$;
 
