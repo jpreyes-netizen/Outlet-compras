@@ -10,7 +10,10 @@ import { exportarExcel } from './exportUtils'
    trae solo precios; costs.json trae el promedio actual), así que llega
    por el reporte "Detalle de ventas" del panel de BSALE.
    Esta pantalla lo importa, lo compara contra el EERR y aplica el costo.
-   RPC: fn_bsale_control_cargar · fn_bsale_control_aplicar
+   Desde el 09-12-2026 guarda además el detalle por SKU (período × sucursal
+   × SKU) para Inventario › Rentabilidad: el margen por producto usa el
+   mismo costo histórico que el EERR.
+   RPC: fn_bsale_control_cargar · fn_bsale_sku_cargar · fn_bsale_control_aplicar
    ══════════════════════════════════════════════════════════════════════ */
 const NAVY = '#16213E', INK = '#1C1C1E', SLATE = '#6E6E73', ROJO = '#B42318', VERDE = '#1E7A44', AMBAR = '#B25E09', BORDE = '#E5E7EB'
 const fmt = n => '$' + new Intl.NumberFormat('es-CL', { maximumFractionDigits: 0 }).format(Math.round(Number(n || 0)))
@@ -68,11 +71,17 @@ export function ControlVentasTab() {
       const cVenta = col.find(c => /Venta Total Neta/i.test(c))
       const cCosto = col.find(c => /Costo Total Neto/i.test(c))
       const cDoc = col.find(c => /Numero del documento/i.test(c))
+      // Detalle por producto (Rentabilidad). Si el reporte no trae SKU, sólo se carga el total por sucursal.
+      const cSku = col.find(c => /^SKU$/i.test(String(c).trim()))
+      const cCant = col.find(c => /^Cantidad$/i.test(String(c).trim()))
+      const cProd = col.find(c => /^Producto \/ Servicio$/i.test(String(c).trim()))
+      const cTp = col.find(c => /^Tipo de Producto/i.test(String(c).trim()))
       if (!cFecha || !cVenta || !cCosto || !cSuc) {
         throw new Error('No reconozco las columnas. Debe ser el reporte "Detalle de ventas" de BSALE sin modificar.')
       }
 
       const acc = new Map()
+      const accSku = new Map()
       const sinMapear = new Set()
       for (const f of filas) {
         if (cTipo && !DOCS_VALIDOS.includes(String(f[cTipo]).trim())) continue
@@ -90,6 +99,19 @@ export function ControlVentasTab() {
         if (cDoc) a.docs.add(String(f[cDoc]))
         a.lineas++
         acc.set(k, a)
+        if (cSku) {
+          const sku = String(f[cSku] ?? '').trim().toUpperCase() || '(SIN SKU)'
+          const venta = Number(f[cVenta]) || 0
+          let q = cCant ? Number(f[cCant]) || 0 : 0
+          if (venta < 0 && q > 0) q = -q   // nota de crédito: la cantidad lleva el signo del monto
+          const ks = `${k}|${sku}`
+          const x = accSku.get(ks) ?? { periodo, sucursal_id: suc, sku, producto: '', tipo_producto: '', qty: 0, venta_neta: 0, costo_real: 0, lineas: 0, docs: new Set() }
+          x.qty += q; x.venta_neta += venta; x.costo_real += Number(f[cCosto]) || 0; x.lineas++
+          if (!x.producto && cProd) x.producto = String(f[cProd] ?? '').trim()
+          if (!x.tipo_producto && cTp) x.tipo_producto = String(f[cTp] ?? '').trim()
+          if (cDoc) x.docs.add(String(f[cDoc]))
+          accSku.set(ks, x)
+        }
       }
       const out = [...acc.values()].map(a => ({
         periodo: a.periodo, sucursal_id: a.sucursal_id,
@@ -97,7 +119,12 @@ export function ControlVentasTab() {
         docs: a.docs.size, lineas: a.lineas,
       })).sort((x, y) => x.periodo.localeCompare(y.periodo) || x.sucursal_id.localeCompare(y.sucursal_id))
       if (!out.length) throw new Error('No se pudo agrupar ninguna fila. Revisar el formato del archivo.')
-      setPrevio({ filas: out, archivo: file.name, total: filas.length, sinMapear: [...sinMapear] })
+      const r2 = n => Math.round(n * 100) / 100
+      const filasSku = cSku ? [...accSku.values()].map(x => ({
+        periodo: x.periodo, sucursal_id: x.sucursal_id, sku: x.sku, producto: x.producto, tipo_producto: x.tipo_producto,
+        qty: r2(x.qty), venta_neta: r2(x.venta_neta), costo_real: r2(x.costo_real), lineas: x.lineas, docs: x.docs.size,
+      })) : null
+      setPrevio({ filas: out, filasSku, archivo: file.name, total: filas.length, sinMapear: [...sinMapear] })
     } catch (e) {
       setError(String(e.message ?? e))
     }
@@ -110,10 +137,31 @@ export function ControlVentasTab() {
     const r = await supabase.rpc('fn_bsale_control_cargar', { p_filas: previo.filas, p_archivo: previo.archivo })
     if (r.error) { setError(r.error.message); setCargando(false); return }
     if (r.data?.ok === false) { setError(r.data.error); setCargando(false); return }
+    // Detalle por producto para Rentabilidad: en lotes de pares período × sucursal completos (cada par se reemplaza entero)
+    let skuMsg = ' El archivo no trae la columna SKU: el margen por producto de estos meses queda estimado.'
+    if (previo.filasSku?.length) {
+      const porPar = new Map()
+      for (const x of previo.filasSku) { const k = `${x.periodo}|${x.sucursal_id}`; if (!porPar.has(k)) porPar.set(k, []); porPar.get(k).push(x) }
+      const lotes = []; let lote = []
+      for (const fs of porPar.values()) {
+        if (lote.length && lote.length + fs.length > 2500) { lotes.push(lote); lote = [] }
+        lote = lote.concat(fs)
+      }
+      if (lote.length) lotes.push(lote)
+      let n = 0, fallo = null
+      for (const l of lotes) {
+        const s = await supabase.rpc('fn_bsale_sku_cargar', { p_filas: l, p_archivo: previo.archivo })
+        if (s.error || s.data?.ok === false) { fallo = s.error?.message || s.data?.error; break }
+        n += s.data?.filas ?? 0
+      }
+      skuMsg = fallo
+        ? ` Atención: el detalle por producto no se guardó completo (${fallo}); el margen por producto de esos meses queda estimado. Volver a subir el archivo lo reintenta.`
+        : ` ${fS(n)} filas por producto guardadas para Inventario › Rentabilidad.`
+    }
     const a = await supabase.rpc('fn_bsale_control_aplicar')
     setCargando(false)
-    if (a.error) { setError('Cargó, pero no se pudo recalcular: ' + a.error.message); return }
-    setMsg(`${r.data?.filas ?? 0} filas cargadas y contabilidad recalculada. Períodos: ${(r.data?.periodos ?? []).join(', ')}.`)
+    if (a.error) { setError('Cargó, pero no se pudo recalcular: ' + a.error.message + '.' + skuMsg); return }
+    setMsg(`${r.data?.filas ?? 0} filas cargadas y contabilidad recalculada. Períodos: ${(r.data?.periodos ?? []).join(', ')}.${skuMsg}`)
     setPrevio(null)
     cargar()
   }
@@ -152,6 +200,11 @@ export function ControlVentasTab() {
           <div style={{ marginTop: 14 }}>
             <div style={{ fontSize: 12.5, fontWeight: 700, color: NAVY, marginBottom: 6 }}>
               Revisar antes de confirmar · {previo.archivo} · {fS(previo.total)} líneas leídas
+            </div>
+            <div style={{ fontSize: 11.5, color: previo.filasSku ? SLATE : AMBAR, marginBottom: 8 }}>
+              {previo.filasSku
+                ? <>Detalle por producto: {fS(previo.filasSku.length)} filas (SKU × mes × sucursal) para Inventario › Rentabilidad.</>
+                : <>El archivo no trae la columna SKU: se carga el total por sucursal, pero el margen por producto de estos meses quedará estimado.</>}
             </div>
             {previo.sinMapear.length > 0 && (
               <div style={{ fontSize: 11.5, color: AMBAR, marginBottom: 8 }}>

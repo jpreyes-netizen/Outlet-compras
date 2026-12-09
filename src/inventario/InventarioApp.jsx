@@ -34,6 +34,8 @@ import { InvBase, TITULOS_BASE } from './InvBase'
 import { InvSistema } from './InvSistema'
 import { InvProducto } from './InvProducto'
 import { InvGlosario } from './InvGlosario'
+import { InvRentabilidad, RentFicha } from './InvRentabilidad'
+import { ROLES_RENT, puedeVerRent } from './rentData'
 
 const ROLES_SIN_COMPRA = ['jefe_tienda', 'jefe_bodega', 'cajero', 'vendedor']
 const SCOPE = { 'suc-lg': 'suc-lg', 'suc-la': 'suc-la', 'suc-maipu': 'suc-maipu', 'com-lg': 'suc-lg', 'ops-lg': 'suc-lg' }
@@ -46,6 +48,18 @@ const MENU = [
   { k: 'analisis', l: 'Análisis', grupos: [
     { l: 'Red y salas', items: [{ l: 'Comparativo por sala', hoja: 'comparativo' }] },
     { l: 'Surtido', items: [{ l: 'Pareto por categoría', hoja: 'pareto' }, { l: 'Matriz ABC × XYZ', hoja: 'matriz' }] },
+  ]},
+  /* Rentabilidad por producto (09-12-2026): sólo dirección y analistas ven costos y márgenes */
+  { k: 'rent', l: 'Rentabilidad', grupos: [
+    { l: 'Margen', items: [
+      { l: 'Resumen de margen', hoja: 'rent', sub: 'resumen', roles: ROLES_RENT },
+      { l: 'Por categoría', hoja: 'rent', sub: 'categorias', roles: ROLES_RENT },
+    ]},
+    { l: 'Corregir', items: [{ l: 'Alertas de rentabilidad', hoja: 'rent', sub: 'alertas', roles: ROLES_RENT }] },
+    { l: 'Datos', items: [
+      { l: 'Margen por producto', hoja: 'rent', sub: 'base', roles: ROLES_RENT },
+      { l: 'Reglas y estado de los datos', hoja: 'rent', sub: 'reglas', roles: ROLES_RENT },
+    ]},
   ]},
   { k: 'capital', l: 'Capital y espacio', grupos: [
     { l: 'Capital', items: [
@@ -74,7 +88,7 @@ const MENU = [
 ]
 const AYUDA = [{ l: 'Glosario de indicadores', hoja: 'glosario' }]
 const HOJAS = new Set([...MENU.flatMap(m => m.grupos.flatMap(g => g.items.map(i => i.hoja))), 'glosario'])
-const SUB_DEFECTO = { capital: 'alertas', base: 'productos', sistema: 'reglas' }
+const SUB_DEFECTO = { capital: 'alertas', base: 'productos', sistema: 'reglas', rent: 'resumen' }
 
 /* Qué datos necesita cada pantalla (se piden una vez, al entrar) */
 const FUENTES = {
@@ -100,10 +114,12 @@ const VACIO = { salud: {}, cfg: CONFIG_DEFECTO }
 
 export function InventarioApp({ cu, setAppActual }) {
   const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' ? window.innerWidth < 900 : false)
-  const [hoja, setHoja] = useState(() => { try { const h = localStorage.getItem('inv_hoja'); return HOJAS.has(h) ? h : 'resumen' } catch { return 'resumen' } })
+  const verRent = puedeVerRent(cu)
+  const [hoja, setHoja] = useState(() => { try { const h = localStorage.getItem('inv_hoja'); return HOJAS.has(h) && (h !== 'rent' || puedeVerRent(cu)) ? h : 'resumen' } catch { return 'resumen' } })
   const [subs, setSubs] = useState(() => { try { return JSON.parse(localStorage.getItem('inv_subs') || '{}') || {} } catch { return {} } })
   const [consulta, setConsulta] = useState(null)        // { dataset, filtros, titulo, origen:{hoja, sub} }
   const [skuAbierto, setSkuAbierto] = useState(null)
+  const [rentVersion, setRentVersion] = useState(0)     // sube cuando se gestiona una alerta de rentabilidad desde la ficha
   const [scope, setScope] = useState(null)
   const [rolApp, setRolApp] = useState(null)
   const [datos, setDatos] = useState({})
@@ -245,12 +261,14 @@ export function InventarioApp({ cu, setAppActual }) {
           )}
           {hoja === 'sistema' && <InvSistema sub={sub} usuario={usuario} onConfigCambiada={recargarConfig} salud={salud} />}
           {hoja === 'glosario' && <InvGlosario cfg={cfg} />}
+          {hoja === 'rent' && verRent && <InvRentabilidad sub={sub} cu={cu} onProducto={setSkuAbierto} ir={ir} version={rentVersion} />}
         </>}
       </main>
 
       <Drawer abierto={!!skuAbierto} onCerrar={() => setSkuAbierto(null)} titulo={skuAbierto || ''} sub="Ficha del producto" ancho={880}>
         {skuAbierto && <InvProducto sku={skuAbierto} usuario={usuario} onCambio={recargarAlertas} cfg={cfg}
-                                    irABase={(ds, f, t) => irABase(ds, f, t)} />}
+                                    irABase={(ds, f, t) => irABase(ds, f, t)}
+                                    extra={verRent ? <RentFicha sku={skuAbierto} cu={cu} onCambio={() => setRentVersion(v => v + 1)} /> : null} />}
       </Drawer>
       <Toaster richColors position="top-right" />
     </div>
