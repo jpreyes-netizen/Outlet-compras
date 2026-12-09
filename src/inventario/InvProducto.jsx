@@ -19,7 +19,7 @@ import { pdfProductos } from './invPdfProducto'
 const th = al => ({ padding: '6px 8px', textAlign: al, fontSize: 9.5, fontWeight: 700, color: SLATE, textTransform: 'uppercase', letterSpacing: 0.4, background: PAPER, borderBottom: `1px solid ${BORDE}`, whiteSpace: 'nowrap' })
 const td = (al = 'left') => ({ padding: '6px 8px', textAlign: al, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' })
 
-export function InvProducto({ sku, usuario, onCambio, irABase, cfg }) {
+export function InvProducto({ sku, usuario, onCambio, irABase, cfg, extra }) {
   const [datos, setDatos] = useState(null), [serie, setSerie] = useState([]), [err, setErr] = useState('')
   const [ambito, setAmbito] = useState('red')
   const [gestion, setGestion] = useState(null), [guardando, setGuardando] = useState(false)
@@ -133,6 +133,8 @@ export function InvProducto({ sku, usuario, onCambio, irABase, cfg }) {
           ))}
         </Panel>
       )}
+
+      {extra}
 
       <Panel titulo="Venta promedio: cómo se calcula" sub="con las cifras reales de este producto, mes por mes"
         acciones={<span style={{ display: 'inline-flex', gap: 5, flexWrap: 'wrap' }}>
