@@ -275,7 +275,7 @@ export async function registrarRecepcionEnCompras({ ocId, tipoDoc, numeroDoc, fe
   })
   if (eR) throw eR
   // 07-dic-2026: la recepción de Logística también apunta a la de Compras. Sin
-  // esto, 146 recepciones sí vinculadas se veían "sin vínculo" en la lista y en
+  // esto, 147 recepciones sí vinculadas se veían "sin vínculo" en la lista y en
   // Conciliación OC, y no se distinguían de las que de verdad no tienen OC.
   if (logRecId) await marcarVueltaCompras(logRecId, recId)
 

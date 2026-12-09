@@ -417,9 +417,9 @@ grant execute on function public.fn_log_vincular_recepcion_oc(uuid, text, jsonb,
 
 -- ─── 3. Vínculo de vuelta Logística → Compras (dato que faltaba) ──────────
 -- registrarRecepcionEnCompras dejaba recepciones.log_recepcion_id pero no
--- log_recepciones.compras_recepcion_id: 146 recepciones sí vinculadas se veían
+-- log_recepciones.compras_recepcion_id: 147 recepciones sí vinculadas se veían
 -- "sin vínculo" en la lista de Recepciones y en Conciliación OC. Relación
--- 1 a 1 verificada el 07-12-2026 (248 vínculos, ninguno doble ni huérfano).
+-- 1 a 1 verificada el 09-12-2026, antes de aplicarlo (ninguna doble ni huérfana).
 -- Desde esta versión la app deja ambos sentidos.
 update public.log_recepciones l set compras_recepcion_id = r.id
 from public.recepciones r

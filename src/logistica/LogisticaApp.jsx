@@ -23630,7 +23630,7 @@ function ConciliacionOCView({recs, onVolver, onAbrir=null}){
 
   // lado Logística: solo recepciones de proveedor. 07-dic-2026: vinculada = cualquiera
   // de los dos sentidos (antes solo compras_recepcion_id, que el espejo desde
-  // Logística no grababa: 146 recepciones vinculadas salían como "sin vínculo")
+  // Logística no grababa: 147 recepciones vinculadas salían como "sin vínculo")
   const logDesdeCompras=new Set(compras.map(c=>c.log_recepcion_id).filter(Boolean))
   const logProv=recs.filter(r=>['proveedor_nacional','proveedor_internacional'].includes(r.tipo_recepcion))
   const logVinc=r=>!!r.compras_recepcion_id||logDesdeCompras.has(r.id)
