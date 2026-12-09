@@ -332,7 +332,8 @@ const ESTADOS_OC_NO_CANDIDATAS = ['Cerrada', 'Anulada', 'Rechazada', 'Dividida',
 export const esRecepcionProveedor = (r) => ['proveedor_nacional', 'proveedor_internacional'].includes(r?.tipo_recepcion)
 // vinculadaCompras: true si existe la recepción en Compras que apunta a esta (vínculo en el otro sentido)
 export const recepcionSinOC = (r, vinculadaCompras = false) =>
-  esRecepcionProveedor(r) && !r?.compras_recepcion_id && !vinculadaCompras && r?.estado !== 'rechazado'
+  esRecepcionProveedor(r) && !r?.compras_recepcion_id && !vinculadaCompras &&
+  r?.estado !== 'rechazado' && r?.estado !== 'anulada'
 export const esSkuManual = (s) => { const u = ns(s); return !u || u.startsWith('MANUAL-') || u === 'SIN COD' }
 export const esSkuProvisional = (s) => /^(NUEVO|INSUMO|MANUAL)-/i.test(String(s ?? '').trim())
 

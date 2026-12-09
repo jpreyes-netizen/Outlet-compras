@@ -120,6 +120,7 @@ import InvCorregirFecha, { leerMetaBD, hoyCL, fmtFechaCL, AVISO_FECHA_EXCEL } fr
 import InvAnular, { anularInventario, restaurarInventario, esAdminLog, tieneRespaldoBsale } from './InvAnular.jsx'
 import InvDocumentos, { subirDocumento } from './InvDocumentos.jsx'
 import VincularOCPanel from './VincularRecepcionOC.jsx'
+import RecAnular, { esAnulada } from './RecAnular.jsx'
 // ── Librerías pesadas — lazy load bajo demanda ────────────────────────────
 // jsPDF (~500KB) + autotable (~100KB) + XLSX (~800KB) = ~1.4MB que NO se cargan
 // al iniciar la app. Solo se descargan la primera vez que el usuario genera un
@@ -23318,6 +23319,7 @@ const ESTADO_REC_COL={
   en_curso:  {c:'#B25E09',bg:'#B25E0915',l:'En curso'},
   pendiente: {c:'#767A83',bg:'#767A8315',l:'Pendiente'},
   rechazado: {c:'#B42318',bg:'#B4231815',l:'Rechazado — seguimiento'},
+  anulada:   {c:'#8E8E93',bg:'#8E8E9315',l:'Anulada'},  // 09-12-2026: copias anuladas con motivo (RecAnular)
 }
 const PROVS_FRECUENTES=[
   'MOLDECOR','FORESTAL SANTA ROSA SPA','AMELDOOR SPA','COMERCIAL PARADA E.I.R.L',
@@ -23758,6 +23760,8 @@ function RecepcionView({cu, sucs, config, nav, onSub}) {
     if (provIds.length) fetchLogVinculadas(provIds).then(setVincSet).catch(e=>console.error('[vinculadas]',e))
   }
   const sinOC = r => recepcionSinOC(r, vincSet.has(r.id))
+  // Las anuladas no cuentan en la lista, indicadores ni Conciliación OC; se ven con el filtro de estado "Anulada"
+  const vivos = recs.filter(r => !esAnulada(r))
 
   const loadSolsPendientes = async () => {
     let q = supabase.from('log_solicitudes_reposicion')
@@ -23801,7 +23805,7 @@ function RecepcionView({cu, sucs, config, nav, onSub}) {
   if (vista==='nueva')   return <RecepcionNueva cu={cu} sucs={sucs} sucCD={sucCD} preloadOC={arriboSel}
     esSucursal={esSucursal} sucFiltro={sucFiltro}
     onVolver={()=>{setVista('lista');setArriboSel(null);loadRecs();loadSolsPendientes()}}/>
-  if (vista==='conciliacion') return <ConciliacionOCView recs={recs} onVolver={()=>setVista('lista')}
+  if (vista==='conciliacion') return <ConciliacionOCView recs={vivos} onVolver={()=>setVista('lista')}
     onAbrir={r=>{setSelRec(r);setVista('detalle')}}/>
 
   if (vista==='detalle' && selRec) return <RecepcionDetalle rec={selRec} cu={cu} sucs={sucs}
@@ -23810,29 +23814,29 @@ function RecepcionView({cu, sucs, config, nav, onSub}) {
 
   // KPIs
   const kpis = {
-    hoy:       recs.filter(r=>r.fecha_recepcion===hoy()).length,
-    semana:    recs.filter(r=>{
+    hoy:       vivos.filter(r=>r.fecha_recepcion===hoy()).length,
+    semana:    vivos.filter(r=>{
       if(!r.fecha_recepcion) return false
       const d=new Date(r.fecha_recepcion+'T12:00:00'); const n=new Date()
       const dias=(n-d)/(1000*60*60*24)
       return dias>=0&&dias<=7
     }).length,
-    pendientes: recs.filter(r=>r.estado==='pendiente'||r.estado==='en_curso').length,
+    pendientes: vivos.filter(r=>r.estado==='pendiente'||r.estado==='en_curso').length,
     // Promedio en horas (dias_demora almacenado en días, convertir × 24)
     horasProm:  (() => {
-      const conDias = recs.filter(r=>r.dias_demora!=null&&r.dias_demora>=0)
+      const conDias = vivos.filter(r=>r.dias_demora!=null&&r.dias_demora>=0)
       if (!conDias.length) return 0
       const promDias = conDias.reduce((a,r)=>a+r.dias_demora,0)/conDias.length
       return Math.round(promDias * 24)
     })(),
     diasProm:   (() => {
-      const conDias = recs.filter(r=>r.dias_demora!=null&&r.dias_demora>=0)
+      const conDias = vivos.filter(r=>r.dias_demora!=null&&r.dias_demora>=0)
       return conDias.length ? Math.round(conDias.reduce((a,r)=>a+r.dias_demora,0)/conDias.length) : 0
     })(),
   }
 
   // Filtros
-  const fil = recs.filter(r => {
+  const fil = (filtroEstado==='anulada' ? recs : vivos).filter(r => {
     if (filtroTipo!=='todos' && r.tipo_recepcion!==filtroTipo) return false
     if (filtroEstado!=='todos' && r.estado!==filtroEstado) return false
     if (filtroMes && r.fecha_recepcion && !r.fecha_recepcion.startsWith(filtroMes)) return false
@@ -23953,7 +23957,7 @@ function RecepcionView({cu, sucs, config, nav, onSub}) {
 
       {/* Recepciones de proveedor sin OC (07-dic-2026): la OC se crea después y se asocia desde el detalle */}
       {filtroOC!=='sin_oc'&&(()=>{
-        const n = recs.filter(r=>sinOC(r)&&r.fecha_recepcion&&
+        const n = vivos.filter(r=>sinOC(r)&&r.fecha_recepcion&&
           (Date.now()-new Date(r.fecha_recepcion+'T12:00:00').getTime())/86400000<=90).length
         if(!n) return null
         return (
@@ -27442,6 +27446,10 @@ function RecepcionDetalle({rec: recProp, cu, sucs, onVolver, onRefresh}) {
         <Bt v="gry" sm onClick={onVolver}>← Volver</Bt>
         <Bd c={ec.c} bg={ec.bg} lg>{ec.l}</Bd>
       </div>
+
+      {/* 09-12-2026: anular / restaurar con motivo (solo administradores de Logística) */}
+      <RecAnular rec={rec} cu={cu} conectada={!!rec.compras_recepcion_id || !!vincCompras}
+        onCambio={f=>{ setRec(r=>({...r,...f})); toast(esAnulada(f)?'Recepción anulada':'Recepción restaurada'); onRefresh&&onRefresh() }}/>
 
       {/* Header */}
       <div style={css.card}>
@@ -39349,6 +39357,7 @@ function BIRecepcionPanel({sucs,filtroMes,data,setData,loading,setLoading}) {
       let qR = supabase.from('log_recepciones')
         .select('id,estado,fecha_recepcion,sucursal_codigo,sucursal_nombre,proveedor,tipo_recepcion,tipo_documento,numero_documento,orden_compra,responsable,creado_por,cantidad_total,dias_demora,created_at,inspeccion_ok')
         .gte('created_at',`${anio}-01-01`).lte('created_at',`${anio}-12-31`)
+        .or('estado.is.null,estado.neq.anulada')
         .order('created_at',{ascending:false})
       if(sucSel!=='todas') qR = qR.eq('sucursal_codigo', sucSel)
       const {data:recs} = await qR
