@@ -818,7 +818,7 @@ function Reglas({ cfg, porTipo, control, cu, onGuardado, onProducto }) {
                     <td style={{ ...td('right'), fontWeight: 700, color: ROJO }}>{fmt(r.costo_fuera)}</td>
                     <td style={td('right')}>{fmt(r.costo_mediana)}</td>
                     <td style={td('right')}>{fD(num(r.veces), 1)} veces</td>
-                    <td style={td()}><Tag texto={r.causa_probable} color={/cero|ecimal|dólares/.test(r.causa_probable) ? ROJO : AMBAR} /></td>
+                    <td style={td()}><Tag texto={r.causa_probable} color={/cero|ecimal|rango/.test(r.causa_probable) ? ROJO : AMBAR} /></td>
                     <td style={{ ...td(), whiteSpace: 'normal', minWidth: 380, fontSize: 11, color: SLATE }}>{r.detalle}</td>
                   </tr>))}</tbody>
               </table>
