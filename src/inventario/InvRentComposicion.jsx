@@ -65,9 +65,12 @@ export function analizarComposicion(d, minimo = 20) {
   const costoU = qn > 0 && r.costo != null ? num(r.costo) / qn : null
   const margenU = u && costoU != null ? u.neto - costoU : null
   const margenP = num(r.venta) > 0 && r.margen != null ? pct(r.margen, r.venta) : null
-  const habitual = num(d.precio?.habitual) || null
+  /* Precio de referencia: el habitual si se repite en al menos 3 ventas; si no, la lista de BSALE de hoy */
+  const nHab = num(d.precio?.habitual_lineas)
   const listaHoy = num(d.precio?.lista_bruto) || null
+  const habitual = num(d.precio?.habitual) && (nHab >= 3 || !listaHoy) ? num(d.precio.habitual) : null
   const ref = habitual || listaHoy
+  const refNombre = habitual ? 'el precio habitual' : 'el precio de lista de BSALE'
   /* Precio en el documento bajo el habitual: rebaja hecha a mano, no registrada como descuento */
   const rebaja = u && !u.sinDetalle && ref && u.lista < ref * 0.97 ? ref - u.lista : 0
   const fuentes = d.fuentes || []
@@ -76,7 +79,7 @@ export function analizarComposicion(d, minimo = 20) {
   const fMax = costosF.length ? Math.max(...costosF) : null
   const fuentesDet = String(r.fuentes || '').split(',').filter(Boolean)
   const precioMin = costoU ? costoU / (1 - minimo / 100) : null
-  return { p, r, t, lineas, dias, conLineas, u, qn, costoU, margenU, margenP, habitual, listaHoy, ref, rebaja, fuentes, fMin, fMax,
+  return { p, r, t, lineas, dias, conLineas, u, qn, costoU, margenU, margenP, habitual, listaHoy, ref, refNombre, rebaja, fuentes, fMin, fMax,
            fuentesDet, minimo, precioMin, desdeLineas: d.lineas_desde, historia: d.meses || [] }
 }
 
@@ -88,7 +91,7 @@ export function diagnosticoComposicion(a) {
     out.push({ c: MORADO, t: `Este código no está en el maestro del ERP${p.nombre_bsale ? `: en BSALE es "${p.nombre_bsale}"` : ''}. Por eso no tiene categoría ni costo. Hay que crearlo en Compras o, si es un producto que ya existe, venderlo con su SKU.` })
   }
   if (rebaja > 0) {
-    out.push({ c: ROJO, t: `Se cobró ${fmt(u.lista)} con IVA por unidad: ${fD(pct(rebaja, ref), 0)} % bajo el precio habitual de ${fmt(ref)}. No quedó como descuento en BSALE: el precio se cambió a mano en el documento.` })
+    out.push({ c: ROJO, t: `Se cobró ${fmt(u.lista)} con IVA por unidad: ${fD(pct(rebaja, ref), 0)} % bajo ${a.refNombre} de ${fmt(ref)}. No quedó como descuento en BSALE: el precio se cambió a mano en el documento.` })
   }
   if (u && u.desc >= 1) {
     out.push({ c: AMBAR, t: `Descuento registrado en BSALE: ${fmt(u.desc)} por unidad (${fD(pct(u.desc, u.lista), 1)} % del precio del documento).` })
@@ -162,7 +165,8 @@ function Contenido({ a, sel, onFicha }) {
                 sub={a.costoU != null ? `${fmt(a.costoU)} por unidad` : ''} />
       <KpiCelda l="Margen" v={r.margen == null ? '—' : fmt(r.margen)} color={num(r.margen) < 0 ? ROJO : VERDE} />
       <KpiCelda l="Margen %" v={fPct(a.margenP)} color={colorMargen(a.margenP, a.minimo)} sub={`mínimo ${fD(a.minimo, 0)} %`} destacar />
-      <KpiCelda l="Precio habitual" v={a.habitual ? fmt(a.habitual) : '—'} sub={a.listaHoy ? `lista BSALE hoy ${fmt(a.listaHoy)}` : 'con IVA, 12 meses'} />
+      <KpiCelda l={a.habitual ? 'Precio habitual' : 'Precio de lista'} v={a.ref ? fmt(a.ref) : '—'}
+                sub={a.habitual ? (a.listaHoy ? `lista BSALE hoy ${fmt(a.listaHoy)}` : 'con IVA, el más repetido en 12 meses') : a.listaHoy ? 'BSALE hoy, con IVA' : 'sin referencia'} />
     </KpiStrip>
 
     {sinVenta ? <Vacio>Este producto no tiene ventas en el período elegido.</Vacio> : <>
@@ -188,8 +192,8 @@ function Cascada({ a }) {
   const { u, costoU, rebaja, ref } = a
   if (!u) return null
   const filas = []
-  if (ref && !u.sinDetalle) filas.push({ l: a.habitual ? 'Precio habitual con IVA' : 'Precio de lista BSALE hoy', v: ref, ref: true,
-    d: a.habitual ? 'el precio más repetido en las salas en 12 meses' : 'lista de precios vigente' })
+  if (ref && !u.sinDetalle) filas.push({ l: a.habitual ? 'Precio habitual con IVA' : 'Precio de lista BSALE con IVA', v: ref, ref: true,
+    d: a.habitual ? 'el precio más repetido en las salas en 12 meses' : 'lista de precios vigente hoy' })
   if (rebaja > 0) filas.push({ l: 'Rebaja escrita a mano en el documento', v: -rebaja, d: 'no aparece como descuento en BSALE', mal: true })
   filas.push({ l: u.sinDetalle ? 'Precio cobrado con IVA' : 'Precio en el documento con IVA', v: u.lista, d: u.sinDetalle ? 'promedio del día (sin detalle por documento)' : 'antes del descuento registrado' })
   if (!u.sinDetalle) {
@@ -269,7 +273,7 @@ function Documentos({ a, sel }) {
                 <td style={{ ...td(), maxWidth: 170, overflow: 'hidden', textOverflow: 'ellipsis' }} title={l.cliente || ''}>{l.cliente || '—'}</td>
                 <td style={td('right')}>{nc ? '−' : ''}{fN(l.qty)}</td>
                 <td style={{ ...td('right'), color: l.rebajado ? ROJO : undefined, fontWeight: l.rebajado ? 700 : 400 }}
-                    title={l.rebajado ? `Bajo el precio habitual de ${fmt(a.ref)}` : ''}>{fmt(l.precio_lista_unit)}</td>
+                    title={l.rebajado ? `Bajo ${a.refNombre} de ${fmt(a.ref)}` : ''}>{fmt(l.precio_lista_unit)}</td>
                 <td style={td('right')}>{num(l.descuento) ? fmt(l.descuento) : '—'}</td>
                 <td style={td('right')}>{nc ? '−' : ''}{fmt(l.total)}</td>
                 <td style={td('right')}>{nc ? '−' : ''}{fmt(Math.abs(l.neto_s))}</td>
@@ -282,7 +286,7 @@ function Documentos({ a, sel }) {
       </div>
       <div style={{ padding: '8px 12px', fontSize: 11.5, color: SLATE, display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
         {filas.length > FILAS_INICIALES && <Boton onClick={() => setTodas(v => !v)}>{todas ? 'Ver menos' : `Ver las ${fN(filas.length)} líneas`}</Boton>}
-        <span><b style={{ color: ROJO }}>Precio en rojo</b>: bajo el precio habitual ({a.ref ? fmt(a.ref) : '—'}). El costo de cada línea es el que el módulo aplica a ese mes y sala. Las notas de crédito restan.</span>
+        <span><b style={{ color: ROJO }}>Precio en rojo</b>: bajo {a.refNombre} ({a.ref ? fmt(a.ref) : '—'}). El costo de cada línea es el que el módulo aplica a ese mes y sala. Las notas de crédito restan.</span>
       </div>
     </Panel>
   )

@@ -369,7 +369,7 @@ end $$;
 revoke all on function public.fn_rent_composicion(text, date, date, text, text) from public, anon;
 grant execute on function public.fn_rent_composicion(text, date, date, text, text) to authenticated;
 
--- ═══ 5. Programación (se corre después de desplegar bsale-ventas-lineas) ═════
+-- ═══ 5. Programación (corrida el 10-12-2026 después de desplegar bsale-ventas-lineas) ═════
 -- Diario 02:20 de Chile: los últimos 5 días y las listas de precio usadas.
 -- select cron.schedule('rent-lineas-diario', '20 5 * * *', $c$
 --   select net.http_post(url := 'https://hutrxzxygjkemgcirqid.supabase.co/functions/v1/bsale-ventas-lineas',
@@ -377,9 +377,9 @@ grant execute on function public.fn_rent_composicion(text, date, date, text, tex
 --                        body := '{"dias": 5, "precios": true}'::jsonb, timeout_milliseconds := 200000)
 -- $c$);
 -- Carga histórica en tramos de 7 días, 2026 primero; el job se desprograma solo al vaciar la cola.
--- select public.fn_rent_lineas_encolar('2026-01-01', current_date, 7);
--- select public.fn_rent_lineas_encolar('2025-01-01', '2025-12-31', 7);
--- select cron.schedule('rent-lineas-cola', '* * * * *', 'select public.fn_rent_lineas_procesar_cola()');
+-- select public.fn_rent_lineas_encolar('2026-01-01', '2026-12-10', 7);   -- 50 tramos
+-- select public.fn_rent_lineas_encolar('2025-01-01', '2025-12-31', 7);   -- 53 tramos
+-- select cron.schedule('rent-lineas-cola', '30 seconds', 'select public.fn_rent_lineas_procesar_cola()');
 
 -- ═══ ROLLBACK ════════════════════════════════════════════════════════════════
 -- select cron.unschedule('rent-lineas-diario');  select cron.unschedule('rent-lineas-cola');
