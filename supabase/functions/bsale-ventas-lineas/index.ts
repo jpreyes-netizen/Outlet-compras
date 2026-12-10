@@ -1,5 +1,5 @@
 // ══════════════════════════════════════════════════════════════════
-// Edge Function: bsale-ventas-lineas · v1 (10-dic-2026)
+// Edge Function: bsale-ventas-lineas · v2 (10-dic-2026)
 // Outlet de Puertas SpA — detalle por línea de las ventas BSALE → inv_ventas_linea
 //
 // Para qué: Rentabilidad › composición del margen. Cada línea de boleta,
@@ -14,6 +14,8 @@
 //   { periodo: "2026-08" }          → un mes
 //   { precios: true }               → además refresca las listas de precio usadas
 // Las líneas del rango que ya no vienen de BSALE (documento anulado) se borran.
+// v2: las ventas escritas como texto libre (producto genérico sin nombre) guardan
+// la descripción que escribió el vendedor como nombre.
 // ══════════════════════════════════════════════════════════════════
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
@@ -143,12 +145,14 @@ Deno.serve(async (req) => {
             if (!sku || !det.id) { stats.sin_sku++; continue; }
             const q = Math.abs(Number(det.quantity) || 0);
             const total = Math.abs(Number(det.totalAmount) || 0);
+            const prod = String(det.product?.name || "").trim() || null;
+            const vari = String(det.variant?.description || "").trim() || null;
             const desc = Math.abs(Number(det.totalDiscount) || 0);
             filas.push({
               detalle_id: det.id, documento_id: doc.id, codesii: codeSii, tipo: esNC ? "nc" : "venta", doc_tipo: TIPOS[codeSii],
               folio: doc.number ?? null, fecha, office_id: offId, sucursal_id: OFF[offId] ?? null,
               sku, variant_id: det.variant?.id ?? null,
-              producto_bsale: det.product?.name || null, variante_bsale: det.variant?.description || null,
+              producto_bsale: prod, variante_bsale: vari,
               qty: q, precio_lista_unit: q > 0 ? Math.round((total + desc) / q) : null,
               descuento_total: desc, descuento_neto: Math.abs(Number(det.netDiscount) || 0),
               neto: Math.abs(Number(det.netAmount) || 0), total,
@@ -156,9 +160,8 @@ Deno.serve(async (req) => {
               emisor_id: Number(doc.user?.id) || null, cliente_id: Number(doc.client?.id) || null,
               nota: det.note || null, sincronizado_at: inicio,
             });
-            if (det.product?.name) {
-              nombres[sku] = { sku, producto: det.product.name, variante: det.variant?.description || null,
-                               variant_id: det.variant?.id ?? null, actualizado_at: inicio };
+            if (prod || vari) {
+              nombres[sku] = { sku, producto: prod, variante: vari, variant_id: det.variant?.id ?? null, actualizado_at: inicio };
             }
           }
         }

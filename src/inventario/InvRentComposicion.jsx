@@ -87,7 +87,11 @@ export function analizarComposicion(d, minimo = 20) {
 export function diagnosticoComposicion(a) {
   const out = []
   const { p, r, u, ref, rebaja, costoU, margenP, minimo, precioMin } = a
-  if (p.en_maestro === false) {
+  if (p.venta_libre && p.clase === 'servicio') {
+    out.push({ c: SLATE, t: `Cobro de despacho escrito como texto libre en BSALE ("${p.nombre_bsale || p.producto}"): es un servicio y no lleva costo de producto.` })
+  } else if (p.venta_libre) {
+    out.push({ c: MORADO, t: `Se vendió escribiendo "${p.nombre_bsale || p.producto}" como texto libre en BSALE, en vez de elegir el producto del catálogo. Por eso no tiene categoría ni costo, y no descontó el stock del producto real. Hay que vender con el SKU del producto.` })
+  } else if (p.en_maestro === false) {
     out.push({ c: MORADO, t: `Este código no está en el maestro del ERP${p.nombre_bsale ? `: en BSALE es "${p.nombre_bsale}"` : ''}. Por eso no tiene categoría ni costo. Hay que crearlo en Compras o, si es un producto que ya existe, venderlo con su SKU.` })
   }
   if (rebaja > 0) {
@@ -153,7 +157,7 @@ function Contenido({ a, sel, onFicha }) {
       {p.tipo_producto && <span>· {p.tipo_producto}{p.familia && p.familia !== p.tipo_producto ? ` · ${p.familia}` : ''}</span>}
       {seg && <Tag texto={seg.l} color={seg.c} />}
       {p.es_kit && <Tag texto="Kit" color={NAVY} />}
-      {p.en_maestro === false && <Tag texto="No está en el maestro" color={MORADO} />}
+      {p.venta_libre ? <Tag texto="Venta libre en BSALE" color={MORADO} /> : p.en_maestro === false && <Tag texto="No está en el maestro" color={MORADO} />}
       <span style={{ flex: 1 }} />
       {onFicha && <Enlace onClick={() => onFicha(sel.sku)}>Ficha del producto (stock y alertas) ›</Enlace>}
     </div>
