@@ -25,6 +25,7 @@ import { tablaExcel } from './invReportes'
 import {
   SEGMENTOS, ORDEN_SEGMENTOS, TIPOS_ALERTA, ORDEN_ALERTAS, ESTADOS_RENT, ACCIONES_RENT, FUENTES_COSTO, DETALLE_COSTO,
   TRAMOS_MARGEN, rangos, nombrePeriodo, hoyCL, sumar, agrupar, porProducto, derivar, pctMargen, colorMargen, aResumen,
+  esAlertaDatos, accionSugerida, fetchRentFechaPmp,
   fetchRentResumen, fetchRentControl, fetchRentVigente, fetchRentAlertas, fetchRentConfig, fetchRentBase, fetchRentProducto,
   gestionarAlertaRent, guardarConfigRent, guardarMargenTipo, puedeConfigurarRent, limpiarCacheRent,
 } from './rentData'
@@ -136,8 +137,8 @@ export function InvRentabilidad({ sub = 'resumen', cu, onProducto, ir, version =
   const cargar = useCallback(async forzar => {
     setErr('')
     try {
-      const [resumen, control, alertas, config] = await Promise.all([fetchRentResumen(forzar), fetchRentControl(forzar), fetchRentAlertas(forzar), fetchRentConfig(forzar)])
-      setDatos({ resumen, control, alertas, config })
+      const [resumen, control, alertas, config, fechaPmp] = await Promise.all([fetchRentResumen(forzar), fetchRentControl(forzar), fetchRentAlertas(forzar), fetchRentConfig(forzar), fetchRentFechaPmp(forzar).catch(() => null)])
+      setDatos({ resumen, control, alertas, config, fechaPmp })
     } catch (e) { setErr(e.message) }
   }, [])
   useEffect(() => { cargar() }, [cargar])
@@ -182,8 +183,11 @@ function Resumen({ datos, cfg, rango, onProducto, irBase, ir, cu, setPeriodo }) 
   const porSeg = ORDEN_SEGMENTOS.map(s => ({ s, ...sumar(filas.filter(r => r.segmento === s)) })).filter(x => x.venta !== 0)
   const porSuc = ORDEN_SUC.map(s => ({ s, ...sumar(filas.filter(r => r.sucursal_id === s && r.segmento !== 'servicio')) })).filter(x => x.venta !== 0)
   const pend = datos.alertas.filter(a => PENDIENTES.includes(a.estado))
-  const impactoPend = pend.reduce((a, x) => a + num(x.impacto), 0)
-  const top = [...pend].sort((a, b) => num(b.impacto) - num(a.impacto)).slice(0, 10)
+  const pendPlata = pend.filter(a => !esAlertaDatos(a)), pendDatos = pend.filter(esAlertaDatos)
+  const impactoPend = pendPlata.reduce((a, x) => a + num(x.impacto), 0)
+  const ventaDatos = pendDatos.reduce((a, x) => a + num(x.neto_venta), 0)
+  const top = [...pendPlata].sort((a, b) => num(b.impacto) - num(a.impacto)).slice(0, 10)
+  const diasPmp = datos.fechaPmp ? Math.round((hoyCL() - new Date(datos.fechaPmp + 'T12:00:00')) / 86400000) : null
   const ctrl = datos.control.filter(enRango)
   const estimados = ctrl.filter(c => num(c.venta_estimada) > 0.01 * num(c.venta))
   const puedeCargar = ROLES_CARGA_DETALLE.includes(cu?.rol)
@@ -200,6 +204,12 @@ function Resumen({ datos, cfg, rango, onProducto, irBase, ir, cu, setPeriodo }) 
             : <>Lo carga Finanzas en Contabilidad › Ventas contra BSALE.</>}
         </Aviso>
       )}
+      {diasPmp != null && diasPmp > 30 && (
+        <Aviso>
+          <b>El costo actual es el PMP de BSALE del {datos.fechaPmp}, de hace {diasPmp} días.</b> Las alertas y el precio mínimo se calculan con ese costo: los lotes recibidos después
+          todavía no están. Para ponerlo al día, cargar el Excel de stock de BSALE en Compras.
+        </Aviso>
+      )}
       <KpiStrip>
         <KpiCelda l="Venta neta" v={fmt(t.venta)} sub={rango.l} color={NAVY} />
         <KpiCelda l="Margen" v={fmt(t.margen)} sub="venta con costo − costo" color={VERDE} />
@@ -210,8 +220,10 @@ function Resumen({ datos, cfg, rango, onProducto, irBase, ir, cu, setPeriodo }) 
         <KpiCelda l="Vendido sin costo" v={fmt(t.ventaSinCosto)} sub="no entra al margen" color={t.ventaSinCosto > 0 ? MORADO_SC : SLATE}
                   onClick={() => irBase({ fuente: ['sin_costo'] }, 'Vendido sin costo')} />
         <KpiCelda l="Despachos cobrados" v={fmt(t.ventaServicio)} sub="servicio, sin costo de producto" color={SLATE} />
-        <KpiCelda l="Alertas por corregir" v={fN(pend.length)} sub={`${fCLP(impactoPend)} en juego (90 días)`} color={pend.length ? ROJO : VERDE} destacar={pend.length > 0}
-                  onClick={() => ir('rent', 'alertas')} title="Ir a las alertas" />
+        <KpiCelda l="Precio o costo por corregir" v={fN(pendPlata.length)} sub={`${fCLP(impactoPend)} en juego (90 días)`} color={pendPlata.length ? ROJO : VERDE} destacar={pendPlata.length > 0}
+                  onClick={() => ir('rent', 'alertas')} title="Bajo costo, margen bajo, próximo lote y devolución alta" />
+        <KpiCelda l="Datos por corregir" v={fN(pendDatos.length)} sub={`${fCLP(ventaDatos)} de venta sin margen legible`} color={pendDatos.length ? MORADO_SC : VERDE}
+                  onClick={() => ir('rent', 'alertas')} title="Errores de unidad o costo y productos vendidos sin costo" />
       </KpiStrip>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(460px, 1fr))', gap: 12, alignItems: 'start' }}>
@@ -282,12 +294,18 @@ function Resumen({ datos, cfg, rango, onProducto, irBase, ir, cu, setPeriodo }) 
         </div>
       </div>
 
-      <Panel titulo="Lo primero que hay que corregir" sub="alertas sin cerrar, por plata en juego en los últimos 90 días · clic para abrir la ficha y gestionarla" sinPadding
+      <Panel titulo="Lo primero que hay que corregir" sub="precio o costo: alertas sin cerrar, por plata en juego en los últimos 90 días · clic para abrir la ficha y gestionarla" sinPadding
         acciones={<Enlace onClick={() => ir('rent', 'alertas')}>Ver todas ({fN(pend.length)}) ›</Enlace>}>
-        {top.length === 0 ? <Vacio>No hay alertas pendientes.</Vacio> : (
+        {pendDatos.length > 0 && (
+          <div style={{ padding: '7px 12px', fontSize: 12, color: INK, borderBottom: `1px solid ${BORDE}`, background: PAPER }}>
+            <b style={{ color: MORADO_SC }}>Además, {fN(pendDatos.length)} producto{pendDatos.length > 1 ? 's' : ''} con datos por corregir</b> (error de unidad o costo, o vendidos sin costo; {fCLP(ventaDatos)} de venta):
+            mientras no se corrijan en BSALE, su margen no se puede leer. <Enlace onClick={() => ir('rent', 'alertas')}>Verlos ›</Enlace>
+          </div>
+        )}
+        {top.length === 0 ? <Vacio>No hay alertas de precio o costo pendientes.</Vacio> : (
           <div style={{ overflowX: 'auto' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-              <thead><tr>{['Alerta', 'Producto', 'Canal', 'Precio neto', 'Costo', 'Margen', 'Precio mínimo', 'En juego', 'Estado'].map((h, i) =>
+              <thead><tr>{['Alerta', 'Producto', 'Canal', 'Precio neto', 'Costo', 'Margen', 'Precio mínimo', 'En juego', 'Qué hacer', 'Estado'].map((h, i) =>
                 <th key={h} style={th(i >= 3 && i <= 7 ? 'right' : 'left')}>{h}</th>)}</tr></thead>
               <tbody>{top.map(a => (
                 <tr key={`${a.sku}|${a.canal}|${a.tipo}`} className="inv-fila" onClick={() => onProducto(a.sku)} style={{ borderBottom: `1px solid ${BORDE}`, cursor: 'pointer' }}>
@@ -299,6 +317,7 @@ function Resumen({ datos, cfg, rango, onProducto, irBase, ir, cu, setPeriodo }) 
                   <td style={td('right')}><Margen p={a.margen_pct == null ? null : 100 * a.margen_pct} min={100 * num(a.margen_min)} /></td>
                   <td style={{ ...td('right'), fontWeight: 700 }}>{a.precio_min_neto ? fmt(a.precio_min_neto) : '—'}</td>
                   <td style={{ ...td('right'), fontWeight: 700, color: ROJO }}>{fmt(a.impacto)}</td>
+                  <td style={{ ...td(), whiteSpace: 'normal', minWidth: 240, fontSize: 11.5 }}>{accionSugerida(a)}</td>
                   <td style={td()}><Tag texto={ESTADOS_RENT[a.estado].l} color={ESTADOS_RENT[a.estado].c} /></td>
                 </tr>))}</tbody>
             </table>
@@ -385,6 +404,20 @@ function Categorias({ cfg, porTipo, rango, irBase, alertas }) {
   )
 }
 
+/* Columnas compartidas por las planillas de alertas y de precio vigente */
+const COL_VAR_PRECIO = {
+  key: 'var_precio_pct', label: 'Var. precio', width: 90, align: 'right', value: r => r.var_precio_pct == null ? null : +(100 * r.var_precio_pct).toFixed(1),
+  render: r => r.var_precio_pct == null ? '—'
+    : <span title={`Precio neto de los 90 días anteriores: ${fmt(r.precio_previo)}`} style={{ color: r.var_precio_pct <= -0.1 ? ROJO : r.var_precio_pct >= 0.1 ? VERDE : SLATE, fontWeight: Math.abs(r.var_precio_pct) >= 0.1 ? 700 : 400 }}>
+        {r.var_precio_pct > 0 ? '+' : ''}{fD(100 * r.var_precio_pct, 1)}%</span>,
+}
+const COL_COSTO_LOTE = {
+  key: 'costo_repo', label: 'Costo próximo lote', width: 125, align: 'right',
+  render: r => !r.costo_repo ? '—' : r.repo_vigente === false
+    ? <span style={{ color: SLATE }} title="Lote anterior al costo actual: ya está dentro del PMP, no es un lote próximo">{fmt(r.costo_repo)} *</span>
+    : fmt(r.costo_repo),
+}
+
 /* ════════════ ALERTAS ════════════ */
 function Alertas({ alertas, onProducto }) {
   const [f, setF] = useState({ estado: 'pendientes' })
@@ -403,10 +436,11 @@ function Alertas({ alertas, onProducto }) {
     { key: 'canal', label: 'Canal', width: 85, value: r => r.canal === 'mayorista' ? 'Mayorista' : 'Salas' },
     { key: 'neto_venta', label: 'Venta 90 días', width: 115, align: 'right', render: r => fmt(r.neto_venta) },
     { key: 'precio', label: 'Precio neto', width: 95, align: 'right', render: r => fmt(r.precio) },
+    COL_VAR_PRECIO,
     { key: 'costo_unit', label: 'Costo actual', width: 95, align: 'right', render: r => r.costo_unit ? fmt(r.costo_unit) : '—' },
     { key: 'margen_pct', label: 'Margen', width: 80, align: 'right', value: r => r.margen_pct == null ? null : +(100 * r.margen_pct).toFixed(1),
       render: r => <Margen p={r.margen_pct == null ? null : 100 * r.margen_pct} min={100 * num(r.margen_min)} /> },
-    { key: 'costo_repo', label: 'Costo próximo lote', width: 120, align: 'right', render: r => r.costo_repo ? fmt(r.costo_repo) : '—' },
+    COL_COSTO_LOTE,
     { key: 'margen_repo_pct', label: 'Margen próximo lote', width: 125, align: 'right', value: r => r.margen_repo_pct == null ? null : +(100 * r.margen_repo_pct).toFixed(1),
       render: r => <Margen p={r.margen_repo_pct == null ? null : 100 * r.margen_repo_pct} min={100 * num(r.margen_min)} /> },
     { key: 'margen_min', label: 'Mínimo', width: 70, align: 'right', value: r => +(100 * num(r.margen_min)).toFixed(1), render: r => fD(100 * num(r.margen_min), 0) + '%' },
@@ -414,7 +448,7 @@ function Alertas({ alertas, onProducto }) {
     { key: 'precio_min_bruto', label: 'Precio mínimo con IVA', width: 135, align: 'right', value: r => r.precio_min_neto ? Math.round(r.precio_min_neto * IVA) : null,
       render: r => r.precio_min_neto ? fmt(Math.round(r.precio_min_neto * IVA)) : '—' },
     { key: 'impacto', label: 'En juego', width: 105, align: 'right', render: r => <b style={{ color: ROJO }}>{fmt(r.impacto)}</b> },
-    { key: 'accion_sugerida', label: 'Qué hacer', width: 250, value: r => r.segmento === 'segunda' && r.tipo === 'bajo_costo' ? 'Revisar el precio de segunda selección o castigar su costo' : TIPOS_ALERTA[r.tipo].accion },
+    { key: 'accion_sugerida', label: 'Qué hacer', width: 320, value: accionSugerida },
     { key: 'estado', label: 'Estado', width: 105, value: r => ESTADOS_RENT[r.estado].l, render: r => <Tag texto={ESTADOS_RENT[r.estado].l} color={ESTADOS_RENT[r.estado].c} /> },
     { key: 'responsable', label: 'Responsable', width: 120 },
     { key: 'accion', label: 'Acción decidida', width: 160 },
@@ -446,7 +480,8 @@ function Alertas({ alertas, onProducto }) {
       </div>
       <Leyenda items={ORDEN_ALERTAS.map(t => ({ c: TIPOS_ALERTA[t].c, t: TIPOS_ALERTA[t].l, d: TIPOS_ALERTA[t].d }))}
         nota={<>Se calculan con la venta de los últimos 90 días contra el costo actual (y el del próximo lote). Una alerta desaparece sola cuando el precio o el costo se corrigen;
-          lo que se decidió queda en su historial. Clic en una fila abre la ficha del producto para gestionarla: estado, acción, responsable y nota.</>} />
+          lo que se decidió queda en su historial. Clic en una fila abre la ficha del producto para gestionarla: estado, acción, responsable y nota.
+          * Costo de un lote anterior al costo actual: ya está dentro del PMP y no cuenta como próximo lote.</>} />
     </>
   )
 }
@@ -533,12 +568,15 @@ function Base({ cfg, porTipo, rango, onProducto, consulta, setConsulta }) {
     { key: 'qty_venta', label: 'Unid. vendidas', width: 95, align: 'right', render: r => fN(r.qty_venta) },
     { key: 'neto_venta', label: 'Venta 90 días', width: 115, align: 'right', render: r => fmt(r.neto_venta) },
     { key: 'precio', label: 'Precio neto', width: 95, align: 'right', render: r => fmt(r.precio) },
+    { key: 'precio_previo', label: 'Precio 90 días antes', width: 125, align: 'right', render: r => r.precio_previo ? fmt(r.precio_previo) : '—' },
+    COL_VAR_PRECIO,
     { key: 'costo_unit', label: 'Costo actual', width: 95, align: 'right', render: r => r.costo_unit ? fmt(r.costo_unit) : '—' },
     { key: 'fuente_costo', label: 'Origen del costo', width: 150, value: r => DETALLE_COSTO[r.fuente_costo] || '' },
     { key: 'fecha_costo', label: 'Costo al', width: 92, fecha: true },
     { key: 'margen_p', label: 'Margen', width: 80, align: 'right', value: r => r.margen_p == null ? null : +r.margen_p.toFixed(1), render: r => <Margen p={r.margen_p} min={r.min} /> },
-    { key: 'costo_repo', label: 'Costo próximo lote', width: 120, align: 'right', render: r => r.costo_repo ? fmt(r.costo_repo) : '—' },
+    COL_COSTO_LOTE,
     { key: 'origen_repo', label: 'Según', width: 130 },
+    { key: 'fecha_repo', label: 'Lote del', width: 92, fecha: true },
     { key: 'repo_p', label: 'Margen próximo lote', width: 125, align: 'right', value: r => r.repo_p == null ? null : +r.repo_p.toFixed(1), render: r => <Margen p={r.repo_p} min={r.min} /> },
     { key: 'min', label: 'Mínimo', width: 70, align: 'right', render: r => fD(r.min, 0) + '%' },
     { key: 'precio_min_neto', label: 'Precio mínimo neto', width: 125, align: 'right', render: r => r.precio_min_neto ? fmt(r.precio_min_neto) : '—' },
@@ -608,7 +646,7 @@ function Base({ cfg, porTipo, rango, onProducto, consulta, setConsulta }) {
         </div>
         <div style={{ fontSize: 11, color: SLATE }}>
           {modo === 'vigente'
-            ? <>Precio neto = venta neta ÷ unidades vendidas (con descuentos, sin devoluciones). <b>Precio mínimo</b> = el costo más alto entre el actual y el del próximo lote ÷ (1 − margen mínimo). La lista con IVA debe quedar sobre ese valor más el descuento habitual.</>
+            ? <>Precio neto = venta neta ÷ unidades vendidas (con descuentos, sin devoluciones). <b>Precio mínimo</b> = el costo más alto entre el actual y el del próximo lote ÷ (1 − margen mínimo). La lista con IVA debe quedar sobre ese valor más el descuento habitual. * Lote anterior al costo actual: ya está dentro del PMP y no entra al precio mínimo. <b>Var. precio</b> compara con los 90 días anteriores.</>
             : <>Clic en una fila abre la ficha del producto. La planilla permite ordenar, filtrar por columna y exportar a Excel lo que se está viendo.</>}
         </div>
       </>}
@@ -623,6 +661,7 @@ function Reglas({ cfg, porTipo, control, cu, onGuardado }) {
     margen_min: 100 * num(cfg.margen_min), margen_min_mayorista: cfg.margen_min_mayorista == null ? '' : 100 * num(cfg.margen_min_mayorista),
     dias_ventana: cfg.dias_ventana, venta_min_alerta: num(cfg.venta_min_alerta), ratio_error_dato: num(cfg.ratio_error_dato),
     pct_costo_minimo: 100 * num(cfg.pct_costo_minimo), dev_alta_pct: 100 * num(cfg.dev_alta_pct), dev_min_unid: cfg.dev_min_unid,
+    perdida_min_alerta: num(cfg.perdida_min_alerta ?? 20000),
   }))
   const [guardando, setGuardando] = useState(false)
   const [vig, setVig] = useState(null)
@@ -635,6 +674,7 @@ function Reglas({ cfg, porTipo, control, cu, onGuardado }) {
         margen_min: num(form.margen_min) / 100, margen_min_mayorista: form.margen_min_mayorista === '' ? null : num(form.margen_min_mayorista) / 100,
         dias_ventana: Math.round(num(form.dias_ventana)), venta_min_alerta: num(form.venta_min_alerta), ratio_error_dato: num(form.ratio_error_dato),
         pct_costo_minimo: num(form.pct_costo_minimo) / 100, dev_alta_pct: num(form.dev_alta_pct) / 100, dev_min_unid: Math.round(num(form.dev_min_unid)),
+        perdida_min_alerta: num(form.perdida_min_alerta),
       })
       toast.success('Reglas guardadas: las alertas se recalculan con ellas'); onGuardado()
     } catch (e) { toast.error('No se pudo guardar: ' + e.message) }
@@ -675,17 +715,18 @@ function Reglas({ cfg, porTipo, control, cu, onGuardado }) {
   }, [vig])
   const totalFuentes = fuentes.reduce((a, x) => a + x.venta, 0)
   const puedeCargar = ROLES_CARGA_DETALLE.includes(cu?.rol)
-  const anioCtrl = control.filter(c => c.periodo >= `${hoyCL().getFullYear() - 1}-07`)
+  const anioCtrl = control.filter(c => c.periodo >= `${hoyCL().getFullYear()}-01`)
 
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(460px, 1fr))', gap: 12, alignItems: 'start' }}>
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(640px, 1fr))', gap: 12, alignItems: 'start' }}>
       <Panel titulo="Reglas de las alertas" sub={editable ? `última modificación ${String(cfg.actualizado_at || '').slice(0, 10)}${cfg.actualizado_por ? ' por ' + cfg.actualizado_por : ''}` : 'sólo dirección y la Jefa de Adm. y Finanzas pueden cambiarlas'}
         acciones={editable && <Boton tono="primario" activo onClick={guardar} disabled={guardando}>{guardando ? 'Guardando…' : 'Guardar reglas'}</Boton>}>
         {campo('margen_min', 'Margen mínimo general', '%', 'Bajo este margen se abre la alerta "Margen bajo". Bajo 0 % siempre alerta (decisión de JP: 20 %).')}
         {campo('margen_min_mayorista', 'Margen mínimo mayorista (CD)', '%', 'Vacío = el general.')}
         {campo('dias_ventana', 'Ventana del precio vigente', 'días', 'Precio realizado de los últimos N días.')}
-        {campo('venta_min_alerta', 'Venta mínima para alertar', '$', 'En la ventana. No aplica a "Bajo costo" ni a "Error de dato", que alertan siempre.')}
-        {campo('ratio_error_dato', 'Error de dato: costo sobre el precio', 'veces', 'Si el costo supera N veces el precio, es casi seguro un error de unidad o de costo.')}
+        {campo('venta_min_alerta', 'Venta mínima para alertar', '$', 'En la ventana. No aplica a "Bajo costo" ni a "Error de dato".')}
+        {campo('perdida_min_alerta', 'Bajo costo: pérdida mínima para alertar', '$', 'Pérdida acumulada en la ventana. Evita alertas por una o dos unidades vendidas unos pesos bajo el costo.')}
+        {campo('ratio_error_dato', 'Error de dato: costo sobre el precio', 'veces', 'Si el costo supera N veces el precio, o el costo actual y el del último lote difieren N veces, es casi seguro un error de unidad o de costo.')}
         {campo('pct_costo_minimo', 'Error de dato: costo bajo el precio', '%', 'Si el costo es menos de este % del precio, también.')}
         {campo('dev_alta_pct', 'Devolución alta', '%', 'Parte de las unidades vendidas que se devolvió. La empresa promedia 3,3 %.')}
         {campo('dev_min_unid', 'Devolución alta: mínimo de unidades', 'unid.')}
@@ -770,7 +811,8 @@ function Reglas({ cfg, porTipo, control, cu, onGuardado }) {
         )}
         <div style={{ padding: '8px 12px', fontSize: 11.5, color: SLATE, lineHeight: 1.5 }}>
           Orden de preferencia: PMP de BSALE de la sala (Excel de stock que se carga en Compras) o el último costo real de venta, el más reciente; después el PMP del CD,
-          el promedio de la red, el maestro de Compras y el kardex. Los kits suman el costo de sus componentes. Para refrescar el PMP, cargar el Excel de stock de BSALE en Compras.
+          el promedio de la red, el maestro de Compras y el kardex. Si ninguno tiene costo (productos descontinuados), la última recepción de BSALE y el último inventario.
+          Los kits suman el costo de sus componentes. Para refrescar el PMP, cargar el Excel de stock de BSALE en Compras.
         </div>
       </Panel>
     </div>
@@ -821,10 +863,12 @@ export function RentFicha({ sku, cu, onCambio }) {
       {sinDatos ? <Vacio>Este producto no tiene ventas registradas.</Vacio> : <>
         {v && (
           <KpiStrip>
-            <KpiCelda l="Precio neto" v={fmt(v.precio)} sub={`${fN(v.qty_venta)} unid. vendidas`} color={NAVY} />
+            <KpiCelda l="Precio neto" v={fmt(v.precio)} color={NAVY}
+                      sub={v.var_precio_pct != null && Math.abs(v.var_precio_pct) >= 0.03 ? `${v.var_precio_pct > 0 ? '+' : ''}${fD(100 * v.var_precio_pct, 1)} % contra los 90 días previos (${fmt(v.precio_previo)})` : `${fN(v.qty_venta)} unid. vendidas`} />
             <KpiCelda l="Costo actual" v={v.costo_unit ? fmt(v.costo_unit) : 'sin costo'} sub={DETALLE_COSTO[v.fuente_costo] || ''} color={v.costo_unit ? INK : MORADO_SC} />
             <KpiCelda l="Margen" v={v.margen_pct == null ? '—' : fPct(100 * v.margen_pct)} sub={`mínimo ${fD(min, 0)} %`} color={colorMargen(v.margen_pct == null ? null : 100 * v.margen_pct, min)} destacar />
-            <KpiCelda l="Costo próximo lote" v={v.costo_repo ? fmt(v.costo_repo) : '—'} sub={v.costo_repo ? `${v.origen_repo} · ${v.fecha_repo}` : 'sin costeo ni OC'} />
+            <KpiCelda l={v.costo_repo && !v.repo_vigente ? 'Costo último lote' : 'Costo próximo lote'} v={v.costo_repo ? fmt(v.costo_repo) : '—'}
+                      sub={v.costo_repo ? `${v.origen_repo} · ${v.fecha_repo}${v.repo_vigente ? '' : ' · ya incluido en el costo actual'}` : 'sin costeo ni OC'} />
             <KpiCelda l="Margen próximo lote" v={v.margen_repo_pct == null ? '—' : fPct(100 * v.margen_repo_pct)} color={colorMargen(v.margen_repo_pct == null ? null : 100 * v.margen_repo_pct, min)} />
             <KpiCelda l="Precio mínimo" v={v.precio_min_neto ? fmt(v.precio_min_neto) : '—'} sub={v.precio_min_neto ? `${fmt(Math.round(v.precio_min_neto * IVA))} con IVA` : ''}
                       color={v.precio_min_neto && v.precio < v.precio_min_neto ? ROJO : VERDE} />
@@ -845,8 +889,8 @@ export function RentFicha({ sku, cu, onCambio }) {
                     {!abierta && <Boton tono="primario" onClick={() => setGestion({ tipo: a.tipo, accion: a.accion || '', responsable: a.responsable || '', nota: a.nota || '' })}>Gestionar</Boton>}
                   </div>
                   <div style={{ fontSize: 11.5, color: INK, marginTop: 4, lineHeight: 1.45 }}>
-                    {t.d} <b>Sugerido:</b> {a.segmento === 'segunda' && a.tipo === 'bajo_costo' ? 'revisar el precio de segunda selección o castigar su costo' : t.accion.toLowerCase()}
-                    {['bajo_costo', 'margen_bajo', 'reposicion'].includes(a.tipo) && a.precio_min_neto ? <>: precio neto mínimo <b>{fmt(a.precio_min_neto)}</b> ({fmt(Math.round(a.precio_min_neto * IVA))} con IVA).</> : '.'}
+                    {t.d} <b>Sugerido:</b> {accionSugerida(a)}
+                    {['bajo_costo', 'margen_bajo', 'reposicion'].includes(a.tipo) && a.precio_min_neto ? <>. Con el costo actual, el precio neto mínimo es <b>{fmt(a.precio_min_neto)}</b> ({fmt(Math.round(a.precio_min_neto * IVA))} con IVA).</> : '.'}
                   </div>
                   {(a.accion || a.responsable || a.nota) && !abierta && (
                     <div style={{ fontSize: 11.5, color: SLATE, marginTop: 3 }}>

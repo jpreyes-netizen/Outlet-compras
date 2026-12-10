@@ -30,25 +30,40 @@ export const ORDEN_SEGMENTOS = ['primera', 'kit', 'segunda', 'mayorista', 'servi
 
 export const TIPOS_ALERTA = {
   error_dato:  { l: 'Error de unidad o costo', c: '#8E1B10', corto: 'Error de dato',
-                 d: 'El costo es más de 3 veces el precio, o menos del 5 %. Casi siempre es unidad de venta distinta a la de costo (rollo contra metro, caja contra unidad) o un costo mal cargado.',
+                 d: 'El costo es más de 3 veces el precio o menos del 5 %, o el costo actual y el del último lote difieren más de 3 veces. Casi siempre es unidad de venta distinta a la de costo (rollo contra metro, caja contra unidad) o un costo mal cargado.',
                  accion: 'Corregir el costo o la unidad de venta en BSALE' },
   sin_costo:   { l: 'Vendido sin costo', c: '#5B2C6F', corto: 'Sin costo',
                  d: 'Se vende y no tiene costo en BSALE ni en el maestro: su margen aparece como 100 % y engaña.',
                  accion: 'Cargar el costo en BSALE o en el maestro de Compras' },
   bajo_costo:  { l: 'Se vende bajo el costo', c: '#B42318', corto: 'Bajo costo',
-                 d: 'El precio neto realizado en la ventana no alcanza a cubrir el costo actual: cada venta pierde plata.',
+                 d: 'El precio neto realizado en la ventana no alcanza a cubrir el costo actual: cada venta pierde plata. Alerta desde una pérdida mínima en la ventana.',
                  accion: 'Subir el precio o decidir la liquidación' },
   margen_bajo: { l: 'Margen bajo el mínimo', c: '#C2410C', corto: 'Margen bajo',
                  d: 'Gana plata, pero menos que el margen mínimo de su categoría.',
                  accion: 'Subir el precio o negociar el costo con el proveedor' },
   reposicion:  { l: 'El próximo lote no da margen', c: '#B25E09', corto: 'Reposición',
-                 d: 'Hoy cumple el margen mínimo con el costo actual, pero al precio actual el próximo lote (último costeo o última OC) queda bajo el mínimo.',
+                 d: 'Hoy cumple el margen mínimo con el costo actual, pero al precio actual el próximo lote (un costeo o una OC posterior al costo actual) queda bajo el mínimo.',
                  accion: 'Ajustar el precio antes de vender el próximo lote' },
   devolucion:  { l: 'Devolución alta', c: '#1D4E89', corto: 'Devolución',
                  d: 'Se devuelve una parte alta de lo vendido: la venta y el margen no son lo que parecen.',
                  accion: 'Revisar calidad, proveedor o la forma de venderlo (Postventa)' },
 }
 export const ORDEN_ALERTAS = ['error_dato', 'sin_costo', 'bajo_costo', 'margen_bajo', 'reposicion', 'devolucion']
+/* Dos clases de alerta: las de plata (precio o costo que corregir) y las de datos (sin corregirlas, el margen del producto no se puede leer) */
+export const ALERTAS_DATOS = ['error_dato', 'sin_costo']
+export const esAlertaDatos = a => ALERTAS_DATOS.includes(a.tipo)
+
+/* Qué hacer con una alerta, según el caso.
+   Si el último lote costó menos y con ese costo el producto cumple el mínimo, lo que
+   está mal es el costo actual (PMP viejo o promedio de la red), no el precio. */
+export function accionSugerida(a) {
+  const min = +a.margen_min || 0
+  if (['bajo_costo', 'margen_bajo'].includes(a.tipo) && a.repo_vigente && a.margen_repo_pct != null && +a.margen_repo_pct >= min)
+    return `Revisar el costo en BSALE antes de tocar el precio: el último lote (${a.origen_repo}) costó menos y con ese costo el margen es ${(100 * a.margen_repo_pct).toFixed(1).replace('.', ',')} %`
+  if (a.segmento === 'segunda' && a.tipo === 'bajo_costo') return 'Revisar el precio de segunda selección o castigar su costo'
+  if (a.tipo === 'sin_costo' && a.producto === a.sku) return 'Producto sin ficha en el ERP: revisar que exista en BSALE con nombre, categoría y costo'
+  return TIPOS_ALERTA[a.tipo].accion
+}
 
 export const ESTADOS_RENT = {
   abierta:    { l: 'Sin gestionar', c: '#B42318' },
@@ -71,6 +86,7 @@ export const FUENTES_COSTO = {
 export const DETALLE_COSTO = {
   bsale_detalle: 'Detalle de ventas BSALE', real_ultimo: 'Último costo real BSALE', pmp_sucursal: 'PMP BSALE de la sala',
   pmp_cd: 'PMP BSALE del CD', pmp_red: 'PMP promedio de la red', maestro: 'Maestro de Compras', kardex: 'Kardex PMP', receta_kit: 'Receta del kit',
+  recepcion: 'Última recepción BSALE', inventario: 'Último inventario',
 }
 
 /* ── Períodos ─────────────────────────────────────────────────────── */
@@ -121,6 +137,11 @@ export const limpiarCacheRent = () => cache.clear()
 export const fetchRentResumen = f => conCache('resumen', () => pedir('v_rent_resumen_mes', q => q.order('periodo')), f)
 export const fetchRentControl = f => conCache('control', () => pedir('v_rent_control_mes', q => q.order('periodo')), f)
 export const fetchRentVigente = f => conCache('vigente', () => pedir('v_rent_vigente', q => q.order('neto_venta', { ascending: false })), f)
+/* Fecha del PMP de BSALE cargado en Compras (base del costo actual) */
+export const fetchRentFechaPmp = f => conCache('fechaPmp', async () => {
+  const { data } = await supabase.from('productos_sucursal').select('sync_date').not('sync_date', 'is', null).order('sync_date', { ascending: false }).limit(1)
+  return data?.[0]?.sync_date || null
+}, f)
 export const fetchRentAlertas = f => conCache('alertas', () => pedir('v_rent_alertas', q => q.order('impacto', { ascending: false })), f)
 export async function fetchRentConfig(forzar) {
   return conCache('config', async () => {
