@@ -22,10 +22,11 @@ import { Panel, KpiStrip, KpiCelda, Boton, Enlace, Tag, Aviso, Leyenda, Cargando
          fmt, fN, fD, fCLP, fPct, NAVY, INK, SLATE, BORDE, PAPER, TINTE, ROJO, VERDE, AMBAR } from './invUI'
 import { nombreSuc } from './invData'
 import { tablaExcel } from './invReportes'
+import { RentComposicion } from './InvRentComposicion'
 import {
   SEGMENTOS, ORDEN_SEGMENTOS, TIPOS_ALERTA, ORDEN_ALERTAS, ESTADOS_RENT, ACCIONES_RENT, FUENTES_COSTO, DETALLE_COSTO,
   TRAMOS_MARGEN, rangos, nombrePeriodo, hoyCL, sumar, agrupar, porProducto, derivar, pctMargen, colorMargen, aResumen,
-  esAlertaDatos, accionSugerida, fetchRentFechaPmp, fetchRentCostosInconsistentes,
+  esAlertaDatos, accionSugerida, fetchRentFechaPmp, fetchRentCostosInconsistentes, selComposicion,
   fetchRentResumen, fetchRentControl, fetchRentVigente, fetchRentAlertas, fetchRentConfig, fetchRentBase, fetchRentProducto,
   gestionarAlertaRent, guardarConfigRent, guardarMargenTipo, puedeConfigurarRent, limpiarCacheRent,
 } from './rentData'
@@ -134,6 +135,7 @@ export function InvRentabilidad({ sub = 'resumen', cu, onProducto, ir, version =
   const [datos, setDatos] = useState(null)
   const [err, setErr] = useState('')
   const [consultaBase, setConsultaBase] = useState(null)   // { filtros, titulo, modo }
+  const [detalle, setDetalle] = useState(null)             // composición del margen abierta
   const cargar = useCallback(async forzar => {
     setErr('')
     try {
@@ -154,7 +156,13 @@ export function InvRentabilidad({ sub = 'resumen', cu, onProducto, ir, version =
   if (!datos) return <Cargando>Calculando márgenes…</Cargando>
   const cfg = datos.config.cfg, porTipo = datos.config.porTipo
   if (!cfg) return <ErrorBox>Tu usuario no tiene acceso a la rentabilidad por producto.</ErrorBox>
-  const comun = { cfg, porTipo, rango, onProducto, irBase, ir, cu }
+  /* Detalle de una fila: cómo se compone su margen (ctx: modo, rango y si las salas van sumadas) */
+  const onDetalle = (r, ctx = {}) => {
+    if (!r?.sku) return
+    const canal = r.canal || (r.sucursal_id === 'suc-mp' ? 'mayorista' : 'tiendas')
+    setDetalle(selComposicion(r, { ...ctx, minimo: minDe(cfg, porTipo, r.tipo_producto, canal) }))
+  }
+  const comun = { cfg, porTipo, rango, onProducto, onDetalle, irBase, ir, cu }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -165,12 +173,13 @@ export function InvRentabilidad({ sub = 'resumen', cu, onProducto, ir, version =
       {sub === 'alertas' && <Alertas {...comun} alertas={datos.alertas} />}
       {sub === 'base' && <Base {...comun} consulta={consultaBase} setConsulta={setConsultaBase} />}
       {sub === 'reglas' && <Reglas {...comun} control={datos.control} onGuardado={() => { limpiarCacheRent(); cargar(true) }} />}
+      <RentComposicion sel={detalle} onCerrar={() => setDetalle(null)} onFicha={s => { setDetalle(null); onProducto(s) }} />
     </div>
   )
 }
 
 /* ════════════ RESUMEN ════════════ */
-function Resumen({ datos, cfg, rango, onProducto, irBase, ir, cu, setPeriodo }) {
+function Resumen({ datos, cfg, rango, onDetalle, irBase, ir, cu, setPeriodo }) {
   const minG = 100 * num(cfg.margen_min)
   const anio = hoyCL().getFullYear()
   const enRango = r => r.periodo >= rango.desde && r.periodo <= rango.hasta
@@ -294,7 +303,7 @@ function Resumen({ datos, cfg, rango, onProducto, irBase, ir, cu, setPeriodo }) 
         </div>
       </div>
 
-      <Panel titulo="Lo primero que hay que corregir" sub="precio o costo: alertas sin cerrar, por plata en juego en los últimos 90 días · clic para abrir la ficha y gestionarla" sinPadding
+      <Panel titulo="Lo primero que hay que corregir" sub="precio o costo: alertas sin cerrar, por plata en juego en los últimos 90 días · clic para ver cómo se compone el margen" sinPadding
         acciones={<Enlace onClick={() => ir('rent', 'alertas')}>Ver todas ({fN(pend.length)}) ›</Enlace>}>
         {pendDatos.length > 0 && (
           <div style={{ padding: '7px 12px', fontSize: 12, color: INK, borderBottom: `1px solid ${BORDE}`, background: PAPER }}>
@@ -308,7 +317,7 @@ function Resumen({ datos, cfg, rango, onProducto, irBase, ir, cu, setPeriodo }) 
               <thead><tr>{['Alerta', 'Producto', 'Canal', 'Precio neto', 'Costo', 'Margen', 'Precio mínimo', 'En juego', 'Qué hacer', 'Estado'].map((h, i) =>
                 <th key={h} style={th(i >= 3 && i <= 7 ? 'right' : 'left')}>{h}</th>)}</tr></thead>
               <tbody>{top.map(a => (
-                <tr key={`${a.sku}|${a.canal}|${a.tipo}`} className="inv-fila" onClick={() => onProducto(a.sku)} style={{ borderBottom: `1px solid ${BORDE}`, cursor: 'pointer' }}>
+                <tr key={`${a.sku}|${a.canal}|${a.tipo}`} className="inv-fila" onClick={() => onDetalle(a, { modo: 'vigente' })} style={{ borderBottom: `1px solid ${BORDE}`, cursor: 'pointer' }}>
                   <td style={td()}><Tag texto={TIPOS_ALERTA[a.tipo].corto} color={TIPOS_ALERTA[a.tipo].c} /></td>
                   <td style={{ ...td(), whiteSpace: 'normal', minWidth: 220 }}><b>{a.producto}</b> <span style={{ color: SLATE }}>· {a.sku}</span></td>
                   <td style={td()}>{a.canal === 'mayorista' ? 'Mayorista' : 'Salas'}</td>
@@ -493,7 +502,7 @@ const ETIQ_FILTRO = {
   tramo: { l: 'Margen', v: k => TRAMOS_MARGEN.find(t => t.k === k)?.l || k }, canal: { l: 'Canal', v: k => k === 'mayorista' ? 'Mayorista CD' : 'Salas' },
   alerta: { l: 'Alerta', v: k => TIPOS_ALERTA[k]?.l || k }, q: { l: 'Búsqueda', v: x => `"${x}"` },
 }
-function Base({ cfg, porTipo, rango, onProducto, consulta, setConsulta }) {
+function Base({ cfg, porTipo, rango, onDetalle, consulta, setConsulta }) {
   const modo = consulta?.modo || 'realizado'
   const filtros = useMemo(() => consulta?.filtros || {}, [consulta])
   const setFiltros = fs => setConsulta(c => ({ ...(c || {}), modo, filtros: fs, titulo: c?.titulo }))
@@ -641,13 +650,13 @@ function Base({ cfg, porTipo, rango, onProducto, consulta, setConsulta }) {
           <DataGrid key={modo + (agrupado ? 'g' : '')} title={modo === 'vigente' ? `Precio vigente contra costo · últimos ${cfg.dias_ventana} días · ${fN(visibles.length)} filas` : `Margen realizado · ${rango.l} · ${fN(visibles.length)} filas`}
             exportName={modo === 'vigente' ? 'rentabilidad_precio_vigente' : 'rentabilidad_margen_realizado'}
             columns={modo === 'vigente' ? colsVigente : colsRealizado} rows={visibles}
-            getRowId={r => `${r.sku}|${r.sucursal_id}|${r.canal}`} onRowClick={r => r.sku && onProducto(r.sku)}
+            getRowId={r => `${r.sku}|${r.sucursal_id}|${r.canal}`} onRowClick={r => onDetalle(r, { modo, rango, agrupado })}
             emptyText={pastillas.length ? 'Ninguna fila cumple estos filtros.' : 'Sin datos'} />
         </div>
         <div style={{ fontSize: 11, color: SLATE }}>
           {modo === 'vigente'
             ? <>Precio neto = venta neta ÷ unidades vendidas (con descuentos, sin devoluciones). <b>Precio mínimo</b> = el costo más alto entre el actual y el del próximo lote ÷ (1 − margen mínimo). La lista con IVA debe quedar sobre ese valor más el descuento habitual. * Lote anterior al costo actual: ya está dentro del PMP y no entra al precio mínimo. <b>Var. precio</b> compara con los 90 días anteriores.</>
-            : <>Clic en una fila abre la ficha del producto. La planilla permite ordenar, filtrar por columna y exportar a Excel lo que se está viendo.</>}
+            : <>Clic en una fila abre la composición de su margen: precio, descuento, costo y cada boleta o factura. La planilla permite ordenar, filtrar por columna y exportar a Excel lo que se está viendo.</>}
         </div>
       </>}
     </>
@@ -655,7 +664,7 @@ function Base({ cfg, porTipo, rango, onProducto, consulta, setConsulta }) {
 }
 
 /* ════════════ REGLAS Y DATOS ════════════ */
-function Reglas({ cfg, porTipo, control, cu, onGuardado, onProducto }) {
+function Reglas({ cfg, porTipo, control, cu, onGuardado, onDetalle }) {
   const editable = puedeConfigurarRent(cu)
   const [form, setForm] = useState(() => ({
     margen_min: 100 * num(cfg.margen_min), margen_min_mayorista: cfg.margen_min_mayorista == null ? '' : 100 * num(cfg.margen_min_mayorista),
@@ -799,7 +808,7 @@ function Reglas({ cfg, porTipo, control, cu, onGuardado, onProducto }) {
 
       <div style={{ gridColumn: '1 / -1' }}>
         <Panel titulo="Costos que no calzan entre fuentes" sinPadding
-          sub={incons ? `${incons.length} producto${incons.length === 1 ? '' : 's'} con fuentes de costo a más de ${fD(num(cfg.ratio_error_dato), 0)} veces entre sí · clic para abrir la ficha` : 'comparando fuentes…'}
+          sub={incons ? `${incons.length} producto${incons.length === 1 ? '' : 's'} con fuentes de costo a más de ${fD(num(cfg.ratio_error_dato), 0)} veces entre sí · clic para ver la composición del margen` : 'comparando fuentes…'}
           acciones={incons?.length > 0 && <Ex onExcel={() => tablaExcel(incons, [
             { k: 'sku', l: 'SKU' }, { k: 'producto', l: 'Producto' }, { k: 'tipo_producto', l: 'Categoría' }, { k: 'veces', l: 'Veces de diferencia', num: true },
             { k: 'fuente_fuera', l: 'Fuente que se sale' }, { k: 'costo_fuera', l: 'Su costo', num: true }, { k: 'costo_mediana', l: 'Costo de referencia', num: true },
@@ -811,7 +820,7 @@ function Reglas({ cfg, porTipo, control, cu, onGuardado, onProducto }) {
                 <thead><tr>{['Producto', 'Venta 90 días', 'Fuente que se sale', 'Su costo', 'Referencia', 'Diferencia', 'Causa probable', 'Todas las fuentes'].map((h, i) =>
                   <th key={h} style={{ ...th(i >= 1 && i <= 5 && i !== 2 ? 'right' : 'left'), position: 'sticky', top: 0 }}>{h}</th>)}</tr></thead>
                 <tbody>{incons.map(r => (
-                  <tr key={r.sku} className="inv-fila" onClick={() => onProducto(r.sku)} style={{ borderBottom: `1px solid ${BORDE}`, cursor: 'pointer' }}>
+                  <tr key={r.sku} className="inv-fila" onClick={() => onDetalle(r, { modo: 'vigente' })} style={{ borderBottom: `1px solid ${BORDE}`, cursor: 'pointer' }}>
                     <td style={{ ...td(), whiteSpace: 'normal', minWidth: 220 }}><b>{r.producto}</b> <span style={{ color: SLATE }}>· {r.sku}</span></td>
                     <td style={td('right')}>{num(r.neto_venta) ? fmt(r.neto_venta) : '—'}</td>
                     <td style={td()}>{r.fuente_fuera}</td>
@@ -861,6 +870,7 @@ export function RentFicha({ sku, cu, onCambio }) {
   const [d, setD] = useState(null), [err, setErr] = useState('')
   const [canal, setCanal] = useState('tiendas')
   const [gestion, setGestion] = useState(null), [guardando, setGuardando] = useState(false)
+  const [detalle, setDetalle] = useState(null)
   const cargar = useCallback(() => fetchRentProducto(sku).then(x => {
     setD(x)
     if (!x.vigente.some(v => v.canal === 'tiendas') && x.vigente.some(v => v.canal === 'mayorista')) setCanal('mayorista')
@@ -895,8 +905,9 @@ export function RentFicha({ sku, cu, onCambio }) {
 
   return (
     <Panel titulo="Rentabilidad" sub={v ? `últimos 90 días · ${canal === 'mayorista' ? 'mayorista CD' : 'salas'} · costo ${DETALLE_COSTO[v.fuente_costo] ? DETALLE_COSTO[v.fuente_costo].toLowerCase() : 'sin costo'}${v.fecha_costo ? ' al ' + v.fecha_costo : ''}` : 'sin venta en los últimos 90 días'}
-      acciones={vista.canales.length > 1 && <span style={{ display: 'inline-flex', gap: 5 }}>
-        {vista.canales.map(c => <Boton key={c} tono="primario" activo={canal === c} onClick={() => setCanal(c)}>{c === 'mayorista' ? 'Mayorista CD' : 'Salas'}</Boton>)}</span>}>
+      acciones={<span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
+        {!sinDatos && <Enlace onClick={() => setDetalle(selComposicion({ sku, canal }, { modo: 'vigente', dias: 365, minimo: min }))}>Cómo se compone el margen ›</Enlace>}
+        {vista.canales.length > 1 && vista.canales.map(c => <Boton key={c} tono="primario" activo={canal === c} onClick={() => setCanal(c)}>{c === 'mayorista' ? 'Mayorista CD' : 'Salas'}</Boton>)}</span>}>
       {sinDatos ? <Vacio>Este producto no tiene ventas registradas.</Vacio> : <>
         {v && (
           <KpiStrip>
@@ -999,6 +1010,7 @@ export function RentFicha({ sku, cu, onCambio }) {
           </details>
         )}
       </>}
+      <RentComposicion sel={detalle} onCerrar={() => setDetalle(null)} />
     </Panel>
   )
 }

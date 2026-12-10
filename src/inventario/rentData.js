@@ -11,6 +11,7 @@
    ════════════════════════════════════════════════════════════════════ */
 
 import { supabase } from '../supabase'
+import { nombreSuc } from './invData'
 
 /* Roles globales que ven rentabilidad y los que además cambian las reglas */
 export const ROLES_RENT = ['admin', 'admin_sistema', 'dir_general', 'dir_negocios', 'jefe_admin_finanzas', 'analista']
@@ -173,6 +174,35 @@ export async function fetchRentProducto(sku) {
   ])
   for (const r of [mes, vig, ale]) if (r.error) throw new Error(r.error.message)
   return { mes: mes.data || [], vigente: vig.data || [], alertas: ale.data || [], log: log.data || [] }
+}
+
+/* ── Composición del margen de una fila (detalle al pinchar) ──────── */
+const isoDia = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+export const finDeMes = p => { const [a, m] = p.split('-').map(Number); return isoDia(new Date(a, m, 0)) }
+export const diasAtras = n => { const d = hoyCL(); d.setDate(d.getDate() - n); return isoDia(d) }
+
+/* Qué se pide al abrir el detalle: SKU, período en fechas, sala o canal y el texto del encabezado.
+   modo 'realizado': la fila de la planilla (sala o salas sumadas) en el rango elegido;
+   modo 'vigente': la ventana de las alertas (últimos N días) del canal de la fila. */
+export function selComposicion(r, { modo = 'vigente', rango, agrupado, dias = 90, minimo } = {}) {
+  const canalFila = r.canal || (r.sucursal_id === 'suc-mp' ? 'mayorista' : 'tiendas')
+  const base = { sku: r.sku, producto: r.producto, minimo }
+  if (modo === 'realizado' && rango) {
+    const sala = agrupado || !r.sucursal_id || r.sucursal_id === 'salas' ? null : r.sucursal_id
+    const per = rango.desde === rango.hasta ? nombrePeriodo(rango.desde) : `${nombrePeriodo(rango.desde)} a ${nombrePeriodo(rango.hasta)}`
+    return { ...base, desde: `${rango.desde}-01`, hasta: finDeMes(rango.hasta), sucursal: sala, canal: sala ? null : canalFila,
+             etiqueta: `${per} · ${sala ? nombreSuc(sala) : canalFila === 'mayorista' ? 'mayorista CD' : 'salas sumadas'}` }
+  }
+  return { ...base, desde: diasAtras(dias), hasta: diasAtras(0), sucursal: null, canal: canalFila,
+           etiqueta: `últimos ${dias} días · ${canalFila === 'mayorista' ? 'mayorista CD' : 'salas'}` }
+}
+
+export async function fetchRentComposicion(sel) {
+  const { data, error } = await supabase.rpc('fn_rent_composicion', {
+    p_sku: sel.sku, p_desde: sel.desde, p_hasta: sel.hasta, p_sucursal: sel.sucursal || null, p_canal: sel.canal || null,
+  })
+  if (error) throw new Error(error.message)
+  return data
 }
 
 /* ── Escrituras (todas por funciones con permiso en la base) ──────── */
