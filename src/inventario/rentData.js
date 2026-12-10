@@ -137,6 +137,8 @@ export const limpiarCacheRent = () => cache.clear()
 export const fetchRentResumen = f => conCache('resumen', () => pedir('v_rent_resumen_mes', q => q.order('periodo')), f)
 export const fetchRentControl = f => conCache('control', () => pedir('v_rent_control_mes', q => q.order('periodo')), f)
 export const fetchRentVigente = f => conCache('vigente', () => pedir('v_rent_vigente', q => q.order('neto_venta', { ascending: false })), f)
+/* Productos cuyas fuentes de costo difieren más de N veces entre sí */
+export const fetchRentCostosInconsistentes = f => conCache('inconsistentes', () => pedir('v_rent_costo_inconsistente', q => q.order('neto_venta', { ascending: false })), f)
 /* Fecha del PMP de BSALE cargado en Compras (base del costo actual) */
 export const fetchRentFechaPmp = f => conCache('fechaPmp', async () => {
   const { data } = await supabase.from('productos_sucursal').select('sync_date').not('sync_date', 'is', null).order('sync_date', { ascending: false }).limit(1)

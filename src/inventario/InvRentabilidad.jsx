@@ -25,7 +25,7 @@ import { tablaExcel } from './invReportes'
 import {
   SEGMENTOS, ORDEN_SEGMENTOS, TIPOS_ALERTA, ORDEN_ALERTAS, ESTADOS_RENT, ACCIONES_RENT, FUENTES_COSTO, DETALLE_COSTO,
   TRAMOS_MARGEN, rangos, nombrePeriodo, hoyCL, sumar, agrupar, porProducto, derivar, pctMargen, colorMargen, aResumen,
-  esAlertaDatos, accionSugerida, fetchRentFechaPmp,
+  esAlertaDatos, accionSugerida, fetchRentFechaPmp, fetchRentCostosInconsistentes,
   fetchRentResumen, fetchRentControl, fetchRentVigente, fetchRentAlertas, fetchRentConfig, fetchRentBase, fetchRentProducto,
   gestionarAlertaRent, guardarConfigRent, guardarMargenTipo, puedeConfigurarRent, limpiarCacheRent,
 } from './rentData'
@@ -655,7 +655,7 @@ function Base({ cfg, porTipo, rango, onProducto, consulta, setConsulta }) {
 }
 
 /* ════════════ REGLAS Y DATOS ════════════ */
-function Reglas({ cfg, porTipo, control, cu, onGuardado }) {
+function Reglas({ cfg, porTipo, control, cu, onGuardado, onProducto }) {
   const editable = puedeConfigurarRent(cu)
   const [form, setForm] = useState(() => ({
     margen_min: 100 * num(cfg.margen_min), margen_min_mayorista: cfg.margen_min_mayorista == null ? '' : 100 * num(cfg.margen_min_mayorista),
@@ -667,6 +667,8 @@ function Reglas({ cfg, porTipo, control, cu, onGuardado }) {
   const [vig, setVig] = useState(null)
   const [nuevoTipo, setNuevoTipo] = useState({ tipo: '', margen: '' })
   useEffect(() => { let vivo = true; fetchRentVigente().then(v => { if (vivo) setVig(v) }).catch(() => { if (vivo) setVig([]) }); return () => { vivo = false } }, [])
+  const [incons, setIncons] = useState(null)
+  useEffect(() => { let vivo = true; fetchRentCostosInconsistentes().then(v => { if (vivo) setIncons(v) }).catch(() => { if (vivo) setIncons([]) }); return () => { vivo = false } }, [])
   const guardar = async () => {
     setGuardando(true)
     try {
@@ -794,6 +796,41 @@ function Reglas({ cfg, porTipo, control, cu, onGuardado }) {
           costo en el EERR = el que usa la contabilidad. ⚠ = el costo aplicado no calza con el del reporte (SKU del reporte que no aparecen en la venta del ERP).
         </div>
       </Panel>
+
+      <div style={{ gridColumn: '1 / -1' }}>
+        <Panel titulo="Costos que no calzan entre fuentes" sinPadding
+          sub={incons ? `${incons.length} producto${incons.length === 1 ? '' : 's'} con fuentes de costo a más de ${fD(num(cfg.ratio_error_dato), 0)} veces entre sí · clic para abrir la ficha` : 'comparando fuentes…'}
+          acciones={incons?.length > 0 && <Ex onExcel={() => tablaExcel(incons, [
+            { k: 'sku', l: 'SKU' }, { k: 'producto', l: 'Producto' }, { k: 'tipo_producto', l: 'Categoría' }, { k: 'veces', l: 'Veces de diferencia', num: true },
+            { k: 'fuente_fuera', l: 'Fuente que se sale' }, { k: 'costo_fuera', l: 'Su costo', num: true }, { k: 'costo_mediana', l: 'Costo de referencia', num: true },
+            { k: 'causa_probable', l: 'Causa probable' }, { k: 'costo_usado', l: 'Costo que usa Rentabilidad', num: true }, { k: 'neto_venta', l: 'Venta 90 días', num: true }, { k: 'detalle', l: 'Todas las fuentes' },
+          ], 'rentabilidad_costos_inconsistentes')} />}>
+          {!incons ? <Cargando /> : incons.length === 0 ? <Vacio>Todas las fuentes de costo calzan.</Vacio> : (
+            <div style={{ overflowX: 'auto', maxHeight: 420, overflowY: 'auto' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                <thead><tr>{['Producto', 'Venta 90 días', 'Fuente que se sale', 'Su costo', 'Referencia', 'Diferencia', 'Causa probable', 'Todas las fuentes'].map((h, i) =>
+                  <th key={h} style={{ ...th(i >= 1 && i <= 5 && i !== 2 ? 'right' : 'left'), position: 'sticky', top: 0 }}>{h}</th>)}</tr></thead>
+                <tbody>{incons.map(r => (
+                  <tr key={r.sku} className="inv-fila" onClick={() => onProducto(r.sku)} style={{ borderBottom: `1px solid ${BORDE}`, cursor: 'pointer' }}>
+                    <td style={{ ...td(), whiteSpace: 'normal', minWidth: 220 }}><b>{r.producto}</b> <span style={{ color: SLATE }}>· {r.sku}</span></td>
+                    <td style={td('right')}>{num(r.neto_venta) ? fmt(r.neto_venta) : '—'}</td>
+                    <td style={td()}>{r.fuente_fuera}</td>
+                    <td style={{ ...td('right'), fontWeight: 700, color: ROJO }}>{fmt(r.costo_fuera)}</td>
+                    <td style={td('right')}>{fmt(r.costo_mediana)}</td>
+                    <td style={td('right')}>{fD(num(r.veces), 1)} veces</td>
+                    <td style={td()}><Tag texto={r.causa_probable} color={/cero|ecimal|dólares/.test(r.causa_probable) ? ROJO : AMBAR} /></td>
+                    <td style={{ ...td(), whiteSpace: 'normal', minWidth: 380, fontSize: 11, color: SLATE }}>{r.detalle}</td>
+                  </tr>))}</tbody>
+              </table>
+            </div>
+          )}
+          <div style={{ padding: '8px 12px', fontSize: 11.5, color: SLATE, lineHeight: 1.5 }}>
+            Compara el PMP de BSALE de cada sala, el maestro de Compras, la última recepción con documento, el último inventario y el último costeo u OC.
+            <b style={{ color: INK }}> Referencia</b> = la mediana de esas fuentes. La causa "decimal" o "cero" aparece cuando multiplicar o dividir por 10, 100 o 1000 deja el costo en la referencia.
+            El costo se corrige en su origen: BSALE (PMP), el maestro de Compras o el costeo de la OC.
+          </div>
+        </Panel>
+      </div>
 
       <Panel titulo="De dónde sale el costo actual" sub={`productos vendidos en los últimos ${cfg.dias_ventana} días`} sinPadding>
         {!vig ? <Cargando /> : (
