@@ -28,6 +28,8 @@ const th = (al = 'left') => ({ padding: '6px 8px', textAlign: al, fontSize: 9.5,
 const td = (al = 'left') => ({ padding: '5px 8px', textAlign: al, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' })
 const fFecha = f => { if (!f) return '—'; const [a, m, d] = String(f).slice(0, 10).split('-'); return `${d}-${m}-${a.slice(2)}` }
 const pct = (a, b) => (num(b) ? (100 * num(a)) / num(b) : null)
+const plural = (n, uno, varios) => `${fN(n)} ${Math.round(num(n)) === 1 ? uno : varios}`
+const nombreFuente = f => DETALLE_COSTO[f] || f
 
 /* Nombre de cada fuente de costo (fn_rent_composicion → fuentes) */
 const FUENTE = {
@@ -90,7 +92,9 @@ export function diagnosticoComposicion(a) {
   if (p.venta_libre && p.clase === 'servicio') {
     out.push({ c: SLATE, t: `Cobro de despacho escrito como texto libre en BSALE ("${p.nombre_bsale || p.producto}"): es un servicio y no lleva costo de producto.` })
   } else if (p.venta_libre) {
-    out.push({ c: MORADO, t: `Se vendió escribiendo "${p.nombre_bsale || p.producto}" como texto libre en BSALE, en vez de elegir el producto del catálogo. Por eso no tiene categoría ni costo, y no descontó el stock del producto real. Hay que vender con el SKU del producto.` })
+    const web = a.lineas.length > 0 && a.lineas.every(l => /web/i.test(l.vendedor || ''))
+    out.push({ c: MORADO, t: `Se vendió escribiendo "${p.nombre_bsale || p.producto}" como texto libre en BSALE, en vez de elegir un producto del catálogo. Por eso no tiene categoría ni costo. Si es un producto, no descontó su stock: hay que venderlo con su SKU.` })
+    if (web) out.push({ c: SLATE, t: 'Viene de la tienda web (vendedor "Página web"): si es un cobro de despacho, es un servicio y no lleva costo.' })
   } else if (p.en_maestro === false) {
     out.push({ c: MORADO, t: `Este código no está en el maestro del ERP${p.nombre_bsale ? `: en BSALE es "${p.nombre_bsale}"` : ''}. Por eso no tiene categoría ni costo. Hay que crearlo en Compras o, si es un producto que ya existe, venderlo con su SKU.` })
   }
@@ -109,7 +113,7 @@ export function diagnosticoComposicion(a) {
     out.push({ c: ROJO, t: 'El costo es más de 3 veces el precio: lo más probable es que se venda en otra unidad que la del costo (por ejemplo, por metro con el costo por rollo).' })
   }
   if (num(r.venta_estimada) > 0) {
-    const fs = a.fuentesDet.map(f => (DETALLE_COSTO[f] || f).toLowerCase()).join(', ')
+    const fs = a.fuentesDet.map(nombreFuente).join(', ')
     out.push({ c: AMBAR, t: `El costo de ${fD(pct(r.venta_estimada, Math.max(num(r.venta), 1)), 0)} % de la venta es estimado: esos meses aún no tienen el Detalle de ventas de BSALE cargado y se usa el costo actual${fs ? ` (${fs})` : ''}.` })
   } else if (num(r.venta_real) > 0) {
     out.push({ c: VERDE, t: 'El costo es el real con que BSALE registró la venta (Detalle de ventas cargado).' })
@@ -207,7 +211,7 @@ function Cascada({ a }) {
   filas.push({ l: 'IVA', v: -(u.cobrado - u.neto), d: '19 %' })
   filas.push({ l: 'Precio neto', v: u.neto, sub: true })
   if (costoU != null) {
-    filas.push({ l: 'Costo unitario', v: -costoU, d: a.fuentesDet.map(f => DETALLE_COSTO[f] || f).join(', ') || 'costo aplicado' })
+    filas.push({ l: 'Costo unitario', v: -costoU, d: a.fuentesDet.map(nombreFuente).join(', ') || 'costo aplicado' })
     const m = u.neto - costoU
     filas.push({ l: 'Margen por unidad', v: m, sub: true, final: true, d: u.neto ? `${fD(pct(m, u.neto), 1)} % del precio neto` : '' })
   } else {
@@ -216,7 +220,7 @@ function Cascada({ a }) {
   const escala = Math.max(...filas.map(f => Math.abs(num(f.v))), 1)
   return (
     <Panel titulo="Cómo se forma el margen de una unidad"
-           sub={`promedio de ${fN(u.q)} unidades vendidas en el período${u.sinDetalle ? ' · sin el detalle por documento todavía' : ''}`}>
+           sub={`promedio de ${plural(u.q, 'unidad vendida', 'unidades vendidas')} en el período${u.sinDetalle ? ' · sin el detalle por documento todavía' : ''}`}>
       <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
         <tbody>{filas.map((f, i) => {
           const neg = num(f.v) < 0
@@ -227,7 +231,7 @@ function Cascada({ a }) {
               <td style={{ ...td('right'), width: 120, fontWeight: f.sub ? 800 : 600, color }}>{f.v == null ? '—' : (neg ? '−' : '') + fmt(Math.abs(f.v))}</td>
               <td style={{ ...td(), width: '40%' }}>
                 {f.v != null && <div style={{ height: 10, borderRadius: 3, background: BORDE, overflow: 'hidden' }}>
-                  <div style={{ width: `${(100 * Math.abs(num(f.v))) / escala}%`, height: '100%', background: f.ref ? '#C7CBD3' : neg ? (f.mal ? ROJO : '#9AA3B2') : color, opacity: f.ref ? 0.8 : 1 }} />
+                  <div style={{ width: `${(100 * Math.abs(num(f.v))) / escala}%`, height: '100%', background: f.ref ? '#C7CBD3' : f.final ? color : neg ? (f.mal ? ROJO : '#9AA3B2') : color, opacity: f.ref ? 0.8 : 1 }} />
                 </div>}
               </td>
               <td style={{ ...td(), color: SLATE, fontSize: 11.5, whiteSpace: 'normal' }}>{f.d}</td>
@@ -260,7 +264,7 @@ function Documentos({ a, sel }) {
   ]
   return (
     <Panel titulo="Boletas, facturas y notas de crédito" sinPadding
-           sub={`${fN(a.t.documentos)} documentos de venta · ${fN(total)} líneas${total > filas.length ? ` (se muestran las ${fN(filas.length)} más recientes)` : ''}`}
+           sub={`${plural(a.t.documentos, 'documento de venta', 'documentos de venta')} · ${plural(total, 'línea', 'líneas')}${total > filas.length ? ` (se muestran las ${fN(filas.length)} más recientes)` : ''}`}
            acciones={<Ex onExcel={() => tablaExcel(filas, cols, `composicion_${sel.sku}`)} />}>
       <div style={{ overflowX: 'auto', maxHeight: 440, overflowY: 'auto' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.8 }}>
@@ -332,7 +336,7 @@ function Fuentes({ a, sel }) {
   const ref = a.costoU
   return (
     <Panel titulo="De dónde sale el costo" sinPadding
-           sub={a.costoU != null ? `Costo aplicado en el período: ${fmt(a.costoU)} por unidad · ${a.fuentesDet.map(f => DETALLE_COSTO[f] || f).join(', ') || '—'}` : 'Sin costo aplicado en el período'}>
+           sub={a.costoU != null ? `Costo aplicado en el período: ${fmt(a.costoU)} por unidad · ${a.fuentesDet.map(nombreFuente).join(', ') || '—'}` : 'Sin costo aplicado en el período'}>
       {!a.fuentes.length ? <Vacio>Este producto no tiene costo en ninguna fuente del ERP.</Vacio> : (
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
           <thead><tr>{['Fuente', 'Costo', 'Fecha', 'Contra el aplicado', ''].map((h, i) => <th key={i} style={th(i === 1 || i === 3 ? 'right' : 'left')}>{h}</th>)}</tr></thead>
