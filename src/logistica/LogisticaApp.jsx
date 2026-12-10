@@ -119,6 +119,8 @@ import InvAjusteRespaldo from './InvAjusteRespaldo.jsx'
 import InvCorregirFecha, { leerMetaBD, hoyCL, fmtFechaCL, AVISO_FECHA_EXCEL } from './InvCorregirFecha.jsx'
 import InvAnular, { anularInventario, restaurarInventario, esAdminLog, tieneRespaldoBsale } from './InvAnular.jsx'
 import InvDocumentos, { subirDocumento } from './InvDocumentos.jsx'
+import { siguienteFolioInv, clasesABCBodega, metodoConteo, parseChecklistDef, checklistDelInventario, conDefinicion, ordenBloqueo, CLAVE_CHECKLIST_PRE } from './invTomaNativa.js'
+import { traerTodas } from '../paginar'
 import VincularOCPanel from './VincularRecepcionOC.jsx'
 // ── Librerías pesadas — lazy load bajo demanda ────────────────────────────
 // jsPDF (~500KB) + autotable (~100KB) + XLSX (~800KB) = ~1.4MB que NO se cargan
@@ -4229,9 +4231,11 @@ function VistaContadorPIN({acceso, inv: invInit, onSalir}) {
 
   const loadDetalles = async () => {
     setLoadDet(true)
-    const {data} = await supabase.from('log_inv_detalles')
-      .select('*').eq('inventario_id',inv.id).order('sku')
-    if (data) setDetalles(data)
+    // Por páginas: un general supera las 1.000 filas que entrega la API
+    try {
+      setDetalles(await traerTodas(() => supabase.from('log_inv_detalles')
+        .select('*').eq('inventario_id',inv.id), ['sku','id']))
+    } catch(e) { setMsg(`❌ ${e.message}`) }
     setLoadDet(false)
   }
   useEffect(()=>{ loadDetalles() },[inv.id])
@@ -4324,10 +4328,9 @@ function VistaContadorPIN({acceso, inv: invInit, onSalir}) {
           fecha_ultimo_conteo:  ts,
         })
       }
-      // Recargar detalles
-      const {data:fresh} = await supabase.from('log_inv_detalles')
-        .select('*').eq('inventario_id',inv.id).order('producto')
-      if (fresh) setDetalles(fresh)
+      // Recargar detalles (por páginas)
+      setDetalles(await traerTodas(() => supabase.from('log_inv_detalles')
+        .select('*').eq('inventario_id',inv.id), ['producto','id']))
       setShowHallazgo(false); setBusqHallazgo(''); setResBusq([]); setHallazgoCant('')
       setMsg('✅ SKU '+prod.sku+' agregado al conteo')
     } catch(e){ setMsg('❌ '+e.message) }
@@ -23244,15 +23247,17 @@ const verificarBloqueoInventario = async (sucursal_codigo, skus=[], categorias=[
     // Buscar inventarios EN_CONTEO o PRE_INVENTARIO en esa sucursal
     // Solo EN_CONTEO bloquea: durante PRE_INVENTARIO la foto aún no se toma
     // y recibir mercadería no corrompe ningún conteo.
+    // Todos los inventarios en conteo de la bodega, el general primero.
+    // Antes se tomaban 3 sin orden: con más documentos abiertos el general
+    // podía quedar fuera y no bloquear (10-12-2026).
     const {data:invs} = await supabase
       .from('log_inv_cabeceras')
       .select('id,tipo_inventario,categorias_asignadas,categoria_asignada')
       .eq('sucursal_codigo', sucursal_codigo)
       .eq('estado','EN_CONTEO')
-      .limit(3)
     if (!invs || invs.length === 0) return {bloqueado:false}
 
-    for (const inv of invs) {
+    for (const inv of ordenBloqueo(invs)) {
       // GENERAL → bloquea todo movimiento en la sucursal
       if (inv.tipo_inventario === 'GENERAL') {
         return {
@@ -27845,15 +27850,17 @@ const INV_TIPOS = {
   GENERAL: {l:'General', ic:'🏭', desc:'Wall-to-Wall — cubre todo el catálogo'},
 }
 
+// Checklist base. El oficial lo carga Operaciones en config_sistema (clave
+// log_inv_checklist_pre, JSON [{k,l,grupo,parte}]); este rige mientras no esté.
 const PRE_CHECKLIST = [
-  {k:'orden_fisico',      l:'Orden fisico de la bodega verificado'},
-  {k:'limpieza_pasillos', l:'Pasillos despejados y limpios'},
-  {k:'sistema_al_dia',    l:'Stock en sistema actualizado (BSALE sync reciente)'},
-  {k:'personal_asignado', l:'Personal de conteo asignado e informado del procedimiento'},
-  {k:'materiales',        l:'Planillas, lapices o dispositivos listos'},
-  {k:'folio_guias',       l:'Registrado ultimo folio Guia de Despacho emitida antes del corte'},
-  {k:'folio_facturas',    l:'Registrado ultimo folio Factura/Boleta emitida antes del corte'},
-  {k:'recepciones_pend',  l:'Revisadas recepciones pendientes de ingreso al sistema'},
+  {k:'sistema_al_dia',    l:'Stock en sistema actualizado (BSALE sync reciente)',              grupo:'Sistema', parte:'A'},
+  {k:'folio_guias',       l:'Registrado ultimo folio Guia de Despacho emitida antes del corte', grupo:'Sistema', parte:'A'},
+  {k:'folio_facturas',    l:'Registrado ultimo folio Factura/Boleta emitida antes del corte',   grupo:'Sistema', parte:'A'},
+  {k:'recepciones_pend',  l:'Revisadas recepciones pendientes de ingreso al sistema',           grupo:'Sistema', parte:'A'},
+  {k:'personal_asignado', l:'Personal de conteo asignado e informado del procedimiento',        grupo:'Equipo'},
+  {k:'materiales',        l:'Planillas, lapices o dispositivos listos',                         grupo:'Equipo'},
+  {k:'orden_fisico',      l:'Orden fisico de la bodega verificado',                             grupo:'Condición física'},
+  {k:'limpieza_pasillos', l:'Pasillos despejados y limpios',                                    grupo:'Condición física'},
 ]
 
 // ── Componente principal ───────────────────────────────────
@@ -30211,7 +30218,7 @@ function InvNuevo({cu, sucs, onBack, planData=null}) {
     categoria_asignada: planData?.categorias?.[0]||'',
     zona_asignada:      '',
     notas:              '',
-    es_prueba:          true,
+    es_prueba:          false,   // real por defecto (10-12-2026): un "de prueba" queda fuera de informes y no ajusta stock
   })
   const [categorias,     setCategorias]     = useState([])   // disponibles
   const [catsSeleccionadas, setCatsSeleccionadas] = useState([]) // elegidas
@@ -30244,16 +30251,16 @@ function InvNuevo({cu, sucs, onBack, planData=null}) {
     if(!planData?.categorias?.length) setCatsSeleccionadas([])
     set('categoria_asignada', planData?.categorias?.[0]||'')
     if (!form.sucursal_codigo) { setCategorias([]); return }
-    supabase.from('log_productos')
-      .select('tipo_producto')
+    // Por páginas: con más de 1.000 SKU (La Granja, Los Ángeles) faltaban categorías
+    traerTodas(() => supabase.from('log_productos')
+      .select('sku,tipo_producto')
       .eq('activo', true)
-      .eq('sucursal_codigo', form.sucursal_codigo)
-      .then(({data}) => {
-        if (data) {
-          const unicos = [...new Set(data.map(p=>p.tipo_producto).filter(Boolean))].sort()
-          setCategorias(unicos)
-        }
+      .eq('sucursal_codigo', form.sucursal_codigo), ['sku'])
+      .then(data => {
+        const unicos = [...new Set(data.map(p=>p.tipo_producto).filter(Boolean))].sort()
+        setCategorias(unicos)
       })
+      .catch(() => {})
   }, [form.sucursal_codigo])
 
   const guardar = async () => {
@@ -30266,15 +30273,19 @@ function InvNuevo({cu, sucs, onBack, planData=null}) {
     try {
       const year  = new Date().getFullYear()
       const suc   = form.sucursal_codigo.toUpperCase().replace(/_/g,'-')
-      const {count} = await supabase
-        .from('log_inv_cabeceras')
-        .select('*', {count:'exact', head:true})
-        .ilike('id', `INV-${year}-${suc}-%`)
-      const seq   = String((count||0)+1).padStart(3,'0')
-      const newId = `INV-${year}-${suc}-${seq}`
-
-      const {error} = await supabase.from('log_inv_cabeceras').insert({
-        id:                   newId,
+      // Folio: mayor correlativo existente + 1. Antes era cantidad + 1 y repetía
+      // un folio cuando faltaba un número (CD: 001–006 y 008–010 → 010 otra vez).
+      // Si otro usuario toma el mismo folio al mismo tiempo, se usa el siguiente.
+      const prefijo = `INV-${year}-${suc}-`
+      const {data:idsExist, error:eIds} = await supabase
+        .from('log_inv_cabeceras').select('id').ilike('id', `${prefijo}%`)
+      if (eIds) throw eIds
+      const idsUsados = (idsExist||[]).map(r=>r.id)
+      let newId = null
+      for (let intento = 0; intento < 5 && !newId; intento++) {
+        const folio = siguienteFolioInv(idsUsados, prefijo)
+        const {error} = await supabase.from('log_inv_cabeceras').insert({
+        id:                   folio,
         sucursal_codigo:      form.sucursal_codigo,
         sucursal_nombre:      sucs.find(s=>s.codigo===form.sucursal_codigo)?.nombre||form.sucursal_codigo,
         tipo_inventario:      form.tipo_inventario,
@@ -30290,22 +30301,31 @@ function InvNuevo({cu, sucs, onBack, planData=null}) {
         created_by:           cu.nombre,
         es_prueba:            form.es_prueba||false,
         fecha_corte_stock:    new Date().toISOString(), // timestamp del corte de stock
-      })
-      if (error) throw error
+        })
+        if (!error) { newId = folio; break }
+        if (error.code === '23505') { idsUsados.push(folio); continue }   // folio tomado: siguiente
+        throw error
+      }
+      if (!newId) throw new Error('No se pudo asignar un folio libre; intenta de nuevo')
 
       // ── FOTO DE STOCK AL CREAR ──────────────────────────────────
       // Capturar stock_sistema ahora mismo — antes de cualquier movimiento
       // Manual v2.0 Sección 4.2: "Extraer stock actual del sistema" = AQUÍ
+      // Se lee todo el maestro de la bodega, por páginas: la API entrega como
+      // máximo 1.000 filas y un general de La Granja o Los Ángeles tiene más de
+      // 1.200 SKU (antes se perdían en silencio). Con el maestro completo se
+      // calcula la clase ABC por valor de la bodega, que define el método de
+      // conteo (clasif_abcd viene vacío desde BSALE).
       setMsg('Tomando foto de stock...')
-      let q = supabase.from('log_productos')
-        .select('sku,producto,tipo_producto,clasif_abcd,stock_actual,precio_costo')
+      const maestro = await traerTodas(() => supabase.from('log_productos')
+        .select('sku,producto,tipo_producto,stock_actual,precio_costo')
         .eq('activo',true)
-        .eq('sucursal_codigo', form.sucursal_codigo)
-      if (form.tipo_inventario === 'CICLICO' && catsSeleccionadas.length > 0) {
-        if (catsSeleccionadas.length === 1) q = q.eq('tipo_producto', catsSeleccionadas[0])
-        else q = q.in('tipo_producto', catsSeleccionadas)
-      }
-      const {data:prods} = await q.order('sku')
+        .eq('sucursal_codigo', form.sucursal_codigo), ['sku'])
+      const abcBodega = clasesABCBodega(maestro)
+      const catsSel = new Set(catsSeleccionadas)
+      const prods = form.tipo_inventario === 'CICLICO' && catsSeleccionadas.length > 0
+        ? maestro.filter(p => catsSel.has(p.tipo_producto))
+        : maestro
       if (prods && prods.length > 0) {
         // BUG3 FIX: separar productos con y sin stock
         // Con stock → inventariar normalmente
@@ -30324,16 +30344,13 @@ function InvNuevo({cu, sucs, onBack, planData=null}) {
           sku:            p.sku,
           producto:       p.producto||p.sku,
           tipo_producto:  p.tipo_producto||'',
-          cat_abcd:       p.clasif_abcd||'D',
           stock_sistema:  Math.round(parseFloat(p.stock_actual)||0),  // ← CONGELADO AHORA
           costo_unitario:      Math.round(parseFloat(p.precio_costo)||0),  // bigint — redondear
           precio_costo_ref:    Math.round(parseFloat(p.precio_costo)||0),  // bigint — redondear
           tiene_precio_real:   (parseFloat(p.precio_costo)||0) > 0,
-          // metodo_conteo según clase ABC: A=doble ciego, B=único+muestral, C/D=único
-          metodo_conteo:       ['A'].includes(p.clasif_abcd||'D') ? 'DOBLE_CIEGO' :
-                               ['B'].includes(p.clasif_abcd||'D') ? 'UNICO_VERIF' : 'UNICO_SIN_VERIF',
-          // Verificación muestral 20% para clase B (selección aleatoria)
-          requiere_verificacion_b: (p.clasif_abcd||'D') === 'B' && Math.random() < 0.20,
+          // Clase ABC por valor de la bodega → método de conteo:
+          // A = doble ciego, B = único con muestra del 20 %, C/D = único
+          ...metodoConteo(abcBodega.get(String(p.sku||'').trim())),
           stock_fisico:        null,
         }))
         const chunkSize = 100
@@ -30341,7 +30358,8 @@ function InvNuevo({cu, sucs, onBack, planData=null}) {
           const {error:eD} = await supabase.from('log_inv_detalles').insert(rows.slice(i,i+chunkSize))
           if (eD) throw eD
         }
-        setMsg('✅ Inventario creado — ' + rows.length + ' SKUs con stock congelado al ' + new Date().toLocaleTimeString('es-CL',{hour:'2-digit',minute:'2-digit'}))
+        const nA = rows.filter(r=>r.cat_abcd==='A').length
+        setMsg(`✅ ${newId} creado — ${rows.length} SKUs (${nA} clase A en doble ciego), stock congelado a las ` + new Date().toLocaleTimeString('es-CL',{hour:'2-digit',minute:'2-digit'}))
       } else {
         setMsg('✅ Inventario creado (sin productos cargados aún — importa el Excel BSALE primero)')
       }
@@ -30464,7 +30482,7 @@ function InvNuevo({cu, sucs, onBack, planData=null}) {
       <div style={{...css.card, background:'#B25E0910', border:'1.5px solid #B25E0930', padding:12, marginBottom:16}}>
         <div style={{fontSize:13, fontWeight:700, color:'#B25E09', marginBottom:4}}>📋 Siguiente paso: Pre-Inventario</div>
         <div style={{fontSize:12, color:'#3C3C3E', lineHeight:1.6}}>
-          Al crear quedará en <strong>Borrador</strong>. Completa el checklist de 5 ítems para avanzar a <strong>En Conteo</strong>.
+          Al crear quedará en <strong>Pre-Inventario</strong>. Completa el checklist de pre-inventario para avanzar a <strong>En Conteo</strong>.
         </div>
       </div>
 
@@ -30486,7 +30504,7 @@ function InvNuevo({cu, sucs, onBack, planData=null}) {
             </div>
             <div style={{fontSize:11,color:'#6E6E73',marginTop:2}}>
               {form.es_prueba
-                ? 'Los datos no afectan estadisticas reales. Badge naranja visible en el dashboard.'
+                ? 'No cuenta en el ERI ni en las estadísticas y al cerrarlo no toca el stock. Badge naranja visible en el dashboard.'
                 : 'Este inventario contara para el ERI y estadisticas oficiales.'}
             </div>
           </div>
@@ -30514,6 +30532,15 @@ function InvNuevo({cu, sucs, onBack, planData=null}) {
 function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
   const [inv,        setInv]       = useState(invProp)
   const [checklist,  setChecklist] = useState(invProp.checklist_items||{})
+  // Checklist oficial de pre-inventario: config_sistema (log_inv_checklist_pre);
+  // mientras no exista, rige PRE_CHECKLIST.
+  const [defChecklistVigente, setDefChecklistVigente] = useState(PRE_CHECKLIST)
+  useEffect(()=>{
+    let vivo = true
+    supabase.from('config_sistema').select('valor').eq('clave', CLAVE_CHECKLIST_PRE).maybeSingle()
+      .then(({data})=>{ const def = parseChecklistDef(data?.valor); if (vivo && def) setDefChecklistVigente(def) })
+    return ()=>{ vivo = false }
+  },[])
   const [detalles,   setDetalles]  = useState([])     // inv_detalles rows
   const [loadDet,    setLoadDet]   = useState(false)
   const [guardando,  setGuardando] = useState(false)
@@ -30680,15 +30707,18 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
 
   // P5: soportar formato legacy (bool) y nuevo (obj con metadata)
   const isChecked = (k) => { const v = checklist[k]; return typeof v === 'object' ? v?.ok : !!v }
-  const checkCount = PRE_CHECKLIST.filter(c=>isChecked(c.k)).length
-  const checkOk    = checkCount === PRE_CHECKLIST.length
+  // Antes de contar rige el checklist vigente; desde EN_CONTEO, el que quedó guardado en el documento
+  const defChecklist = checklistDelInventario(inv.estado, checklist, defChecklistVigente)
+  const checkCount = defChecklist.filter(c=>isChecked(c.k)).length
+  const checkOk    = defChecklist.length > 0 && checkCount === defChecklist.length
 
-  // Cargar detalles de conteo
+  // Cargar detalles de conteo (por páginas: un general supera las 1.000 filas que entrega la API)
+  const leerDetallesInv = (invId, orden=['sku','id']) =>
+    traerTodas(() => supabase.from('log_inv_detalles').select('*').eq('inventario_id', invId), orden)
   const loadDetalles = async () => {
     setLoadDet(true)
-    const {data} = await supabase.from('log_inv_detalles')
-      .select('*').eq('inventario_id', inv.id).order('sku')
-    if (data) setDetalles(data)
+    try { setDetalles(await leerDetallesInv(inv.id)) }
+    catch(e) { setMsg(`❌ No se pudieron leer las líneas: ${e.message}`) }
     setLoadDet(false)
   }
 
@@ -30707,31 +30737,29 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
       if (!count || count === 0) {
         // Fallback: si por alguna razón no se crearon los detalles al crear el inventario
         // (ej: inventarios creados antes de este fix), crearlos ahora
-        let q = supabase.from('log_productos').select('sku,producto,tipo_producto,clasif_abcd,stock_actual,precio_costo')
-          .eq('activo',true).eq('sucursal_codigo', invSuc)
+        // Maestro completo de la bodega por páginas (clase ABC por valor y lista de conteo);
+        // misma regla que al crear: cíclico solo con stock, general todo.
+        const maestro = await traerTodas(() => supabase.from('log_productos')
+          .select('sku,producto,tipo_producto,stock_actual,precio_costo')
+          .eq('activo',true).eq('sucursal_codigo', invSuc), ['sku'])
+        const abcBodega = clasesABCBodega(maestro)
+        let prods = maestro
         if (invTipo === 'CICLICO') {
-          const cats = invData.categorias_asignadas||[]
-          if (cats.length > 1) q = q.in('tipo_producto', cats)
-          else if (cats.length === 1) q = q.eq('tipo_producto', cats[0])
-          else if (invCat) q = q.eq('tipo_producto', invCat)
+          const cats = new Set((invData.categorias_asignadas||[]).length ? invData.categorias_asignadas : [invCat].filter(Boolean))
+          prods = maestro.filter(p => cats.has(p.tipo_producto) && (parseFloat(p.stock_actual)||0) > 0)
         }
-        const {data:prods} = await q.order('sku')
         if (!prods||prods.length===0) throw new Error('Sin productos para esta categoría/sucursal. Verifica que el Excel BSALE esté importado.')
         const rows = prods.map(p=>({
           inventario_id:  invId,
           sku:            p.sku,
           producto:       p.producto||p.sku,
           tipo_producto:  p.tipo_producto||'',
-          cat_abcd:       p.clasif_abcd||'D',
           stock_sistema:  parseFloat(p.stock_actual)||0,
           costo_unitario:      parseFloat(p.precio_costo)||0,
           precio_costo_ref:    parseFloat(p.precio_costo)||0,  // congelado al crear — Capa 2
           tiene_precio_real:   (parseFloat(p.precio_costo)||0) > 0,
-          // metodo_conteo según clase ABC: A=doble ciego, B=único+muestral, C/D=único
-          metodo_conteo:       ['A'].includes(p.clasif_abcd||'D') ? 'DOBLE_CIEGO' :
-                               ['B'].includes(p.clasif_abcd||'D') ? 'UNICO_VERIF' : 'UNICO_SIN_VERIF',
-          // Verificación muestral 20% para clase B (selección aleatoria)
-          requiere_verificacion_b: (p.clasif_abcd||'D') === 'B' && Math.random() < 0.20,
+          // Clase ABC por valor de la bodega → método de conteo (A doble ciego, B muestra 20 %, C/D único)
+          ...metodoConteo(abcBodega.get(String(p.sku||'').trim())),
           stock_fisico:        null,
         }))
         const chunkSize = 100
@@ -30744,10 +30772,8 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
         // Normal: foto ya fue tomada al crear el inventario
         setMsg(`✅ ${count} SKUs listos — foto de stock tomada al crear el inventario`)
       }
-      // Cargar detalles en estado local
-      const {data:dets} = await supabase.from('log_inv_detalles')
-        .select('*').eq('inventario_id', invId).order('sku')
-      if (dets) setDetalles(dets)
+      // Cargar detalles en estado local (por páginas)
+      setDetalles(await leerDetallesInv(invId))
       setVistaTab('conteo')
       onRefresh()
     } catch(e) { setMsg(`❌ ${e.message}`) }
@@ -30756,18 +30782,20 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
   const [categorias, setCategorias] = useState([])
   useEffect(() => {
     if (inv.sucursal_codigo) {
-      supabase.from('log_productos').select('tipo_producto')
-        .eq('activo',true).eq('sucursal_codigo',inv.sucursal_codigo)
-        .then(({data})=>{
-          if(data) setCategorias([...new Set(data.map(p=>p.tipo_producto).filter(Boolean))].sort())
-        })
+      // Por páginas: con más de 1.000 SKU faltaban categorías
+      traerTodas(() => supabase.from('log_productos').select('sku,tipo_producto')
+        .eq('activo',true).eq('sucursal_codigo',inv.sucursal_codigo), ['sku'])
+        .then(data => setCategorias([...new Set(data.map(p=>p.tipo_producto).filter(Boolean))].sort()))
+        .catch(() => {})
     }
   }, [inv.sucursal_codigo])
 
   useEffect(() => {
-    if (inv.estado === 'EN_CONTEO' || inv.estado === 'CONCILIACION' || inv.estado === 'CERRADO') {
+    // EN_AUDITORIA también carga las líneas: sin ellas el director veía los
+    // indicadores de auditoría en cero y el cierre no actualizaba el stock
+    if (inv.estado === 'EN_CONTEO' || inv.estado === 'CONCILIACION' || inv.estado === 'EN_AUDITORIA' || inv.estado === 'CERRADO') {
       loadDetalles()
-      setVistaTab(inv.estado==='CONCILIACION'||inv.estado==='CERRADO'?'conciliacion':'conteo')
+      setVistaTab(inv.estado==='CONCILIACION'||inv.estado==='CERRADO'?'conciliacion':inv.estado==='EN_AUDITORIA'?'checklist':'conteo')
     } else if (inv.estado === 'ANULADO') {
       // Anulado: las líneas se consultan en Conteo, que fuera de EN_CONTEO es solo lectura
       loadDetalles()
@@ -30985,10 +31013,8 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
           }
         }))
       }
-      // Recargar detalles localmente
-      const {data:fresh} = await supabase.from('log_inv_detalles')
-        .select('*').eq('inventario_id', inv.id).order('tipo_producto').order('producto')
-      if (fresh) setDetalles(fresh)
+      // Recargar detalles localmente (por páginas)
+      setDetalles(await leerDetallesInv(inv.id, ['tipo_producto','producto','id']))
       // Registrar en cabecera que se usó foto BSALE
       // Registrar foto con todos los datos de trazabilidad
       await supabase.from('log_inv_cabeceras').update({
@@ -31020,7 +31046,7 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
     setGuardando(true); setMsg('Guardando...')
     try {
       const {error} = await supabase.from('log_inv_cabeceras').update({
-        checklist_items:          checklist,
+        checklist_items:          conDefinicion(checklist, defChecklist),  // guarda también qué checklist se aplicó
         checklist_pre_completado: checkOk,
         checklist_completado_por: cu.nombre,
         checklist_completado_at:  new Date().toISOString(),
@@ -31074,6 +31100,11 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
     if (nuevoEstado === 'EN_CONTEO' && !checkOk) {
       setMsg('⚠️ Completa el checklist antes de iniciar el conteo'); return
     }
+    // Un inventario en auditoría lo cierra solo un director (admin real de Logística):
+    // nadie aprueba su propio conteo (plan de inventarios, 10-12-2026)
+    if (nuevoEstado === 'CERRADO' && inv.estado === 'EN_AUDITORIA' && !esAdminLog(cu)) {
+      setMsg('⚠️ Este inventario está en auditoría: lo valida y cierra un director (administrador de Logística).'); return
+    }
     if (nuevoEstado === 'CONCILIACION' && detalles.length > 0) {
       // Mostrar modal de decisión (marcar como 0 o sin inventariar)
       // La auto-resolución doble ciego ocurre dentro del modal al confirmar
@@ -31100,6 +31131,15 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
         campos.en_conteo_por=cu.nombre
         // Si se cambió la categoría respecto a lo planificado, registrar motivo
         if (motivoCambioCategoria.trim()) campos.motivo_cambio_categoria=motivoCambioCategoria.trim()
+        // El checklist completo queda guardado en el documento al iniciar el conteo
+        // (antes solo se validaba en pantalla y 4 de 5 conteos reales partieron con
+        // checklist_pre_completado = false)
+        campos.checklist_items          = conDefinicion(checklist, defChecklist)
+        campos.checklist_pre_completado = true
+        if (!inv.checklist_pre_completado || !inv.checklist_completado_at) {
+          campos.checklist_completado_por = cu.nombre
+          campos.checklist_completado_at  = new Date().toISOString()
+        }
       }
       if (nuevoEstado==='CONCILIACION') {
         campos.conciliacion_por=cu.nombre
@@ -31181,14 +31221,14 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
             return
           }
         }
-        // DOBLE FIRMA: si viene de EN_AUDITORIA, registrar validador
+        // DOBLE FIRMA: si viene de EN_AUDITORIA, el validador es el director con
+        // sesión iniciada (antes se escribía un nombre cualquiera en una ventana)
         if (inv.estado==='EN_AUDITORIA') {
-          const validador = window.prompt('Cierre validado por (nombre del Director o Admin):')
-          if (!validador?.trim()) {
+          if (!esAdminLog(cu)) {
             setMsg('⚠️ El cierre desde EN_AUDITORIA requiere validacion de un Director o Admin.')
-            setGuardando(false); return
+            setGuardando(false); setBloqueado(false); return
           }
-          campos.validado_por_director = validador.trim()
+          campos.validado_por_director = cu.nombre
           campos.fecha_validacion_dir   = new Date().toISOString()
         }
         // ALERTA BLOQUEANTE: sobrantes/nuevos con stock>0 y costo=$0
@@ -31230,7 +31270,8 @@ Stock fisico: ${d.stock_fisico} uds
         campos.fecha_cierre=hoy(); campos.cerrado_por=cu.nombre; campos.fecha_ejecucion_real=hoy()
         // P2 WRITE-BACK: actualizar stock_actual en productos con el valor físico real
         // (Gemini #3: el WMS debe reflejar la realidad sin esperar importación BSALE)
-        const detallesContados = detalles.filter(d=>d.stock_fisico!==null)
+        // Un inventario de prueba no toca el stock (antes también lo escribía)
+        const detallesContados = inv.es_prueba ? [] : detalles.filter(d=>d.stock_fisico!==null)
         if (detallesContados.length > 0) {
           setMsg('Actualizando stock en el sistema...')
           // Solo actualizar SKUs donde hay diferencia real
@@ -31314,27 +31355,24 @@ Stock fisico: ${d.stock_fisico} uds
         motivo_cambio_categoria: `Categoría adicional "${catAdicional}": ${motivoCatAdicional}`,
       }).eq('id', inv.id)
       if (error) throw error
-      // Cargar productos de la nueva categoría
-      const {data:prodsNuevos} = await supabase.from('log_productos')
-        .select('sku,producto,tipo_producto,clasif_abcd,stock_actual,precio_costo')
-        .eq('activo',true).eq('sucursal_codigo',inv.sucursal_codigo)
-        .eq('tipo_producto',catAdicional).order('sku')
+      // Cargar productos de la nueva categoría; la clase ABC sale del maestro completo de la bodega
+      const maestro = await traerTodas(() => supabase.from('log_productos')
+        .select('sku,producto,tipo_producto,stock_actual,precio_costo')
+        .eq('activo',true).eq('sucursal_codigo',inv.sucursal_codigo), ['sku'])
+      const abcBodega = clasesABCBodega(maestro)
+      const prodsNuevos = maestro.filter(p => p.tipo_producto === catAdicional)
       if (prodsNuevos?.length > 0) {
         const rows = prodsNuevos.map(p=>({
           inventario_id:  inv.id,
           sku:            p.sku,
           producto:       p.producto||p.sku,
           tipo_producto:  p.tipo_producto||'',
-          cat_abcd:       p.clasif_abcd||'D',
           stock_sistema:  parseFloat(p.stock_actual)||0,
           costo_unitario:      parseFloat(p.precio_costo)||0,
           precio_costo_ref:    parseFloat(p.precio_costo)||0,  // congelado al crear — Capa 2
           tiene_precio_real:   (parseFloat(p.precio_costo)||0) > 0,
-          // metodo_conteo según clase ABC: A=doble ciego, B=único+muestral, C/D=único
-          metodo_conteo:       ['A'].includes(p.clasif_abcd||'D') ? 'DOBLE_CIEGO' :
-                               ['B'].includes(p.clasif_abcd||'D') ? 'UNICO_VERIF' : 'UNICO_SIN_VERIF',
-          // Verificación muestral 20% para clase B (selección aleatoria)
-          requiere_verificacion_b: (p.clasif_abcd||'D') === 'B' && Math.random() < 0.20,
+          // Clase ABC por valor de la bodega → método de conteo (A doble ciego, B muestra 20 %, C/D único)
+          ...metodoConteo(abcBodega.get(String(p.sku||'').trim())),
           stock_fisico:        null,
         }))
         const chunk=100
@@ -31345,6 +31383,7 @@ Stock fisico: ${d.stock_fisico} uds
       }
       setMsg(`✅ Categoría "${catAdicional}" agregada — ${prodsNuevos?.length||0} SKUs cargados`)
       setShowAgregarCat(false); setCatAdicional(''); setMotivoCatAdicional('')
+      setDetalles(await leerDetallesInv(inv.id))   // las líneas nuevas aparecen sin salir y volver a entrar
       await reload()
     } catch(e) { setMsg(`❌ ${e.message}`) }
     finally { setGuardando(false) }
@@ -31528,7 +31567,7 @@ Stock fisico: ${d.stock_fisico} uds
   }
 
   const toggleCheck = (k) => {
-    if (!puedeOp) return
+    if (!puedeOp || inv.estado !== 'PRE_INVENTARIO') return   // iniciado el conteo, el checklist queda cerrado
     const ts = new Date().toISOString()
     setChecklist(prev => {
       const actual = prev[k]
@@ -31663,7 +31702,7 @@ Stock fisico: ${d.stock_fisico} uds
           <div style={{...css.rowSb, marginBottom:8}}>
             <div style={css.cap}>Checklist Pre-Inventario</div>
             <div style={{display:'flex',gap:6,alignItems:'center'}}>
-              <Bd c={checkOk?'#1E7A44':'#B25E09'}>{checkCount}/{PRE_CHECKLIST.length} {checkOk?'✅':'⏳'}</Bd>
+              <Bd c={checkOk?'#1E7A44':'#B25E09'}>{checkCount}/{defChecklist.length} {checkOk?'✅':'⏳'}</Bd>
               {puedeOp&&(
                 <Bt v={showFotoBsale?'gry':'pri'} sm onClick={()=>setShowFotoBsale(v=>!v)}>
                   📊 {showFotoBsale?'Cerrar':'Cargar stock BSALE'}
@@ -31786,15 +31825,23 @@ Stock fisico: ${d.stock_fisico} uds
             </div>
           )}
           <div style={{...css.card, padding:0, overflow:'hidden', marginBottom:12}}>
-            {PRE_CHECKLIST.map((item,i)=>{
+            {defChecklist.map((item,i)=>{
               const marcado = isChecked(item.k)
               const meta    = typeof checklist[item.k] === 'object' ? checklist[item.k] : null
+              const nuevoGrupo = item.grupo && item.grupo !== defChecklist[i-1]?.grupo
               return (
-                <div key={item.k} onClick={()=>toggleCheck(item.k)} style={{
+                <React.Fragment key={item.k}>
+                {nuevoGrupo&&(
+                  <div style={{padding:'8px 16px 6px',background:'#F4F5F7',fontSize:11,fontWeight:700,
+                    color:'#6E6E73',textTransform:'uppercase',letterSpacing:0.4}}>
+                    {item.grupo}{item.parte?` · parte ${item.parte}`:''}
+                  </div>
+                )}
+                <div onClick={()=>toggleCheck(item.k)} style={{
                   display:'flex', alignItems:'center', gap:12,
                   padding:'12px 16px',
-                  borderBottom:i<PRE_CHECKLIST.length-1?'1px solid #F4F5F7':'none',
-                  cursor:puedeOp?'pointer':'default',
+                  borderBottom:i<defChecklist.length-1?'1px solid #F4F5F7':'none',
+                  cursor:puedeOp&&inv.estado==='PRE_INVENTARIO'?'pointer':'default',
                   background:marcado?'#1E7A4408':'#fff',
                 }}>
                   <div style={{
@@ -31819,6 +31866,7 @@ Stock fisico: ${d.stock_fisico} uds
                     )}
                   </div>
                 </div>
+                </React.Fragment>
               )
             })}
           </div>
@@ -31827,15 +31875,13 @@ Stock fisico: ${d.stock_fisico} uds
               dis={guardando||bloqueado||inv.estado!=='PRE_INVENTARIO'}>
               {inv.estado!=='PRE_INVENTARIO'
                 ? '🔒 Checklist cerrado'
-                : checkOk
+                : checklistGuardado || (inv.checklist_pre_completado && checkOk)
                   ? '✅ Checklist guardado'
-                  : checklistGuardado
-                    ? '✅ Checklist guardado'
-                    : '💾 Guardar checklist'}
+                  : '💾 Guardar checklist'}
             </Bt>
           )}
           {!checkOk&&<div style={{...css.card,background:'#B25E0910',border:'1.5px solid #B25E0930',padding:10,marginTop:10}}>
-            <div style={{fontSize:12,color:'#B25E09'}}>⚠️ Marca los {PRE_CHECKLIST.length} ítems para iniciar el conteo.</div>
+            <div style={{fontSize:12,color:'#B25E09'}}>⚠️ Marca los {defChecklist.length} ítems para iniciar el conteo.</div>
           </div>}
 
           {/* Panel asignacion de contadores — doble ciego */}
@@ -33478,7 +33524,8 @@ Stock fisico: ${d.stock_fisico} uds
         </div>
       )}
 
-      {puedeAvanzar&&estadoSig&&inv.estado!=='CERRADO'&&inv.estado!=='CONCILIACION'&&(
+      {/* En auditoría no hay botón genérico: cierra solo el director desde su panel */}
+      {puedeAvanzar&&estadoSig&&inv.estado!=='CERRADO'&&inv.estado!=='CONCILIACION'&&inv.estado!=='EN_AUDITORIA'&&(
         <div style={css.col}>
           {estadoSig==='EN_CONTEO'&&!checkOk&&(
             <div style={{...css.card,background:'#B4231810',border:'1.5px solid #B4231830',padding:10}}>
