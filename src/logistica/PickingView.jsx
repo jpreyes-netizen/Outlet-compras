@@ -58,6 +58,26 @@ const MOTIVOS_DESIST = [
 const DOC_L = (t)=> t==='factura'?'Factura':t==='cotizacion'?'Cotización':'Boleta'
 const DOC_S = (t)=> t==='factura'?'FAC':t==='cotizacion'?'COT':'BOL'
 
+// ── Retiro del transportista (hito 1) · 11-12-2026, solicitud de Christian Reyes ──
+// En bodega el transportista externo firma la guía con que sale a ruta, o la hoja
+// de picking, o el comprobante de retiro que imprime el ERP: cualquiera vale.
+const RETIRO_TIPOS = [
+  {k:'comprobante_erp',    l:'Comprobante de retiro del ERP firmado'},
+  {k:'guia_transportista', l:'Guía de despacho firmada por el transportista'},
+  {k:'hoja_picking',       l:'Hoja de picking firmada'},
+]
+const RETIRO_TIPO_L = (k)=> (RETIRO_TIPOS.find(t=>t.k===k)||{}).l || 'Comprobante de retiro'
+const RETIRA_CLI = '__cliente__'          // opción del selector de transporte: retira el cliente con la guía
+// Fechas en hora local (Chile) como YYYY-MM-DD
+const fechaLocal = (d=new Date())=>{
+  const x = d instanceof Date ? d : new Date(d)
+  return `${x.getFullYear()}-${String(x.getMonth()+1).padStart(2,'0')}-${String(x.getDate()).padStart(2,'0')}`
+}
+// Fecha real de recepción (según la guía firmada) → timestamp. Hoy = ahora; otro día = 12:00 de ese día.
+// Así un despacho entregado en septiembre y cerrado hoy no queda "entregado hoy" (OTIF y tiempos).
+const tsRecepcion = (f)=> (!f || f===fechaLocal()) ? new Date().toISOString() : new Date(f+'T12:00:00').toISOString()
+const diasDesde = (ts)=> ts ? Math.floor((Date.now()-new Date(ts).getTime())/86400000) : null
+
 // Formato de pesos chilenos (para valores de despacho y recaudación)
 const fmtCLP = (n)=> n==null||n===''||isNaN(Number(n)) ? '—'
   : '$'+Number(n).toLocaleString('es-CL',{maximumFractionDigits:0})
@@ -128,6 +148,16 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
   const [guiaNum,  setGuiaNum]  = useState('')           // N° guia de despacho BSALE
   const [guiaFile, setGuiaFile] = useState(null)         // archivo guia firmada (cierre)
   const [retiroFile,setRetiroFile]=useState(null)        // comprobante de retiro firmado por el transportista externo
+  const [retiroTipo,setRetiroTipo]=useState('comprobante_erp') // qué documento firmó el transportista (RETIRO_TIPOS)
+  const [fechaRecep,setFechaRecep]=useState('')          // fecha real de recepción según la guía ('' = hoy)
+  const [cliRetira,setCliRetira]=useState(false)         // salida: el cliente retira con la guía (sin chofer)
+  const [guiaPrep,setGuiaPrep]=useState('')              // modo guía: quién preparó el pedido (id trabajador)
+  const [guiaChk,setGuiaChk]=useState(null)              // modo guía: cuadre guía BSALE vs venta
+  const [guiaManual,setGuiaManual]=useState(false)       // modo guía: confirmación manual si no se pudo cuadrar
+  const [guiaNormal,setGuiaNormal]=useState(false)       // modo guía: usar el flujo ítem por ítem en esta orden
+  const [colaRango,setColaRango]=useState('todo')        // filtro de fecha de las bandejas: todo | hoy | 7d | 30d | rango
+  const [colaD1,setColaD1]=useState(''); const [colaD2,setColaD2]=useState('')
+  const [respModal,setRespModal]=useState(null)          // Respaldos: {modo:'cierre'|'retiro', orden, file, receptor, rut, fecha, tipo}
   const [rendPend, setRendPend] = useState([])           // despachos por_pagar entregados sin rendir
   const [rendHist, setRendHist] = useState([])           // rendiciones registradas
   const [rendLoad, setRendLoad] = useState(false)
@@ -294,7 +324,7 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
       .select('id,nombre,apellido,sucursal_codigo,sucursales_adicionales,rol_operativo,activo')
       .eq('activo',true).order('nombre').then(({data})=>setTrabs(data||[]))
     supabase.from('log_choferes')
-      .select('id,nombre,apellido,patente,empresa_transporte,es_externo,activo')
+      .select('id,nombre,apellido,patente,empresa_transporte,es_externo,activo,sucursales')
       .eq('activo',true).order('nombre').then(({data})=>setChoferes(data||[]))
   },[])
   useEffect(()=>{
@@ -316,10 +346,21 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
     // Limpia todo lo escrito a mano: no debe arrastrarse entre órdenes
     // Firma: precarga el nombre/RUT del cliente de la boleta para no escribirlo
     // de nuevo; editable si retira una persona distinta al comprador.
-    setReceptor(o?.receptor_nombre||o?.cliente_nombre||'')
+    // En despachos se precarga el receptor que trae la guía de BSALE (shipping)
+    setReceptor(o?.receptor_nombre||(o?.modalidad_entrega==='despacho'?o?.despacho_receptor:'')||o?.cliente_nombre||'')
     setReceptorRut(o?.receptor_rut||o?.cliente_rut||'')
     setMotivoEdit(null)
     setRechazoEdit(null)
+    // Despacho con transporte externo / modo guía: nada se arrastra entre órdenes
+    const enGuia = (sucs||[]).find(s=>s.codigo===o?.sucursal_codigo)?.picking_modo==='guia'
+    setRetiroFile(null)
+    setRetiroTipo(enGuia?'guia_transportista':'comprobante_erp')
+    setFechaRecep('')
+    setCliRetira(false)
+    setGuiaPrep(o?.pickeador_id||'')
+    setGuiaChk(null)
+    setGuiaManual(false)
+    setGuiaNormal(false)
   },[selId])   // ordenes intencionalmente fuera de deps: solo precarga al cambiar de orden
 
   // Campanilla al quedar un pedido LISTO (solo en la pantalla de cliente)
@@ -361,6 +402,11 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
     if(typeof ad==='string') return ad.split(',').map(x=>x.trim()).includes(suc)
     return false
   })
+  // Modo de picking de despachos de la sucursal (log_sucursales.picking_modo):
+  // 'estandar' = ítem por ítem en el ERP · 'guia' = sale en un paso con la guía BSALE
+  const modoSuc = (c)=> (sucs||[]).find(s=>s.codigo===c)?.picking_modo || 'estandar'
+  // Choferes que operan en la sucursal (log_choferes.sucursales vacío = todas)
+  const choferesDe = (suc)=> choferes.filter(c=>!Array.isArray(c.sucursales)||c.sucursales.length===0||c.sucursales.includes(suc))
   const etapaCerrar = async (orden)=>{
     try{
       const {data} = await supabase.from('log_modulo_etapa_trabajadores')
@@ -847,28 +893,88 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
     doc.save(`retiro_${orden.folio}.pdf`)
   }
 
-  // ── Subir el comprobante de retiro firmado por el transportista externo ───
-  const subirComprobanteRetiro = async (file)=>{
-    if(!file||!sel) return
+  // ── Retiro del transportista (hito 1): sube el documento firmado y devuelve la URL ──
+  const subirArchivoRetiro = async (orden, file)=>{
+    const ext = (file.name.split('.').pop()||'jpg').toLowerCase()
+    const path = `picking-retiros/${orden.sucursal_codigo}/${orden.folio}_retiro_${orden.id.slice(0,8)}.${ext}`
+    const {error:eUp} = await supabase.storage.from('log-documentos-wms')
+      .upload(path, file, {upsert:true, contentType:file.type||undefined})
+    if(eUp) throw eUp
+    return supabase.storage.from('log-documentos-wms').getPublicUrl(path).data.publicUrl
+  }
+  // ── Subir el retiro firmado por el transportista externo (panel EN RUTA y Respaldos) ──
+  const subirComprobanteRetiro = async (file, orden=sel, tipo=retiroTipo)=>{
+    if(!file||!orden) return false
     setBusy(true)
+    let ok = false
     try{
       const ahora = new Date().toISOString()
-      const ext = (file.name.split('.').pop()||'jpg').toLowerCase()
-      const path = `picking-retiros/${sel.sucursal_codigo}/${sel.folio}_retiro_${sel.id.slice(0,8)}.${ext}`
-      const {error:eUp} = await supabase.storage.from('log-documentos-wms')
-        .upload(path, file, {upsert:true, contentType:file.type||undefined})
-      if(eUp) throw eUp
-      const url = supabase.storage.from('log-documentos-wms').getPublicUrl(path).data.publicUrl
-      const {error} = await supabase.from('log_picking_ordenes').update({
-        retiro_comprobante_url:url, retiro_comprobante_at:ahora, retiro_comprobante_por:cu?.nombre||'',
-      }).eq('id',sel.id)
+      const url = await subirArchivoRetiro(orden, file)
+      const campos = {retiro_comprobante_url:url, retiro_comprobante_at:ahora,
+        retiro_comprobante_por:cu?.nombre||'', retiro_comprobante_tipo:tipo||null}
+      const {error} = await supabase.from('log_picking_ordenes').update(campos).eq('id',orden.id)
       if(error) throw error
-      setOrdenes(prev=>prev.map(o=>o.id===sel.id?{...o,retiro_comprobante_url:url,
-        retiro_comprobante_at:ahora,retiro_comprobante_por:cu?.nombre||''}:o))
+      setOrdenes(prev=>prev.map(o=>o.id===orden.id?{...o,...campos}:o))
       setRetiroFile(null)
-      flash(`🖋 Comprobante de retiro de #${sel.folio} archivado`)
+      flash(`🖋 Retiro de #${orden.folio} archivado — ${RETIRO_TIPO_L(tipo)}`)
+      ok = true
     }catch(e){ console.error('[picking retiro]',e); flash('⚠️ '+e.message) }
     setBusy(false)
+    return ok
+  }
+
+  // ── Acreditar la entrega de un despacho con la guía firmada por el cliente ──
+  // La usan el panel EN RUTA, la salida "Retira el cliente", el modo guía y la cola
+  // de Respaldos. fecha = recepción real según la guía (YYYY-MM-DD local; '' = hoy).
+  // lineas: ítems ya cargados de la orden (si no vienen, se leen de la base).
+  const acreditarEntregaDespacho = async (orden, {file, receptor:rec, rut, fecha, lineas})=>{
+    if(!orden) throw new Error('Sin orden seleccionada')
+    if(!file) throw new Error('Adjunta la guía de despacho firmada por el cliente')
+    if(!(rec||'').trim()) throw new Error('Indica quién recibió, según la guía')
+    const hoyF = fechaLocal()
+    const fSal = orden.despachada_at ? fechaLocal(new Date(orden.despachada_at)) : null
+    if(fecha && fecha>hoyF) throw new Error('La fecha de recepción no puede ser futura')
+    if(fecha && fSal && fecha<fSal) throw new Error(`La fecha de recepción no puede ser anterior a la salida (${fSal.split('-').reverse().join('-')})`)
+    const {data:act, error:eAct} = await supabase.from('log_picking_ordenes').select('estado').eq('id',orden.id).single()
+    if(eAct) throw eAct
+    if(act?.estado!=='despachada') throw new Error(`#${orden.folio} ya no está en ruta (estado: ${EST_PICK[act?.estado]?.l||act?.estado})`)
+    let its = lineas
+    if(!its){
+      const {data, error} = await supabase.from('log_picking_items')
+        .select('id,orden_id,cantidad,cantidad_confirmada').eq('orden_id', orden.id)
+      if(error) throw error
+      its = data||[]
+    }
+    if(its.some(i=>i.orden_id && i.orden_id!==orden.id)) throw new Error('Los productos en pantalla no son de esta orden — recarga e intenta de nuevo')
+    const ahora = new Date().toISOString()
+    const tsEnt = tsRecepcion(fecha)
+    // 1 · Subir la guía firmada (es el respaldo documental del despacho)
+    const ext = (file.name.split('.').pop()||'jpg').toLowerCase()
+    const path = `picking-firmados/${orden.sucursal_codigo}/${orden.folio}_guia_${orden.id.slice(0,8)}.${ext}`
+    const {error:eUp} = await supabase.storage.from('log-documentos-wms')
+      .upload(path, file, {upsert:true, contentType:file.type||undefined})
+    if(eUp) throw eUp
+    const url = supabase.storage.from('log-documentos-wms').getPublicUrl(path).data.publicUrl
+    // 2 · Registrar entrega de items (lo entregado = lo validado)
+    const entregas = its.map(i=>({...i, cantidad_entregada: Math.min(Number(i.cantidad_confirmada),Number(i.cantidad))}))
+    const rsE = await Promise.all(entregas.map(i=>supabase.from('log_picking_items').update({
+      cantidad_entregada:i.cantidad_entregada, entregado_at:tsEnt, entregado_por:cu?.nombre||'',
+    }).eq('id',i.id)))
+    verificarEscrituras(rsE)
+    const completa = entregas.every(i=>Number(i.cantidad_entregada)>=Number(i.cantidad))
+    // 3 · Cerrar la orden acreditada con la guía firmada (fecha de entrega = la real)
+    const {data:upd, error} = await supabase.from('log_picking_ordenes').update({
+      estado:'entregada', entregada_at:tsEnt, entregado_por:cu?.nombre||'',
+      receptor_nombre:rec.trim(), receptor_rut:(rut||'').trim()||null,
+      entrega_completa:completa,
+      respaldo_firmado_url:url, respaldo_firmado_at:ahora, respaldo_firmado_por:cu?.nombre||'',
+    }).eq('id',orden.id).eq('estado','despachada').select('id')
+    if(error) throw error
+    if(!upd?.length) throw new Error(`#${orden.folio} ya no está en ruta`)
+    setOrdenes(prev=>prev.map(o=>o.id===orden.id?{...o,estado:'entregada',entregada_at:tsEnt,
+      respaldo_firmado_url:url,receptor_nombre:rec.trim()}:o))
+    await etapaCerrar(orden)
+    return {completa, url}
   }
 
   // ── DESPACHO · cierre: guía firmada (recepción conforme) obligatoria ──────
@@ -878,34 +984,167 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
     if(!receptor.trim()){ flash('⚠️ Indica quién recibió, según la guía'); return }
     setGenPdf(true)
     try{
-      const ahora = new Date().toISOString()
-      // 1 · Subir la guía firmada (es el respaldo documental del despacho)
-      const ext = (guiaFile.name.split('.').pop()||'jpg').toLowerCase()
-      const path = `picking-firmados/${sel.sucursal_codigo}/${sel.folio}_guia_${sel.id.slice(0,8)}.${ext}`
-      const {error:eUp} = await supabase.storage.from('log-documentos-wms')
-        .upload(path, guiaFile, {upsert:true, contentType:guiaFile.type||undefined})
-      if(eUp) throw eUp
-      const url = supabase.storage.from('log-documentos-wms').getPublicUrl(path).data.publicUrl
-      // 2 · Registrar entrega de items (lo entregado = lo validado)
-      const entregas = items.map(i=>({...i, cantidad_entregada: Math.min(Number(i.cantidad_confirmada),Number(i.cantidad))}))
-      const rsE = await Promise.all(entregas.map(i=>supabase.from('log_picking_items').update({
-        cantidad_entregada:i.cantidad_entregada, entregado_at:ahora, entregado_por:cu?.nombre||'',
-      }).eq('id',i.id)))
-      verificarEscrituras(rsE)
-      const completa = entregas.every(i=>Number(i.cantidad_entregada)>=Number(i.cantidad))
-      // 3 · Cerrar la orden acreditada con la guía firmada
-      const {error} = await supabase.from('log_picking_ordenes').update({
-        estado:'entregada', entregada_at:ahora, entregado_por:cu?.nombre||'',
-        receptor_nombre:receptor.trim(), receptor_rut:receptorRut.trim()||null,
-        entrega_completa:completa,
-        respaldo_firmado_url:url, respaldo_firmado_at:ahora, respaldo_firmado_por:cu?.nombre||'',
-      }).eq('id',sel.id).eq('estado','despachada')
-      if(error) throw error
-      await etapaCerrar(sel)
+      const {completa} = await acreditarEntregaDespacho(sel, {file:guiaFile, receptor, rut:receptorRut, fecha:fechaRecep, lineas:items})
       flash(`✅ #${sel.folio} entregada${completa?'':' (parcial)'} — acreditada con guía ${sel.guia_numero||''} firmada`)
-      setReceptor(''); setReceptorRut(''); setGuiaFile(null); setSelId(null)
+      setReceptor(''); setReceptorRut(''); setGuiaFile(null); setFechaRecep(''); setSelId(null)
     }catch(e){ console.error('[picking cierre despacho]',e); flash('⚠️ '+e.message) }
     setGenPdf(false)
+  }
+
+  // ── SALIDA · RETIRA EL CLIENTE (11-12-2026) ─────────────────────────────────
+  // Despacho con guía que se lleva el propio cliente: no hay chofer ni ruta, se
+  // cierra en el acto con la guía firmada por el cliente. Reemplaza el chofer
+  // ficticio "RETIRO CLIENTE" que se creó en La Granja.
+  const entregarRetiraCliente = async ()=>{
+    if(!itemsSonDeSel()) return
+    const falt = items.filter(i=>Number(i.cantidad_confirmada)<Number(i.cantidad))
+    if(falt.length){ flash(`🚫 No se entrega parcial — faltan ${falt.length} ítem(es) por completar`); return }
+    if(!guiaNum.trim()){ flash('⚠️ Registra el N° de la guía de despacho emitida en BSALE'); return }
+    if(!guiaFile){ flash('⚠️ Adjunta la guía firmada por el cliente'); return }
+    if(!receptor.trim()){ flash('⚠️ Indica quién retira, según la guía'); return }
+    if(fechaRecep && fechaRecep>fechaLocal()){ flash('⚠️ La fecha de retiro no puede ser futura'); return }
+    setGenPdf(true)
+    try{
+      const ahora = new Date().toISOString()
+      const tsRetiro = tsRecepcion(fechaRecep)        // el cliente se lo llevó ese día: salida = entrega
+      const {data, error} = await supabase.from('log_picking_ordenes').update({
+        estado:'despachada', despachada_at:tsRetiro, guia_numero:guiaNum.trim(), guia_registrada_at:ahora,
+        chofer_id:null, chofer_nombre:'Retira el cliente', chofer_patente:null,
+        retira_cliente:true, transporte_externo:false, externo_empresa:null,
+      }).eq('id',sel.id).eq('estado','lista').select('id')
+      if(error) throw error
+      if(!data?.length) throw new Error('La orden ya no está en estado LISTA')
+      const o2 = {...sel, estado:'despachada', despachada_at:tsRetiro, guia_numero:guiaNum.trim(), retira_cliente:true}
+      setOrdenes(prev=>prev.map(o=>o.id===sel.id?o2:o))
+      const {completa} = await acreditarEntregaDespacho(o2, {file:guiaFile, receptor, rut:receptorRut, fecha:fechaRecep, lineas:items})
+      flash(`✅ #${sel.folio} entregada al cliente con la guía ${guiaNum.trim()}${completa?'':' (parcial)'}`)
+      setReceptor(''); setReceptorRut(''); setGuiaFile(null); setFechaRecep(''); setCliRetira(false); setSelId(null)
+    }catch(e){
+      console.error('[picking retira cliente]',e)
+      flash('⚠️ '+e.message+' — si quedó EN RUTA, ciérrala desde Respaldos con la guía firmada')
+    }
+    setGenPdf(false)
+  }
+
+  // ── MODO GUÍA (La Granja desde 11-12-2026, solicitud de Christian Reyes) ─────
+  // La sucursal pickea y valida la carga con la guía de despacho BSALE impresa.
+  // El motor ya vincula la guía a la orden (bsale_guia_id). Aquí se cuadra la guía
+  // contra la venta por SKU (no hay despacho parcial) y la salida queda en un paso,
+  // con quién preparó, el transporte y la guía firmada por el transportista.
+  const cuadrarGuia = async ()=>{
+    if(!sel?.bsale_guia_id) return null
+    const ordenId = sel.id
+    setGuiaChk({cargando:true, ordenId})
+    let r
+    try{
+      const {data, error} = await supabase.functions.invoke('bsale-proxy',
+        {body:{accion:'detalle_documento', bsale_id:String(sel.bsale_guia_id)}})
+      if(error) throw error
+      if(!data?.ok) throw new Error(data?.error||'BSALE no respondió')
+      const lineas = data.lineas||[]
+      const vids = [...new Set(lineas.map(l=>Number(l.variant_id)).filter(Boolean))]
+      const sku = {}
+      if(vids.length){
+        const {data:vc} = await supabase.from('log_variantes_cache').select('vid,sku').in('vid', vids)
+        ;(vc||[]).forEach(v=>{ sku[String(v.vid)] = String(v.sku||'').trim() })
+      }
+      const enGuia = {}; let sinSku = 0
+      lineas.forEach(l=>{
+        const k = String(l.sku||'').trim() || sku[String(l.variant_id)] || ''
+        if(!k){ sinSku++; return }
+        enGuia[k] = (enGuia[k]||0) + Number(l.cantidad||0)
+      })
+      const venta = {}
+      items.filter(i=>!ES_FLETE(i)).forEach(i=>{ const k=String(i.sku||'').trim(); venta[k]=(venta[k]||0)+Number(i.cantidad||0) })
+      const faltan = Object.entries(venta).filter(([k,n])=>(enGuia[k]||0)<n).map(([k,n])=>({
+        sku:k, venta:n, guia:enGuia[k]||0,
+        producto:(items.find(i=>String(i.sku||'').trim()===k)||{}).producto||k }))
+      r = {ordenId, ok:faltan.length===0, faltan, sinSku, lineasGuia:lineas.length}
+    }catch(e){
+      r = {ordenId, error:(e&&e.message)||String(e)}
+    }
+    setGuiaChk(prev=> (prev&&prev.ordenId===ordenId) ? r : prev)
+    return r
+  }
+
+  const salidaConGuia = async ()=>{
+    if(!sel) return
+    if(!itemsSonDeSel()) return
+    if(!sel.bsale_guia_id){ flash('⚠️ La guía de BSALE aún no está vinculada a esta orden'); return }
+    if(items.some(i=>i.motivo_no_entrega)){ flash('🚫 Hay productos marcados con faltante — un despacho no sale incompleto'); return }
+    const prep = trabs.find(t=>t.id===guiaPrep)
+    if(!prep){ flash('⚠️ Indica quién preparó el pedido'); return }
+    const chofer = cliRetira ? null : choferes.find(c=>c.id===choferSel)
+    if(!cliRetira && !chofer){ flash('⚠️ Elige el chofer o "Retira el cliente"'); return }
+    const esExt = !!chofer?.es_externo
+    if(esExt && !retiroFile){ flash('⚠️ Adjunta la guía firmada por el transportista (respaldo del retiro)'); return }
+    if(cliRetira && !guiaFile){ flash('⚠️ Adjunta la guía firmada por el cliente'); return }
+    if(cliRetira && !receptor.trim()){ flash('⚠️ Indica quién retira, según la guía'); return }
+    if(cliRetira && fechaRecep && fechaRecep>fechaLocal()){ flash('⚠️ La fecha de retiro no puede ser futura'); return }
+    const chk = (guiaChk && guiaChk.ordenId===sel.id) ? guiaChk : null
+    const puedeManual = !!chk && (!!chk.error || (!chk.ok && chk.sinSku>0))
+    if(!(chk?.ok || (puedeManual && guiaManual))){ flash('⚠️ Cuadra la guía con la venta antes de registrar la salida'); return }
+    setBusy(true)
+    try{
+      const ahora = new Date().toISOString()
+      const tsSal = cliRetira ? tsRecepcion(fechaRecep) : ahora   // si retira el cliente: salida = el día que se lo llevó
+      const nomPrep = `${prep.nombre} ${prep.apellido||''}`.trim()
+      const nomCh = chofer ? `${chofer.nombre} ${chofer.apellido||''}`.trim() : 'Retira el cliente'
+      const guia = sel.guia_numero||''
+      // a · retiro del transportista: la misma guía firmada al llevarse la carga
+      let retiro = {}
+      if(esExt && retiroFile){
+        const url = await subirArchivoRetiro(sel, retiroFile)
+        retiro = {retiro_comprobante_url:url, retiro_comprobante_at:ahora,
+          retiro_comprobante_por:cu?.nombre||'', retiro_comprobante_tipo:'guia_transportista'}
+      }
+      // b · ítems validados con la guía
+      const rsV = await Promise.all(items.filter(i=>Number(i.cantidad_confirmada)<Number(i.cantidad))
+        .map(i=>supabase.from('log_picking_items').update({
+          cantidad_confirmada:i.cantidad, confirmado_at:ahora, confirmado_por:`${nomPrep} · guía ${guia}`.trim(),
+        }).eq('id',i.id)))
+      verificarEscrituras(rsV)
+      // c · salida (asignada/picking/lista se fechan ahora si no se hicieron en el ERP)
+      const nota = chk?.ok ? `cuadre automático con la guía ${guia} OK`
+        : `cuadre manual de la guía ${guia} (${chk?.error?'BSALE no respondió':'líneas sin identificar'}) confirmado por ${cu?.nombre||'—'}`
+      const campos = {
+        estado:'despachada',
+        asignada_at:sel.asignada_at||tsSal, asignada_por:sel.asignada_por||cu?.nombre||'',
+        inicio_picking_at:sel.inicio_picking_at||tsSal, lista_at:sel.lista_at||tsSal,
+        pickeador_id:prep.id, pickeador_nombre:nomPrep,
+        despachada_at:tsSal, guia_registrada_at:ahora, guia_numero:guia||null,
+        chofer_id:chofer?.id||null, chofer_nombre:nomCh, chofer_patente:chofer?.patente||null,
+        transporte_externo:esExt, externo_empresa:esExt?(chofer.empresa_transporte||'Transporte externo'):null,
+        retira_cliente:cliRetira, picking_por_guia:true,
+        obs:[sel.obs, `[${fechaLocal()}] ${nota}`].filter(Boolean).join(' · '),
+        ...retiro,
+      }
+      const {data, error} = await supabase.from('log_picking_ordenes').update(campos)
+        .eq('id',sel.id).in('estado',['pendiente','asignada','en_picking','lista']).select('id')
+      if(error) throw error
+      if(!data?.length) throw new Error('La orden cambió de estado — recarga la cola')
+      // d · trabajo del que preparó (rendimiento)
+      supabase.from('log_modulo_etapa_trabajadores').insert({
+        modulo:'picking', referencia_id:sel.id, referencia_folio:sel.folio,
+        sucursal_codigo:sel.sucursal_codigo, etapa:'picking',
+        trabajador_id:prep.id, nombre_trabajador:nomPrep, rol_etapa:prep.rol_operativo||'',
+        hora_inicio:sel.inicio_picking_at||sel.asignada_at||ahora, hora_fin:ahora,
+        asignado_por_nombre:cu?.nombre||'Sistema', asignado_por_rol:cu?.rol||'',
+      }).then(()=>{},()=>{})
+      await etapaCerrar(sel)
+      const o2 = {...sel, ...campos}
+      setOrdenes(prev=>prev.map(o=>o.id===sel.id?o2:o))
+      if(cliRetira){
+        const {completa} = await acreditarEntregaDespacho(o2, {file:guiaFile, receptor, rut:receptorRut, fecha:fechaRecep,
+          lineas:items.map(i=>({...i, cantidad_confirmada:i.cantidad}))})
+        flash(`✅ #${sel.folio} entregada al cliente con la guía ${guia}${completa?'':' (parcial)'}`)
+        setReceptor(''); setReceptorRut(''); setGuiaFile(null); setFechaRecep(''); setCliRetira(false); setSelId(null)
+      } else {
+        flash(`🚚 #${sel.folio} salió con la guía ${guia} — ${esExt?`${chofer.empresa_transporte||'externo'} (${nomCh})`:nomCh}`)
+        setRetiroFile(null)
+      }
+    }catch(e){ console.error('[picking salida con guía]',e); flash('⚠️ '+e.message) }
+    setBusy(false)
   }
 
   // ── Comprobante de entrega: DOS COPIAS con declaración y firmas ───────────
@@ -1167,6 +1406,14 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
   }
 
   // ── Reporte de respaldos: query propia por rango (no limitada a 72h) ──────
+  // 11-12-2026 (Christian Reyes): además de las entregas del período, trae TODOS
+  // los despachos en ruta sin acreditar, de cualquier fecha. Un despacho en ruta
+  // debe dos respaldos: la guía firmada por el cliente (cierra la entrega) y, si
+  // el transporte es externo, el retiro firmado por el transportista.
+  const CAMPOS_RESP = 'id,folio,estado,bsale_doc_type,modalidad_entrega,sucursal_codigo,cliente_nombre,cliente_rut,receptor_nombre,'+
+    'entregada_at,entregado_por,despachada_at,guia_numero,chofer_nombre,transporte_externo,externo_empresa,retira_cliente,'+
+    'retiro_comprobante_url,retiro_comprobante_at,retiro_comprobante_tipo,despacho_receptor,'+
+    'pdf_url,respaldo_firmado_url,respaldo_firmado_at,respaldo_firmado_por,archivada,obs'
   const cargarRespaldos = async ()=>{
     setRespLoading(true)
     try{
@@ -1176,34 +1423,63 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
       else if(respRango==='7d') d1 = new Date(hoy0.getTime()-6*86400000)
       else if(respRango==='30d') d1 = new Date(hoy0.getTime()-29*86400000)
       else { d1 = respD1?new Date(respD1+'T00:00:00'):hoy0; d2 = respD2?new Date(respD2+'T23:59:59'):new Date() }
-      let q = supabase.from('log_picking_ordenes')
-        .select('id,folio,bsale_doc_type,modalidad_entrega,sucursal_codigo,cliente_nombre,receptor_nombre,'+
-          'entregada_at,entregado_por,guia_numero,chofer_nombre,pdf_url,respaldo_firmado_url,respaldo_firmado_at,respaldo_firmado_por,'+
-          'archivada,obs')
+      let q = supabase.from('log_picking_ordenes').select(CAMPOS_RESP)
         .eq('estado','entregada')
         .gte('entregada_at', d1.toISOString()).lte('entregada_at', d2.toISOString())
         .limit(5000)
-      if(sucSel!=='todas') q = q.eq('sucursal_codigo', sucSel)
-      const {data,error} = await q
-      if(error) throw error
-      setRespData(data||[])
+      let qr = supabase.from('log_picking_ordenes').select(CAMPOS_RESP)
+        .eq('estado','despachada').eq('archivada', false)
+        .order('despachada_at',{ascending:true}).limit(5000)
+      if(sucSel!=='todas'){ q = q.eq('sucursal_codigo', sucSel); qr = qr.eq('sucursal_codigo', sucSel) }
+      const [r1, r2] = await Promise.all([q, qr])
+      if(r1.error) throw r1.error
+      if(r2.error) throw r2.error
+      setRespData([...(r2.data||[]), ...(r1.data||[])])
     }catch(e){ flash('⚠️ '+e.message) }
     setRespLoading(false)
+  }
+  // Cierre / retiro desde la cola de Respaldos (modal)
+  const confirmarRespModal = async ()=>{
+    const m = respModal
+    if(!m?.orden) return
+    if(!m.file){ flash(m.modo==='retiro'?'⚠️ Adjunta el documento firmado por el transportista':'⚠️ Adjunta la guía firmada por el cliente'); return }
+    if(m.modo==='retiro'){
+      const ok = await subirComprobanteRetiro(m.file, m.orden, m.tipo)
+      if(ok){ setRespModal(null); cargarRespaldos() }
+      return
+    }
+    setSubiendoResp(m.orden.id)
+    try{
+      const {completa} = await acreditarEntregaDespacho(m.orden, {file:m.file, receptor:m.receptor, rut:m.rut, fecha:m.fecha})
+      flash(`✅ #${m.orden.folio} entregada${completa?'':' (parcial)'} — acreditada con la guía ${m.orden.guia_numero||''} firmada`)
+      setRespModal(null)
+    }catch(e){ console.error('[respaldos cierre]',e); flash('⚠️ '+e.message) }
+    setSubiendoResp(null)
+    cargarRespaldos()
   }
   useEffect(()=>{ if(tabVista==='respaldos') cargarRespaldos() },[tabVista,respRango,sucSel])
 
   const exportarRespaldos = async (filas)=>{
     const XLSX = await import('xlsx')
-    const out = filas.map(o=>({
+    const out = filas.map(o=>{
+      const enRuta = o.estado==='despachada'
+      return {
       Folio:o.folio, Tipo:DOC_L(o.bsale_doc_type), Modalidad:o.modalidad_entrega,
+      Estado:enRuta?'EN RUTA':'ENTREGADA',
       Tienda:nomSuc(o.sucursal_codigo), Cliente:o.cliente_nombre||'', Receptor:o.receptor_nombre||'',
+      Salida:o.despachada_at?new Date(o.despachada_at).toLocaleString('es-CL'):'',
+      DiasEnRuta:enRuta?(diasDesde(o.despachada_at)??''):'',
       Entregada:o.entregada_at?new Date(o.entregada_at).toLocaleString('es-CL'):'',
-      Entrego:o.entregado_por||'', Guia:o.guia_numero||'', Chofer:o.chofer_nombre||'',
-      Respaldo:o.respaldo_firmado_url?'CARGADO':(o.archivada?'EXENTO':'PENDIENTE'),
+      Entrego:o.entregado_por||'', Guia:o.guia_numero||'',
+      Transporte:o.retira_cliente?'Retira el cliente':(o.transporte_externo?(o.externo_empresa||'Externo'):'Reparto propio'),
+      Chofer:o.chofer_nombre||'',
+      Respaldo:o.respaldo_firmado_url?'CARGADO':enRuta?'PENDIENTE (guía firmada del cliente)':(o.archivada?'EXENTO':'PENDIENTE'),
       RespaldoFecha:o.respaldo_firmado_at?new Date(o.respaldo_firmado_at).toLocaleString('es-CL'):'',
       RespaldoPor:o.respaldo_firmado_por||'',
-      MotivoExento:(!o.respaldo_firmado_url&&o.archivada)?(o.obs||'Orden archivada'):'',
-    }))
+      RetiroTransportista:!o.transporte_externo?'':o.retiro_comprobante_url?'CARGADO':enRuta?'PENDIENTE':'NO EXIGIDO (entregada)',
+      RetiroDocumento:o.retiro_comprobante_url?RETIRO_TIPO_L(o.retiro_comprobante_tipo):'',
+      MotivoExento:(!enRuta&&!o.respaldo_firmado_url&&o.archivada)?(o.obs||'Orden archivada'):'',
+    }})
     const ws = XLSX.utils.json_to_sheet(out)
     const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Respaldos')
     XLSX.writeFile(wb, `respaldos_picking_${new Date().toISOString().slice(0,10)}.xlsx`)
@@ -1321,7 +1597,76 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
     // Regla de negocio: NO se despacha parcial. Si falta cantidad, no sale.
     const salidaOK = !!choferSel && !!guiaNum.trim() && faltantes.length===0
     const cierreOK = !!guiaFile && !!receptor.trim()
+    const retiraOK = !!guiaNum.trim() && faltantes.length===0 && !!guiaFile && !!receptor.trim()
     const chipM = modChip(sel, activa)
+    // ── Modo guía (La Granja): el despacho sale en un paso con la guía BSALE ──
+    const modoGuia = modoSuc(sel.sucursal_codigo)==='guia' && esDesp
+      && ['pendiente','asignada','en_picking','lista'].includes(sel.estado)
+      && !(sel.bsale_doc_type==='cotizacion' && !sel.despacho_registrado_at)
+    const usaGuia = modoGuia && !!sel.bsale_guia_id && !guiaNormal
+    const chkG = (guiaChk && guiaChk.ordenId===sel.id) ? guiaChk : null
+    const manualG = !!chkG && (!!chkG.error || (!chkG.ok && chkG.sinSku>0))
+    const cuadreG = !!chkG?.ok || (manualG && guiaManual)
+    const choferG = choferes.find(c=>c.id===choferSel)
+    const extG = !cliRetira && !!choferG?.es_externo
+    const salidaGuiaOK = !!guiaPrep && cuadreG && !items.some(i=>i.motivo_no_entrega)
+      && (cliRetira ? (!!guiaFile && !!receptor.trim()) : (!!choferG && (!extG || !!retiroFile)))
+    const fMinSal = sel.despachada_at ? fechaLocal(new Date(sel.despachada_at)) : undefined
+    // Transporte de la salida: choferes de la sucursal, agrupados, + "Retira el cliente"
+    const chofsSuc = choferesDe(sel.sucursal_codigo)
+    const selTransporte = (
+      <select value={cliRetira?RETIRA_CLI:choferSel}
+        onChange={ev=>{ const v=ev.target.value
+          if(v===RETIRA_CLI){ setCliRetira(true); setChoferSel('') } else { setCliRetira(false); setChoferSel(v) } }}
+        style={{...css.select,flex:1,minWidth:200,padding:'8px 10px'}}>
+        <option value="">— transporte * —</option>
+        <option value={RETIRA_CLI}>🙋 Retira el cliente con la guía</option>
+        {chofsSuc.some(c=>!c.es_externo)&&(
+          <optgroup label="🚚 Reparto propio">
+            {chofsSuc.filter(c=>!c.es_externo).map(c=>(
+              <option key={c.id} value={c.id}>{c.nombre} {c.apellido||''}{c.patente?` · ${c.patente}`:''}</option>
+            ))}
+          </optgroup>
+        )}
+        {chofsSuc.some(c=>c.es_externo)&&(
+          <optgroup label="🚛 Transportistas externos">
+            {chofsSuc.filter(c=>c.es_externo).map(c=>(
+              <option key={c.id} value={c.id}>
+                {c.nombre} {c.apellido||''}{c.patente?` · ${c.patente}`:''}{c.empresa_transporte?` — ${c.empresa_transporte}`:''}
+              </option>
+            ))}
+          </optgroup>
+        )}
+      </select>
+    )
+    // Fecha real de recepción según la guía (por defecto hoy)
+    const campoFecha = (
+      <label style={{display:'inline-flex',alignItems:'center',gap:6,fontSize:11,fontWeight:700,color:'#3A3A3C'}}
+        title="Fecha en que el cliente recibió, según la guía firmada. Si fue otro día, cámbiala: el ERP registra la entrega en esa fecha.">
+        Recibió el
+        <input type="date" value={fechaRecep||fechaLocal()} min={fMinSal} max={fechaLocal()}
+          onChange={ev=>setFechaRecep(ev.target.value)}
+          style={{...css.input,width:150,padding:'7px 8px',fontSize:12}}/>
+      </label>
+    )
+    // Datos de quien retira cuando el cliente se lleva el despacho con la guía
+    const camposRetiraCli = (
+      <div style={{marginTop:6,padding:'8px 10px',borderRadius:8,background:'#1E7A4408',border:'1px solid #1E7A4430'}}>
+        <div style={{fontSize:10,fontWeight:800,color:'#248A3D',marginBottom:5,letterSpacing:'0.03em'}}>
+          🙋 RETIRA EL CLIENTE — sube la guía firmada por quien retira; la entrega queda cerrada en el acto
+        </div>
+        <div style={{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center'}}>
+          <input type="file" accept="image/*,application/pdf" onChange={ev=>setGuiaFile(ev.target.files?.[0]||null)}
+            style={{fontSize:11.5,flex:1,minWidth:180}}/>
+          <input value={receptor} onChange={ev=>setReceptor(ev.target.value)}
+            placeholder="Retira (según guía) *" style={{...css.input,width:170,padding:'8px 10px'}}/>
+          <input value={receptorRut} onChange={ev=>setReceptorRut(ev.target.value)}
+            placeholder="RUT (opc.)" style={{...css.input,width:110,padding:'8px 10px'}}/>
+          {campoFecha}
+        </div>
+        {guiaFile&&<div style={{fontSize:10.5,color:'#248A3D',fontWeight:700,marginTop:4}}>📎 {guiaFile.name}</div>}
+      </div>
+    )
 
     return (
       <div style={{display:'flex',flexDirection:'column',height:'100%'}}>
@@ -1411,7 +1756,7 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
         </div>
 
         {/* Scan-to-pick */}
-        {enPicking&&(
+        {enPicking&&!usaGuia&&(
           <div style={{padding:'8px 14px',borderBottom:'1px solid #E5E7EB',background:'#6941C608'}}>
             <div style={{display:'flex',gap:8,alignItems:'center'}}>
               <span style={{fontSize:14}}>📷</span>
@@ -1518,11 +1863,96 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
 
         {/* Pie por fase */}
         <div style={{padding:'10px 14px',borderTop:'1px solid #E5E7EB',background:'#FAFAFC'}}>
-          {sel.estado==='pendiente'&&(
+          {/* MODO GUÍA · la sucursal pickea con la guía BSALE impresa (La Granja) */}
+          {modoGuia&&!sel.bsale_guia_id&&(
+            <div style={{marginBottom:8,padding:'7px 10px',borderRadius:8,background:'#175CD30D',
+              border:'1px solid #175CD330',fontSize:11,color:'#175CD3',fontWeight:700,lineHeight:1.4}}>
+              📄 Esta sucursal despacha con la guía de BSALE. Emítela desde la venta en BSALE: el ERP la vincula
+              sola en unos minutos y aquí aparece la salida en un paso. Mientras tanto puedes usar el flujo normal.
+            </div>
+          )}
+          {modoGuia&&sel.bsale_guia_id&&guiaNormal&&(
+            <div style={{marginBottom:8,fontSize:11,color:'#767A83'}}>
+              Usando el flujo ítem por ítem ·{' '}
+              <span onClick={()=>setGuiaNormal(false)} style={{color:'#175CD3',fontWeight:800,cursor:'pointer'}}>volver a la salida con guía</span>
+            </div>
+          )}
+          {usaGuia&&(
+            <div>
+              <div style={{padding:'8px 10px',borderRadius:9,background:'#175CD308',border:'1px solid #175CD330',marginBottom:8}}>
+                <div style={{fontSize:10,fontWeight:800,color:'#175CD3',marginBottom:6,letterSpacing:'0.03em'}}>
+                  📄 SALIDA CON GUÍA N° <span style={{fontFamily:'monospace',fontSize:11.5}}>{sel.guia_numero||'—'}</span>
+                  <span style={{color:'#767A83',fontWeight:600}}> · la guía de BSALE es la hoja de picking y el respaldo de la carga</span>
+                </div>
+                {/* 1 · cuadre guía vs venta */}
+                <div style={{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap',marginBottom:6}}>
+                  <button style={{...btMini(chkG?.ok?'#1E7A4415':'#175CD3', chkG?.ok?'#248A3D':'#fff'),padding:'7px 12px'}}
+                    disabled={busy||chkG?.cargando} onClick={cuadrarGuia}>
+                    {chkG?.cargando?'⏳ Consultando la guía en BSALE…':chkG?'↻ Volver a cuadrar':'🔎 Cuadrar guía con la venta'}
+                  </button>
+                  {chkG?.ok&&<span style={{fontSize:11,fontWeight:800,color:'#248A3D'}}>✅ La guía cubre toda la venta ({chkG.lineasGuia} líneas)</span>}
+                  {chkG?.error&&<span style={{fontSize:11,fontWeight:700,color:'#B25E09'}}>⚠ No se pudo consultar la guía en BSALE: {chkG.error}</span>}
+                </div>
+                {chkG&&!chkG.ok&&!chkG.error&&chkG.faltan?.length>0&&(
+                  <div style={{fontSize:10.5,color:chkG.sinSku?'#B25E09':'#C93400',fontWeight:700,marginBottom:6,lineHeight:1.4}}>
+                    {chkG.sinSku?'⚠ No se pudo identificar parte de la guía. Revisa estos productos a mano: '
+                      :'🚫 La guía no cubre la venta — no sale un despacho incompleto: '}
+                    {chkG.faltan.map(f=>`${f.producto} (venta ${f.venta} · guía ${f.guia})`).join(' · ')}
+                  </div>
+                )}
+                {manualG&&(
+                  <label style={{display:'flex',alignItems:'center',gap:6,fontSize:11,fontWeight:700,color:'#3A3A3C',marginBottom:6,cursor:'pointer'}}>
+                    <input type="checkbox" checked={guiaManual} onChange={ev=>setGuiaManual(ev.target.checked)}/>
+                    Revisé la carga contra la guía y está completa (queda registrado a mi nombre)
+                  </label>
+                )}
+                {/* 2 · quién preparó + transporte */}
+                <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
+                  <select value={guiaPrep} onChange={ev=>setGuiaPrep(ev.target.value)}
+                    style={{...css.select,flex:1,minWidth:170,padding:'8px 10px'}}>
+                    <option value="">— quién preparó * —</option>
+                    {(trabsDeSuc(sel.sucursal_codigo).length?trabsDeSuc(sel.sucursal_codigo):trabs).map(t=>(
+                      <option key={t.id} value={t.id}>{t.nombre} {t.apellido||''}</option>
+                    ))}
+                  </select>
+                  {selTransporte}
+                </div>
+                {extG&&(
+                  <div style={{marginTop:6,padding:'7px 10px',borderRadius:8,background:'#B25E0912',border:'1px solid #B25E0940'}}>
+                    <div style={{fontSize:10,fontWeight:800,color:'#B25000',marginBottom:5}}>
+                      🚛 {choferG?.empresa_transporte||'Transporte externo'} — sube la guía firmada por el transportista al llevarse la carga *
+                    </div>
+                    <input type="file" accept="image/*,application/pdf" onChange={ev=>setRetiroFile(ev.target.files?.[0]||null)}
+                      style={{fontSize:11.5,width:'100%'}}/>
+                    {retiroFile&&<div style={{fontSize:10.5,color:'#248A3D',fontWeight:700,marginTop:4}}>📎 {retiroFile.name}</div>}
+                  </div>
+                )}
+                {cliRetira&&camposRetiraCli}
+              </div>
+              <button style={{...btMini(salidaGuiaOK?(cliRetira?'#1E7A44':'#175CD3'):'#E5E7EB', salidaGuiaOK?'#fff':'#767A83'),
+                width:'100%',padding:'11px 0',fontSize:13}}
+                disabled={!salidaGuiaOK||busy} onClick={salidaConGuia}>
+                {busy?'Registrando…'
+                  :!cuadreG?'Cuadra la guía con la venta'
+                  :items.some(i=>i.motivo_no_entrega)?'🚫 Hay productos con faltante — no sale incompleto'
+                  :!guiaPrep?'Indica quién preparó'
+                  :!cliRetira&&!choferG?'Elige el transporte'
+                  :extG&&!retiroFile?'Adjunta la guía firmada por el transportista'
+                  :cliRetira&&(!guiaFile||!receptor.trim())?'Adjunta la guía firmada y quién retira'
+                  :cliRetira?`✅ ENTREGAR AL CLIENTE CON LA GUÍA ${sel.guia_numero||''}`
+                  :`🚚 REGISTRAR SALIDA CON LA GUÍA ${sel.guia_numero||''}`}
+              </button>
+              <div style={{marginTop:6,fontSize:10.5,color:'#767A83'}}>
+                ¿Necesitas validar producto por producto?{' '}
+                <span onClick={()=>setGuiaNormal(true)} style={{color:'#175CD3',fontWeight:800,cursor:'pointer'}}>usar el flujo ítem por ítem</span>
+              </div>
+            </div>
+          )}
+          {sel.estado==='pendiente'&&!usaGuia&&(
             <button style={{...btMini('#175CD3','#fff'),width:'100%',padding:'10px 0',fontSize:13}}
               disabled={busy} onClick={()=>tomar(sel)}>🏃 Tomar esta orden e imprimir la hoja</button>
           )}
-          {enPicking&&(
+          {enPicking&&!usaGuia&&(
             <div style={{display:'flex',gap:8}}>
               <button style={{...btMini('#6941C618','#6941C6'),flex:1,padding:'9px 0'}} disabled={busy} onClick={validarTodo}>
                 ✓ Validar todo lo restante
@@ -1615,7 +2045,7 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
           )}
 
           {/* DESPACHO · PASO SALIDA: chofer + N° guía BSALE obligatorios */}
-          {enSalida&&(
+          {enSalida&&!usaGuia&&(
             <div>
               {faltantes.length>0&&(
                 <div style={{padding:'9px 11px',borderRadius:9,background:'#B4231810',border:'1px solid #B4231835',marginBottom:8}}>
@@ -1635,32 +2065,12 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
                     <span style={{marginLeft:8,color:'#C93400'}}>· ⏳ POR COBRAR {sel.despacho_valor?fmtCLP(sel.despacho_valor):''} — recauda el chofer</span>}
                 </div>
                 <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
-                  <select value={choferSel} onChange={e=>setChoferSel(e.target.value)}
-                    style={{...css.select,flex:1,minWidth:200,padding:'8px 10px'}}>
-                    <option value="">— chofer que despacha * —</option>
-                    {choferes.some(c=>!c.es_externo)&&(
-                      <optgroup label="🚚 Reparto propio">
-                        {choferes.filter(c=>!c.es_externo).map(c=>(
-                          <option key={c.id} value={c.id}>
-                            {c.nombre} {c.apellido||''}{c.patente?` · ${c.patente}`:''}
-                          </option>
-                        ))}
-                      </optgroup>
-                    )}
-                    {choferes.some(c=>c.es_externo)&&(
-                      <optgroup label="🚛 Transportistas externos">
-                        {choferes.filter(c=>c.es_externo).map(c=>(
-                          <option key={c.id} value={c.id}>
-                            {c.nombre} {c.apellido||''}{c.patente?` · ${c.patente}`:''}{c.empresa_transporte?` — ${c.empresa_transporte}`:''}
-                          </option>
-                        ))}
-                      </optgroup>
-                    )}
-                  </select>
+                  {selTransporte}
                   <input value={guiaNum} onChange={e=>setGuiaNum(e.target.value)}
                     placeholder="N° guía de despacho *" style={{...css.input,width:180,padding:'8px 10px',fontFamily:'monospace',fontWeight:700}}/>
                 </div>
-                {(()=>{ const ch = choferes.find(c=>c.id===choferSel)
+                {cliRetira&&camposRetiraCli}
+                {!cliRetira&&(()=>{ const ch = choferes.find(c=>c.id===choferSel)
                   return ch?.es_externo&&(
                     <div style={{marginTop:6,padding:'7px 10px',borderRadius:8,background:'#B25E0912',
                       border:'1px solid #B25E0940',fontSize:11,color:'#B25000',fontWeight:700}}>
@@ -1669,17 +2079,28 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
                       la guía firmada por el cliente.
                     </div>
                   )})()}
-                {!choferes.length&&<div style={{fontSize:10.5,color:'#C93400',fontWeight:700,marginTop:4}}>
-                  Sin choferes activos — cárgalos en el módulo de Choferes</div>}
+                {!chofsSuc.length&&<div style={{fontSize:10.5,color:'#C93400',fontWeight:700,marginTop:4}}>
+                  Sin choferes activos para esta sucursal — cárgalos en Choferes y transportistas</div>}
               </div>
-              <button style={{...btMini(salidaOK?'#7F56D9':'#E5E7EB', salidaOK?'#fff':'#767A83'),
-                width:'100%',padding:'11px 0',fontSize:13}}
-                disabled={!salidaOK||busy} onClick={registrarSalida}>
-                {faltantes.length>0?'🚫 Pedido incompleto — no se despacha parcial'
-                  :!choferSel?'Selecciona el chofer'
-                  :!guiaNum.trim()?'Registra el N° de guía de despacho'
-                  :`🚚 REGISTRAR SALIDA A RUTA — guía ${guiaNum.trim()}`}
-              </button>
+              {cliRetira
+              ? <button style={{...btMini(retiraOK?'#1E7A44':'#E5E7EB', retiraOK?'#fff':'#767A83'),
+                  width:'100%',padding:'11px 0',fontSize:13}}
+                  disabled={!retiraOK||genPdf} onClick={entregarRetiraCliente}>
+                  {genPdf?'Cerrando…'
+                    :faltantes.length>0?'🚫 Pedido incompleto — no se entrega parcial'
+                    :!guiaNum.trim()?'Registra el N° de guía de despacho'
+                    :!guiaFile?'Adjunta la guía firmada por el cliente'
+                    :!receptor.trim()?'Indica quién retira (según la guía)'
+                    :`✅ ENTREGAR AL CLIENTE CON LA GUÍA ${guiaNum.trim()}`}
+                </button>
+              : <button style={{...btMini(salidaOK?'#7F56D9':'#E5E7EB', salidaOK?'#fff':'#767A83'),
+                  width:'100%',padding:'11px 0',fontSize:13}}
+                  disabled={!salidaOK||busy} onClick={registrarSalida}>
+                  {faltantes.length>0?'🚫 Pedido incompleto — no se despacha parcial'
+                    :!choferSel?'Selecciona el transporte'
+                    :!guiaNum.trim()?'Registra el N° de guía de despacho'
+                    :`🚚 REGISTRAR SALIDA A RUTA — guía ${guiaNum.trim()}`}
+                </button>}
               {rechazoEdit===null
                 ? <button style={{...btMini('#B4231812','#C93400'),width:'100%',padding:'8px 0',marginTop:8}}
                     onClick={()=>setRechazoEdit('')}>✗ Rechazar picking — hay un error en lo preparado</button>
@@ -1703,14 +2124,16 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
                 const dias = sel.despachada_at
                   ? Math.floor((Date.now()-new Date(sel.despachada_at))/86400000) : null
                 const ext = !!sel.transporte_externo
-                const c = ext?'#B25E09':'#7F56D9'
+                const cli = !!sel.retira_cliente
+                const c = cli?'#1E7A44':ext?'#B25E09':'#7F56D9'
                 return (
                   <div style={{marginBottom:8,padding:'8px 10px',borderRadius:9,
                     background:c+'0D',border:`1px solid ${c}40`,fontSize:11.5}}>
-                    <b style={{color:c}}>{ext?'🚛 CON TRANSPORTE EXTERNO':'🚚 EN RUTA'}</b>
+                    <b style={{color:c}}>{cli?'🙋 RETIRA EL CLIENTE':ext?'🚛 CON TRANSPORTE EXTERNO':'🚚 EN RUTA'}</b>
                     {ext&&sel.externo_empresa&&<> · <b>{sel.externo_empresa}</b></>}
                     {' '}— guía <b style={{fontFamily:'monospace'}}>{sel.guia_numero||'—'}</b>
-                    {sel.chofer_nombre&&<> · {sel.chofer_nombre}{sel.chofer_patente?` (${sel.chofer_patente})`:''}</>}
+                    {!cli&&sel.chofer_nombre&&<> · {sel.chofer_nombre}{sel.chofer_patente?` (${sel.chofer_patente})`:''}</>}
+                    {sel.picking_por_guia&&<> · <span style={{color:'#175CD3',fontWeight:700}}>picking con guía</span></>}
                     {sel.despachada_at&&<> · salió {new Date(sel.despachada_at).toLocaleString('es-CL',{dateStyle:'short',timeStyle:'short'})}</>}
                     {dias!=null&&dias>=3&&
                       <span style={{marginLeft:6,fontWeight:900,color:dias>=8?'#B42318':'#B25000'}}>
@@ -1727,24 +2150,29 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
               {sel.transporte_externo&&(
                 <div style={{marginBottom:8,padding:'8px 10px',borderRadius:9,background:'#B25E0908',border:'1px solid #B25E0930'}}>
                   <div style={{fontSize:10,fontWeight:800,color:'#B25000',marginBottom:5,letterSpacing:'0.03em'}}>
-                    1️⃣ RETIRO DEL TRANSPORTISTA — comprobante firmado al llevarse la carga
+                    1️⃣ RETIRO DEL TRANSPORTISTA — documento firmado al llevarse la carga
                   </div>
                   {sel.retiro_comprobante_url
                     ? <div style={{fontSize:11.5,color:'#248A3D',fontWeight:700}}>
-                        ✅ Archivado {sel.retiro_comprobante_at?new Date(sel.retiro_comprobante_at).toLocaleDateString('es-CL'):''}
+                        ✅ {RETIRO_TIPO_L(sel.retiro_comprobante_tipo)} · {sel.retiro_comprobante_at?new Date(sel.retiro_comprobante_at).toLocaleDateString('es-CL'):''}
                         {sel.retiro_comprobante_por?` por ${sel.retiro_comprobante_por}`:''} ·{' '}
                         <a href={sel.retiro_comprobante_url} target="_blank" rel="noreferrer"
-                          style={{color:'#175CD3',fontWeight:800}}>🖋 Ver comprobante</a>
+                          style={{color:'#175CD3',fontWeight:800}}>🖋 Ver</a>
                       </div>
                     : <div style={{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center'}}>
+                        <select value={retiroTipo} onChange={e=>setRetiroTipo(e.target.value)}
+                          style={{...css.select,width:250,padding:'6px 8px',fontSize:11.5}}>
+                          {RETIRO_TIPOS.map(t=><option key={t.k} value={t.k}>{t.l}</option>)}
+                        </select>
                         <input type="file" accept="image/*,application/pdf"
-                          onChange={e=>{ const f=e.target.files?.[0]||null; setRetiroFile(f); if(f) subirComprobanteRetiro(f) }}
+                          onChange={e=>{ const f=e.target.files?.[0]||null; e.target.value=''; setRetiroFile(f); if(f) subirComprobanteRetiro(f, sel, retiroTipo) }}
                           style={{fontSize:11.5,flex:1,minWidth:170}}/>
                         <Bt v="gry" sm onClick={()=>comprobanteRetiroPDF(sel, items)}>🖨 Reimprimir</Bt>
                       </div>}
                   {!sel.retiro_comprobante_url&&
                     <div style={{fontSize:10,color:'#767A83',marginTop:4}}>
-                      Sube la copia que firmó el transportista. No bloquea el cierre, pero es el respaldo de que la carga salió de bodega.
+                      Vale el comprobante de retiro del ERP, la guía de despacho o la hoja de picking, firmados por el transportista.
+                      No bloquea el cierre; mientras falte, el despacho figura pendiente en Respaldos.
                     </div>}
                 </div>
               )}
@@ -1759,6 +2187,7 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
                     style={{fontSize:11.5,flex:1,minWidth:180}}/>
                   <input value={receptor} onChange={e=>setReceptor(e.target.value)}
                     placeholder="Recibió (según guía) *" style={{...css.input,width:180,padding:'8px 10px'}}/>
+                  {campoFecha}
                 </div>
                 {guiaFile&&<div style={{fontSize:10.5,color:'#248A3D',fontWeight:700,marginTop:4}}>📎 {guiaFile.name}</div>}
               </div>
@@ -1777,7 +2206,10 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
             <div style={{fontSize:12,color:'#767A83',display:'flex',gap:12,alignItems:'center',flexWrap:'wrap'}}>
               {sel.estado==='entregada'&&<>
                 <span>✅ Entregada a <b>{sel.receptor_nombre}</b> por {sel.entregado_por}</span>
-                {sel.chofer_nombre&&<span>🚛 {sel.chofer_nombre}{sel.chofer_patente?` · ${sel.chofer_patente}`:''}</span>}
+                {sel.retira_cliente
+                  ? <span>🙋 Retiró el cliente con la guía</span>
+                  : sel.chofer_nombre&&<span>🚛 {sel.chofer_nombre}{sel.chofer_patente?` · ${sel.chofer_patente}`:''}{sel.externo_empresa?` · ${sel.externo_empresa}`:''}</span>}
+                {sel.retiro_comprobante_url&&<a href={sel.retiro_comprobante_url} target="_blank" rel="noreferrer" style={{color:'#B25000',fontWeight:700}}>🖋 Retiro</a>}
                 {sel.guia_numero&&<span style={{fontFamily:'monospace',fontWeight:700}}>📋 Guía {sel.guia_numero}</span>}
                 {sel.modalidad_entrega==='despacho'&&sel.despacho_pago==='por_pagar'&&
                   <span style={{color:'#C93400',fontWeight:800}}>💰 Recaudó {fmtCLP(sel.despacho_valor)}</span>}
@@ -1819,10 +2251,30 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
             o.vendedor_nombre,o.pickeador_nombre,o.chofer_nombre,o.externo_empresa]
       .some(v=>v&&normBusq(v).includes(busq))
   }
+  // ── FILTRO DE FECHA de las bandejas (11-12-2026, Christian Reyes) ─────────
+  // Inmediata y Por despachar: fecha de emisión del documento · En ruta: fecha de salida.
+  // "Todo" por defecto; lo que queda fuera del período se cuenta para no esconder atrasos.
+  const rangoCola = (()=>{
+    if(colaRango==='todo') return null
+    const h0 = new Date(); h0.setHours(0,0,0,0)
+    if(colaRango==='hoy') return [h0, null]
+    if(colaRango==='7d')  return [new Date(h0.getTime()-6*86400000), null]
+    if(colaRango==='30d') return [new Date(h0.getTime()-29*86400000), null]
+    return [colaD1?new Date(colaD1+'T00:00:00'):null, colaD2?new Date(colaD2+'T23:59:59'):null]
+  })()
+  const fechaCola = o=> o.estado==='despachada' ? (o.despachada_at||o.emitida_at||o.recibida_at) : (o.emitida_at||o.recibida_at)
+  const pasaFecha = o=>{
+    if(!rangoCola) return true
+    const t = fechaCola(o); if(!t) return false
+    const d = new Date(t)
+    return (!rangoCola[0]||d>=rangoCola[0]) && (!rangoCola[1]||d<=rangoCola[1])
+  }
   const nSegundaTotal = activasAll.filter(o=>o.tiene_segunda).length
-  const inmediatas = activasAll.filter(o=>o.tipo_entrega!=='programada').filter(pasaSeg).filter(pasaTxt)
-  const programadasAll = activasAll.filter(o=>o.tipo_entrega==='programada').filter(pasaSeg).filter(pasaTxt)
+  const inmediatasSF = activasAll.filter(o=>o.tipo_entrega!=='programada').filter(pasaSeg).filter(pasaTxt)
+  const inmediatas = inmediatasSF.filter(pasaFecha)
+  const programadasAllSF = activasAll.filter(o=>o.tipo_entrega==='programada').filter(pasaSeg).filter(pasaTxt)
     .sort((a,b)=>(a.fecha_programada||'9999').localeCompare(b.fecha_programada||'9999'))
+  const programadasAll = programadasAllSF.filter(pasaFecha)
   // GATE COMERCIAL: una cotización existe para bodega SOLO cuando el vendedor
   // la registró en el módulo Despachos de la app Comercial (despacho_registrado_at).
   // Las no registradas se OCULTAN de la operación (evita confusión); los roles
@@ -1835,11 +2287,18 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
   const [verPorConf,setVerPorConf]=useState(false)
   // BANDEJA EN RUTA: las despachadas esperando acreditar la entrega del cliente.
   // Antes no se listaban en ninguna parte — se despachaban y desaparecían.
-  const enRutaCola = ordenes.filter(o=>o.estado==='despachada').filter(pasaSeg).filter(pasaTxt)
+  const enRutaColaSF = ordenes.filter(o=>o.estado==='despachada').filter(pasaSeg).filter(pasaTxt)
     .sort((a,b)=>String(a.despachada_at||'').localeCompare(String(b.despachada_at||'')))
+  const enRutaCola = enRutaColaSF.filter(pasaFecha)
   const diasFuera = o=> o.despachada_at
     ? Math.floor((Date.now()-new Date(o.despachada_at))/86400000) : null
-  const enRutaAtrasadas = enRutaCola.filter(o=>(diasFuera(o)??0)>=8).length
+  const enRutaAtrasadas = enRutaColaSF.filter(o=>(diasFuera(o)??0)>=8).length   // los atrasos se ven siempre
+  const programadasSF = programadasAllSF.filter(o=>!esPorConfirmar(o))
+  const fueraPeriodo = {
+    inmediata:  inmediatasSF.length - inmediatas.length,
+    programada: programadasSF.length - programadas.length,
+    enruta:     enRutaColaSF.length - enRutaCola.length,
+  }
   const activas = bandeja==='enruta'?enRutaCola:bandeja==='programada'?programadas:inmediatas
   const hoy0 = new Date(); hoy0.setHours(0,0,0,0)
   const entregadasHoy = ordenes.filter(o=>o.estado==='entregada'&&new Date(o.entregada_at)>=hoy0)
@@ -1852,15 +2311,38 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
   const anuladasV      = anuladas.filter(pasaTxt)
   const desistidasV    = desistidas.filter(pasaTxt)
   // Coincidencias en las bandejas que NO se están viendo (para avisar dónde está el doc)
+  // (se cuentan sin el filtro de fecha: el buscador encuentra el documento esté donde esté)
   const otrasBandejas = busq ? [
-    {k:'inmediata',  l:'⚡ ENTREGA INMEDIATA', c:'#175CD3', n:inmediatas.length},
-    {k:'programada', l:'🚚 POR DESPACHAR',     c:'#6941C6', n:programadas.length},
-    {k:'enruta',     l:'🚛 EN RUTA',           c:'#7F56D9', n:enRutaCola.length},
+    {k:'inmediata',  l:'⚡ ENTREGA INMEDIATA', c:'#175CD3', n:inmediatasSF.length},
+    {k:'programada', l:'🚚 POR DESPACHAR',     c:'#6941C6', n:programadasSF.length},
+    {k:'enruta',     l:'🚛 EN RUTA',           c:'#7F56D9', n:enRutaColaSF.length},
   ].filter(b=>b.k!==bandeja&&b.n>0) : []
   const nOtraBandeja = otrasBandejas.reduce((s,b)=>s+b.n,0)
-  const progVencidas = programadas.filter(o=>o.fecha_programada&&o.fecha_programada<=hoyISO()).length
+  const progVencidas = programadasSF.filter(o=>o.fecha_programada&&o.fecha_programada<=hoyISO()).length
 
-  const FilaCola = ({o, terminada=false})=>{
+  // ── Panel sincronizado con la lista (11-12-2026, caso 66129 que mostraba la #24575) ──
+  // Al buscar o cambiar de bandeja, período o filtro: con un solo resultado se abre
+  // solo; si la orden abierta no está en la lista visible, el panel se limpia (así no
+  // se sube un respaldo a la orden equivocada). Los cambios en vivo no tocan la
+  // selección: la orden en la que se está trabajando no se pierde.
+  const visiblesCola = [...activas,
+    ...(bandeja==='programada'&&esCD&&(verPorConf||!!busq)?porConfirmar:[]),
+    ...(bandeja==='inmediata'?[...entregadasHoyV.slice(0,15),...anuladasV.slice(0,8),...desistidasV.slice(0,8)]:[])]
+  const visiblesRef = useRef(visiblesCola)
+  visiblesRef.current = visiblesCola
+  const activasRef = useRef(activas)
+  activasRef.current = activas
+  useEffect(()=>{
+    if(tabVista!=='cola') return
+    const act = activasRef.current
+    if(busq && act.length===1){ setSelId(act[0].id); return }
+    setSelId(id=> (id && !visiblesRef.current.some(o=>o.id===id)) ? null : id)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[busq, bandeja, colaRango, colaD1, colaD2, filSeg])
+
+  // Fila de la cola. Se llama como función (no como <Componente/>): definida dentro
+  // de PickingView, como componente se desmontaba y volvía a montar en cada refresco.
+  const filaCola = (o, terminada=false)=>{
     const m = minsDesde(o.recibida_at)
     const e = EST_PICK[o.estado]||{l:o.estado,c:'#767A83'}
     const activaSel = selId===o.id
@@ -1870,7 +2352,7 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
     const cRuta = dFuera==null?'#7F56D9':dFuera>=8?'#B42318':dFuera>=3?'#B25E09':'#7F56D9'
     const vencida = esProg&&o.fecha_programada&&o.fecha_programada<=hoyISO()
     return (
-      <tr onClick={()=>setSelId(o.id)}
+      <tr key={o.id} onClick={()=>setSelId(o.id)}
         style={{cursor:'pointer', opacity:terminada?0.6:1,
           background: activaSel?'#175CD310': o.urgente&&!terminada?'#B4231806':'transparent'}}>
         <td style={{...td,borderLeft:`3px solid ${activaSel?'#175CD3':terminada?'#E5E7EB':esRuta?cRuta:esProg?(vencida?'#B42318':'#6941C6'):semaforo(m)}`}}>
@@ -1906,10 +2388,11 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
             background:'#B25E0918',borderRadius:5,padding:'1px 5px',marginTop:1,width:'fit-content'}}>
             ⚠ Incluye productos de segunda selección</span>}
           {o.estado==='despachada'
-            ?<span style={{fontSize:9.5,color:o.transporte_externo?'#B25000':'#7F56D9',fontWeight:800,display:'block'}}>
-               {o.transporte_externo?'🚛':'🚚'} guía {o.guia_numero||'—'}
-               {o.transporte_externo&&o.externo_empresa?` · ${o.externo_empresa}`:o.chofer_nombre?` · ${o.chofer_nombre}`:''}
-               {o.transporte_externo&&!o.retiro_comprobante_url&&<span style={{color:'#B25E09'}}> · sin comprobante de retiro</span>}
+            ?<span style={{fontSize:9.5,color:o.retira_cliente?'#1E7A44':o.transporte_externo?'#B25000':'#7F56D9',fontWeight:800,display:'block'}}>
+               {o.retira_cliente?'🙋':o.transporte_externo?'🚛':'🚚'} guía {o.guia_numero||'—'}
+               {o.retira_cliente?' · retira el cliente — falta la guía firmada'
+                 :o.transporte_externo&&o.externo_empresa?` · ${o.externo_empresa}`:o.chofer_nombre?` · ${o.chofer_nombre}`:''}
+               {o.transporte_externo&&!o.retiro_comprobante_url&&<span style={{color:'#B25E09'}}> · sin retiro firmado</span>}
              </span>
             :esProg&&o.modalidad_entrega==='despacho'&&(o.despacho_registrado_at
             ?<span style={{fontSize:9.5,color:'#767A83',display:'block'}}>{o.despacho_comuna||o.despacho_direccion||''}</span>
@@ -2505,6 +2988,7 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
                 ['programada','🚚','POR DESPACHAR',programadas.length,'#6941C6',progVencidas?`${progVencidas} para hoy ⚠`:''],
                 ['enruta','🚛','EN RUTA',enRutaCola.length,'#7F56D9',enRutaAtrasadas?`${enRutaAtrasadas} +8 días ⚠`:'']].map(([k,ic,l,n,c,extra])=>(
                 <button key={k} onClick={()=>setBandeja(k)}
+                  title={fueraPeriodo[k]?`${fueraPeriodo[k]} más fuera del período elegido`:undefined}
                   style={{flex:1,padding:'10px 6px',border:'none',borderRadius:10,cursor:'pointer',
                     display:'flex',alignItems:'center',justifyContent:'center',gap:8,
                     background:bandeja===k?c:'#EFEFF4',transition:'background 0.15s'}}>
@@ -2512,6 +2996,7 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
                   <span style={{fontSize:11.5,fontWeight:900,letterSpacing:'0.03em',color:bandeja===k?'#fff':'#6E6E73'}}>{l}</span>
                   <span style={{fontSize:11.5,fontWeight:900,minWidth:22,padding:'1px 7px',borderRadius:10,
                     background:bandeja===k?'rgba(255,255,255,0.25)':'#fff',color:bandeja===k?'#fff':c}}>{n}</span>
+                  {fueraPeriodo[k]>0&&<span style={{fontSize:9.5,fontWeight:800,color:bandeja===k?'rgba(255,255,255,0.8)':'#767A83'}}>+{fueraPeriodo[k]} fuera</span>}
                   {extra&&<span style={{fontSize:9.5,fontWeight:800,color:bandeja===k?'#FFD60A':'#B25E09'}}>{extra}</span>}
                 </button>
               ))}
@@ -2556,6 +3041,19 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
                       fontSize:13,fontWeight:900,color:'#767A83',lineHeight:1,padding:'2px 4px'}}>✕</button>
                 )}
               </div>
+              {/* Período: emisión en Inmediata y Por despachar · salida en En ruta */}
+              <div title={bandeja==='enruta'?'Filtra por fecha de salida a ruta':'Filtra por fecha de emisión del documento'}
+                style={{display:'inline-flex',background:'#EFEFF4',borderRadius:8,padding:2,flexShrink:0}}>
+                {[['todo','Todo'],['hoy','Hoy'],['7d','7 días'],['30d','30 días'],['rango','Rango']].map(([k,l])=>(
+                  <button key={k} onClick={()=>setColaRango(k)}
+                    style={{padding:'4px 8px',borderRadius:6,border:'none',fontSize:10.5,fontWeight:800,cursor:'pointer',
+                      background:colaRango===k?'#fff':'transparent',color:colaRango===k?'#1C1C1E':'#767A83',whiteSpace:'nowrap'}}>{l}</button>
+                ))}
+              </div>
+              {colaRango==='rango'&&(<span style={{display:'inline-flex',gap:4,alignItems:'center',flexShrink:0}}>
+                <input type="date" value={colaD1} onChange={e=>setColaD1(e.target.value)} style={{...css.input,padding:'4px 6px',fontSize:11,width:128}}/>
+                <input type="date" value={colaD2} onChange={e=>setColaD2(e.target.value)} style={{...css.input,padding:'4px 6px',fontSize:11,width:128}}/>
+              </span>)}
               {busq&&(
                 <span style={{fontSize:11,fontWeight:800,whiteSpace:'nowrap',
                   color:activas.length?(bandeja==='programada'?'#6941C6':'#175CD3'):'#B42318'}}>
@@ -2574,15 +3072,18 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
                 <th style={th}>ESTADO</th><th style={{...th,textAlign:'right'}}></th>
               </tr></thead>
               <tbody>
-                {activas.map(o=><FilaCola key={o.id} o={o}/>)}
+                {activas.map(o=>filaCola(o))}
                 {!activas.length&&(
                   <tr><td colSpan={sucSel==='todas'?8:7} style={{...td,textAlign:'center',padding:'28px 0',color:'#767A83'}}>
+                    {fueraPeriodo[bandeja]>0&&<div style={{marginBottom:8,fontSize:11,fontWeight:800,color:'#B25E09'}}>
+                      {fueraPeriodo[bandeja]} fuera del período elegido ·{' '}
+                      <span onClick={()=>setColaRango('todo')} style={{color:'#175CD3',cursor:'pointer'}}>ver todo</span></div>}
                     {busq
                       ? <>🔍 Sin coincidencias para <b style={{color:'#1C1C1E'}}>«{colaTxt.trim()}»</b> en esta bandeja
                           {otrasBandejas.length>0&&(
                             <div style={{marginTop:8,display:'flex',gap:6,justifyContent:'center',flexWrap:'wrap'}}>
                               {otrasBandejas.map(b=>(
-                                <button key={b.k} onClick={()=>setBandeja(b.k)}
+                                <button key={b.k} onClick={()=>{ setBandeja(b.k); setColaRango('todo') }}
                                   style={{padding:'6px 14px',borderRadius:9,border:'none',cursor:'pointer',fontSize:11.5,fontWeight:900,
                                     background:b.c,color:'#fff'}}>
                                   {b.n} en {b.l} → ver
@@ -2608,15 +3109,15 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
                         invisibles para la operación hasta que el vendedor las registre en Despachos · 7+ días se anulan solas</span>
                       <span style={{float:'right',fontWeight:900}}>{busq?'🔍 resultados':verPorConf?'▲ plegar':'▼ ver'}</span>
                     </td></tr>
-                  {(verPorConf||!!busq)&&porConfirmar.map(o=><FilaCola key={o.id} o={o}/>)}
+                  {(verPorConf||!!busq)&&porConfirmar.map(o=>filaCola(o))}
                 </>)}
                 {bandeja==='inmediata'&&(entregadasHoyV.length>0||anuladasV.length>0||desistidasV.length>0)&&(
                   <tr><td colSpan={sucSel==='todas'?8:7} style={{...th,fontSize:9,paddingTop:10}}>
                     TERMINADAS HOY · {entregadasHoyV.length} entregadas{anuladasV.length?` · ${anuladasV.length} anuladas`:''}{desistidasV.length?` · ${desistidasV.length} desistidas`:''}</td></tr>
                 )}
-                {bandeja==='inmediata'&&entregadasHoyV.slice(0,15).map(o=><FilaCola key={o.id} o={o} terminada/>)}
-                {bandeja==='inmediata'&&anuladasV.slice(0,8).map(o=><FilaCola key={o.id} o={o} terminada/>)}
-                {bandeja==='inmediata'&&desistidasV.slice(0,8).map(o=><FilaCola key={o.id} o={o} terminada/>)}
+                {bandeja==='inmediata'&&entregadasHoyV.slice(0,15).map(o=>filaCola(o,true))}
+                {bandeja==='inmediata'&&anuladasV.slice(0,8).map(o=>filaCola(o,true))}
+                {bandeja==='inmediata'&&desistidasV.slice(0,8).map(o=>filaCola(o,true))}
               </tbody>
             </table>
           </div>
@@ -2629,29 +3130,43 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
       ))}
 
       {/* TAB RESPALDOS — conciliación documental de comprobantes firmados */}
+      {/* 11-12-2026 (Christian Reyes): los despachos EN RUTA entran siempre como pendientes,
+          de cualquier fecha: deben la guía firmada por el cliente (que cierra la entrega) y,
+          si el transporte es externo, el retiro firmado por el transportista. El período
+          filtra solo lo ya entregado. */}
       {tabVista==='respaldos'&&(()=>{
         if(respLoading||respData===null) return <div style={css.empty}>⏳ Cargando respaldos…</div>
         // filtros
         const txt = respTxt.trim().toLowerCase()
-        // 24-11-2026 · Exento: orden archivada sin respaldo (cierre administrativo,
+        const enRutaR = (o)=> o.estado==='despachada'
+        // 24-11-2026 · Exento: orden entregada y archivada sin respaldo (cierre administrativo,
         // ej. marcha blanca LA). No se exige comprobante y no cuenta como pendiente.
-        const exento = (o)=> !o.respaldo_firmado_url && !!o.archivada
-        const pendiente = (o)=> !o.respaldo_firmado_url && !o.archivada
+        const exento = (o)=> !enRutaR(o) && !o.respaldo_firmado_url && !!o.archivada
+        const sinFirma = (o)=> enRutaR(o) || (!o.respaldo_firmado_url && !o.archivada)
+        // El retiro del transportista se exige mientras el despacho está en ruta; con la
+        // guía firmada por el cliente la entrega ya está acreditada.
+        const sinRetiro = (o)=> enRutaR(o) && !!o.transporte_externo && !o.retiro_comprobante_url
+        const pendiente = (o)=> sinFirma(o) || sinRetiro(o)
         let filas = respData.filter(o=>{
           if(respEstado==='pendientes'&&!pendiente(o)) return false
+          if(respEstado==='enruta'&&!enRutaR(o)) return false
+          if(respEstado==='retiro'&&!sinRetiro(o)) return false
           if(respEstado==='con'&&!o.respaldo_firmado_url) return false
           if(respEstado==='exentos'&&!exento(o)) return false
           if(txt){
-            const blob = `${o.folio} ${o.cliente_nombre||''} ${o.receptor_nombre||''} ${o.guia_numero||''} ${o.chofer_nombre||''}`.toLowerCase()
+            const blob = `${o.folio} ${o.cliente_nombre||''} ${o.cliente_rut||''} ${o.receptor_nombre||''} ${o.guia_numero||''} ${o.chofer_nombre||''} ${o.externo_empresa||''}`.toLowerCase()
             if(!blob.includes(txt)) return false
           }
           return true
         })
-        // orden
+        // orden · FECHA = salida si está en ruta, entrega si ya se entregó
+        const fRef = (o)=> enRutaR(o) ? (o.despachada_at||'') : (o.entregada_at||'')
         const {col,dir} = respSort
         const val = (o)=>{
-          if(col==='respaldo') return o.respaldo_firmado_url?2:(o.archivada?1:0)
+          if(col==='respaldo') return o.respaldo_firmado_url?3:enRutaR(o)?0:(o.archivada?2:1)
+          if(col==='retiro') return !o.transporte_externo?3:o.retiro_comprobante_url?2:enRutaR(o)?0:1
           if(col==='folio') return Number(o.folio)||o.folio
+          if(col==='entregada_at') return fRef(o)
           return o[col]??''
         }
         filas = [...filas].sort((a,b)=>{
@@ -2659,23 +3174,44 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
           const c = va<vb?-1:va>vb?1:0
           return dir==='asc'?c:-c
         })
+        const nRuta = respData.filter(enRutaR).length
+        const nRetiro = respData.filter(sinRetiro).length
         const pend = respData.filter(pendiente).length
         const nExe = respData.filter(exento).length
-        const nCon = respData.length - pend - nExe
+        const nCon = respData.filter(o=>!!o.respaldo_firmado_url).length
         const thSort = (label, c, extra={})=>(
           <th style={{...th,cursor:'pointer',userSelect:'none',...extra}}
             onClick={()=>setRespSort(s=>({col:c,dir:s.col===c&&s.dir==='asc'?'desc':'asc'}))}>
             {label}{col===c?(dir==='asc'?' ▲':' ▼'):''}
           </th>
         )
+        const chip = (c,bg)=>({fontSize:10,fontWeight:800,color:c,background:bg,padding:'3px 9px',borderRadius:10,whiteSpace:'nowrap',textDecoration:'none'})
         const chipResp = (o)=> o.respaldo_firmado_url
-          ? <a href={o.respaldo_firmado_url} target="_blank" rel="noreferrer"
-              style={{fontSize:10,fontWeight:800,color:'#248A3D',background:'#1E7A4415',padding:'3px 9px',borderRadius:10,textDecoration:'none'}}>
+          ? <a href={o.respaldo_firmado_url} target="_blank" rel="noreferrer" style={chip('#248A3D','#1E7A4415')}>
               ✓ {o.respaldo_firmado_at?new Date(o.respaldo_firmado_at).toLocaleDateString('es-CL'):'ver'}</a>
+          : enRutaR(o)
+          ? (()=>{ const d=diasDesde(o.despachada_at)
+              return <span title="Falta la guía firmada por el cliente: con ella se cierra la entrega"
+                style={chip(d>=8?'#B42318':d>=3?'#B25000':'#7F56D9', d>=8?'#B4231812':d>=3?'#B25E0912':'#7F56D912')}>
+                ⏳ EN RUTA · {d==null?'—':d===0?'hoy':`${d}d`}</span> })()
           : exento(o)
-          ? <span title={o.obs||'Orden archivada: respaldo no exigible'}
-              style={{fontSize:10,fontWeight:800,color:'#6E6E73',background:'#F4F5F7',padding:'3px 9px',borderRadius:10,cursor:'help'}}>⊘ EXENTO</span>
-          : <span style={{fontSize:10,fontWeight:800,color:'#C93400',background:'#B4231812',padding:'3px 9px',borderRadius:10}}>⏳ PENDIENTE</span>
+          ? <span title={o.obs||'Orden archivada: respaldo no exigible'} style={{...chip('#6E6E73','#F4F5F7'),cursor:'help'}}>⊘ EXENTO</span>
+          : <span style={chip('#C93400','#B4231812')}>⏳ PENDIENTE</span>
+        const chipRetiro = (o)=> !o.transporte_externo
+          ? <span style={{color:'#C9CDD4',fontSize:11}}>—</span>
+          : o.retiro_comprobante_url
+          ? <a href={o.retiro_comprobante_url} target="_blank" rel="noreferrer" title={RETIRO_TIPO_L(o.retiro_comprobante_tipo)}
+              style={chip('#248A3D','#1E7A4415')}>✓ {o.retiro_comprobante_tipo==='guia_transportista'?'guía':o.retiro_comprobante_tipo==='hoja_picking'?'hoja':'comprobante'}</a>
+          : enRutaR(o)
+          ? <span style={chip('#B25000','#B25E0912')}>⏳ PENDIENTE</span>
+          : <span title="Entregada con la guía firmada por el cliente: el retiro ya no se exige" style={{fontSize:10,color:'#767A83',cursor:'help'}}>no exigido</span>
+        const transp = (o)=> o.retira_cliente ? '🙋 Retira el cliente'
+          : o.transporte_externo ? `🚛 ${o.externo_empresa||'Externo'}${o.chofer_nombre?` · ${o.chofer_nombre}`:''}`
+          : o.chofer_nombre ? `🚚 ${o.chofer_nombre}` : '—'
+        const abrirCierre = (o)=> setRespModal({modo:'cierre', orden:o, file:null,
+          receptor:o.receptor_nombre||o.despacho_receptor||o.cliente_nombre||'', rut:o.cliente_rut||'', fecha:''})
+        const abrirRetiro = (o)=> setRespModal({modo:'retiro', orden:o, file:null,
+          tipo:modoSuc(o.sucursal_codigo)==='guia'?'guia_transportista':'comprobante_erp'})
         const botonSubir = (o, grande=false)=>(
           <label style={{...btMini(pendiente(o)?'#16213E':'#F4F5F7', pendiente(o)?'#fff':'#6E6E73'),
             display:'inline-flex',alignItems:'center',justifyContent:'center',gap:6,cursor:'pointer',
@@ -2686,11 +3222,33 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
               onChange={e=>{const f=e.target.files?.[0]; e.target.value=''; if(f) subirRespaldo(o,f)}}/>
           </label>
         )
+        const acciones = (o, grande=false)=> enRutaR(o)
+          ? <span style={{display:'inline-flex',gap:6,justifyContent:'flex-end',width:grande?'100%':'auto'}}>
+              {sinRetiro(o)&&<button onClick={()=>abrirRetiro(o)} title="Subir el documento que firmó el transportista al llevarse la carga"
+                style={{...btMini('#B25E0915','#B25000'),padding:grande?'11px 10px':'5px 10px',flex:grande?1:'none'}}>🖋 Retiro</button>}
+              <button onClick={()=>abrirCierre(o)} disabled={subiendoResp===o.id} title="Subir la guía firmada por el cliente: cierra la entrega"
+                style={{...btMini('#16213E','#fff'),padding:grande?'11px 10px':'5px 10px',flex:grande?2:'none'}}>
+                {subiendoResp===o.id?'⏳ Cerrando…':'📷 Guía firmada'}</button>
+            </span>
+          : botonSubir(o, grande)
+        const vacio = txt
+          ? <>🔍 Sin coincidencias para <b>«{respTxt.trim()}»</b>{respEstado!=='todos'&&<> con este filtro · <span onClick={()=>setRespEstado('todos')}
+              style={{color:'#175CD3',cursor:'pointer',fontWeight:800}}>ver todos</span></>}
+              <div style={{fontSize:11,marginTop:6}}>Busca en las entregas del período y en todos los despachos en ruta.</div></>
+          : respEstado==='pendientes'?'✅ Todo respaldado — conciliación documental al día'
+          : respEstado==='enruta'?'🚚 Nada en ruta — todos los despachos tienen su entrega acreditada'
+          : respEstado==='retiro'?'✅ Todos los retiros de transportistas externos en ruta están firmados'
+          : respEstado==='exentos'?'Sin exentos en el período'
+          : 'Sin entregas en el período'
+        const m = respModal
+        const mO = m?.orden
+        const mFSal = mO?.despachada_at ? fechaLocal(new Date(mO.despachada_at)) : undefined
 
         return (<>
           {/* Barra de control (responsive) */}
           <div style={{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap',marginBottom:10}}>
-            <div style={{display:'inline-flex',background:'#F4F5F7',borderRadius:9,padding:2}}>
+            <div style={{display:'inline-flex',background:'#F4F5F7',borderRadius:9,padding:2}}
+              title="El período filtra las entregas. Los despachos en ruta se muestran siempre, de cualquier fecha.">
               {[['hoy','Hoy'],['7d','7 días'],['30d','30 días'],['rango','Rango']].map(([k,l])=>(
                 <button key={k} onClick={()=>setRespRango(k)}
                   style={{padding:'5px 11px',borderRadius:7,border:'none',fontSize:11.5,fontWeight:700,cursor:'pointer',
@@ -2702,22 +3260,31 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
               <input type="date" value={respD2} onChange={e=>setRespD2(e.target.value)} style={{...css.input,padding:'5px 8px',fontSize:11.5}}/>
               <Bt v="gry" sm onClick={cargarRespaldos}>Aplicar</Bt>
             </span>)}
-            <div style={{display:'inline-flex',background:'#F4F5F7',borderRadius:9,padding:2}}>
-              {[['todos',`Todos · ${respData.length}`],['pendientes',`⏳ Pendientes · ${pend}`],['con',`✓ Con respaldo · ${nCon}`],
+            <div style={{display:'inline-flex',background:'#F4F5F7',borderRadius:9,padding:2,flexWrap:'wrap'}}>
+              {[['todos',`Todos · ${respData.length}`],['pendientes',`⏳ Pendientes · ${pend}`],
+                ...(nRuta||respEstado==='enruta'?[['enruta',`🚚 En ruta · ${nRuta}`]]:[]),
+                ...(nRetiro||respEstado==='retiro'?[['retiro',`🖋 Sin retiro · ${nRetiro}`]]:[]),
+                ['con',`✓ Con respaldo · ${nCon}`],
                 ...(nExe||respEstado==='exentos'?[['exentos',`⊘ Exentos · ${nExe}`]]:[])].map(([k,l])=>(
                 <button key={k} onClick={()=>setRespEstado(k)}
-                  style={{padding:'5px 11px',borderRadius:7,border:'none',fontSize:11.5,fontWeight:700,cursor:'pointer',
+                  style={{padding:'5px 11px',borderRadius:7,border:'none',fontSize:11.5,fontWeight:700,cursor:'pointer',whiteSpace:'nowrap',
                     background:respEstado===k?'#fff':'transparent',
-                    color:respEstado===k?(k==='pendientes'?'#C93400':k==='con'?'#248A3D':'#1C1C1E'):'#767A83'}}>{l}</button>
+                    color:respEstado===k?(k==='pendientes'?'#C93400':k==='con'?'#248A3D':k==='enruta'?'#7F56D9':k==='retiro'?'#B25000':'#1C1C1E'):'#767A83'}}>{l}</button>
               ))}
             </div>
-            <input value={respTxt} onChange={e=>setRespTxt(e.target.value)} placeholder="🔍 Folio, cliente, guía…"
+            <input value={respTxt} onChange={e=>setRespTxt(e.target.value)} placeholder="🔍 Folio, cliente, guía, transportista…"
               style={{...css.input,padding:'6px 10px',fontSize:12,flex:1,minWidth:150,maxWidth:260}}/>
             {!isMobile&&<Bt v="gry" sm onClick={()=>exportarRespaldos(filas)} dis={!filas.length}>⬇ Excel</Bt>}
           </div>
+          {nRuta>0&&respEstado!=='enruta'&&(
+            <div style={{fontSize:11,color:'#6E6E73',marginBottom:8}}>
+              Incluye {nRuta} despacho{nRuta>1?'s':''} en ruta de cualquier fecha (el período no los oculta)
+              {nRetiro>0?` · ${nRetiro} con transporte externo sin retiro firmado`:''}.
+            </div>
+          )}
 
           {filas.length===0
-            ? <div style={css.empty}>{respEstado==='pendientes'?'✅ Todo respaldado — conciliación documental al día':respEstado==='exentos'?'Sin exentos en el período':'Sin entregas en el período'}</div>
+            ? <div style={css.empty}>{vacio}</div>
             : isMobile
             ? (/* ── MÓVIL: cards con botón de cámara ── */
               <div style={{display:'flex',flexDirection:'column',gap:10}}>
@@ -2728,14 +3295,15 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
                       <span style={{fontFamily:'monospace',fontWeight:900,fontSize:16}}>#{o.folio}</span>
                       <span style={{fontSize:9.5,fontWeight:800,color:o.bsale_doc_type==='cotizacion'?'#7F56D9':'#767A83'}}>{DOC_S(o.bsale_doc_type)}</span>
                       <span style={{fontSize:10.5}}>{o.modalidad_entrega==='despacho'?'🚚':'🏪'}</span>
-                      <span style={{marginLeft:'auto'}}>{chipResp(o)}</span>
+                      <span style={{marginLeft:'auto',display:'inline-flex',gap:6}}>{o.transporte_externo&&chipRetiro(o)}{chipResp(o)}</span>
                     </div>
                     <div style={{fontSize:12,fontWeight:600,marginBottom:2}}>{o.cliente_nombre||'Sin cliente'}</div>
                     <div style={{fontSize:10.5,color:'#767A83',marginBottom:8}}>
-                      {nomSuc(o.sucursal_codigo)} · {o.entregada_at?new Date(o.entregada_at).toLocaleString('es-CL',{dateStyle:'short',timeStyle:'short'}):''}
+                      {nomSuc(o.sucursal_codigo)} · {enRutaR(o)?'salió ':''}{fRef(o)?new Date(fRef(o)).toLocaleString('es-CL',{dateStyle:'short',timeStyle:'short'}):''}
                       {o.receptor_nombre?` · recibió ${o.receptor_nombre}`:''}{o.guia_numero?` · guía ${o.guia_numero}`:''}
+                      {o.modalidad_entrega==='despacho'?` · ${transp(o)}`:''}
                     </div>
-                    {botonSubir(o, true)}
+                    {acciones(o, true)}
                   </div>
                 ))}
               </div>)
@@ -2749,9 +3317,11 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
                     {thSort('TIENDA','sucursal_codigo')}
                     {thSort('CLIENTE','cliente_nombre')}
                     {thSort('RECEPTOR','receptor_nombre')}
-                    {thSort('ENTREGADA','entregada_at')}
+                    {thSort('FECHA','entregada_at')}
                     <th style={th}>GUÍA</th>
+                    {thSort('TRANSPORTE','chofer_nombre')}
                     <th style={th}>COMPROBANTE</th>
+                    {thSort('RETIRO','retiro')}
                     {thSort('RESPALDO','respaldo')}
                     <th style={{...th,textAlign:'right'}}></th>
                   </tr></thead>
@@ -2764,17 +3334,71 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
                         <td style={{...td,fontSize:11}}>{nomSuc(o.sucursal_codigo).replace('Sucursal ','')}</td>
                         <td style={{...td,fontSize:11.5,maxWidth:150,overflow:'hidden',textOverflow:'ellipsis'}}>{o.cliente_nombre||'—'}</td>
                         <td style={{...td,fontSize:11.5}}>{o.receptor_nombre||'—'}</td>
-                        <td style={{...td,fontSize:11}}>{o.entregada_at?new Date(o.entregada_at).toLocaleString('es-CL',{dateStyle:'short',timeStyle:'short'}):'—'}</td>
+                        <td style={{...td,fontSize:11}} title={enRutaR(o)?'Fecha de salida a ruta':'Fecha de entrega'}>
+                          {enRutaR(o)&&<span style={{color:'#7F56D9',fontWeight:800}}>salió </span>}
+                          {fRef(o)?new Date(fRef(o)).toLocaleString('es-CL',{dateStyle:'short',timeStyle:'short'}):'—'}</td>
                         <td style={{...td,fontFamily:'monospace',fontSize:11}}>{o.guia_numero||'—'}</td>
+                        <td style={{...td,fontSize:11,maxWidth:170,overflow:'hidden',textOverflow:'ellipsis'}}>{o.modalidad_entrega==='despacho'?transp(o):<span style={{color:'#C9CDD4'}}>—</span>}</td>
                         <td style={td}>{o.pdf_url?<a href={o.pdf_url} target="_blank" rel="noreferrer" style={{color:'#175CD3',fontWeight:700,fontSize:11}}>📄 PDF</a>:<span style={{color:'#C9CDD4',fontSize:11}}>—</span>}</td>
+                        <td style={td}>{chipRetiro(o)}</td>
                         <td style={td}>{chipResp(o)}</td>
-                        <td style={{...td,textAlign:'right'}}>{botonSubir(o)}</td>
+                        <td style={{...td,textAlign:'right'}}>{acciones(o)}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>)
           }
+
+          {/* Modal: cerrar un despacho en ruta con la guía firmada / subir el retiro del transportista */}
+          {m&&mO&&(
+            <div style={{position:'fixed',inset:0,background:'rgba(0,0,0,0.45)',zIndex:9000,display:'flex',alignItems:'center',justifyContent:'center',padding:16}}
+              onClick={()=>{ if(subiendoResp!==mO.id&&!busy) setRespModal(null) }}>
+              <div style={{background:'#fff',borderRadius:16,padding:20,width:'100%',maxWidth:480}} onClick={e=>e.stopPropagation()}>
+                <div style={{fontSize:14,fontWeight:800,marginBottom:2}}>
+                  {m.modo==='retiro'?'🖋 Retiro del transportista':'📷 Acreditar la entrega'} — #{mO.folio}
+                </div>
+                <div style={{fontSize:11.5,color:'#767A83',marginBottom:12,lineHeight:1.45}}>
+                  {mO.cliente_nombre||'Sin cliente'} · {nomSuc(mO.sucursal_codigo)} · guía {mO.guia_numero||'—'}<br/>
+                  {transp(mO)}{mO.despachada_at?` · salió ${new Date(mO.despachada_at).toLocaleDateString('es-CL')} (${diasDesde(mO.despachada_at)} días)`:''}
+                </div>
+                {m.modo==='retiro' ? (<>
+                  <div style={{fontSize:11,fontWeight:700,color:'#6E6E73',marginBottom:4}}>Documento que firmó el transportista</div>
+                  <select value={m.tipo} onChange={e=>setRespModal(x=>({...x,tipo:e.target.value}))}
+                    style={{...css.select,width:'100%',marginBottom:10}}>
+                    {RETIRO_TIPOS.map(t=><option key={t.k} value={t.k}>{t.l}</option>)}
+                  </select>
+                </>) : (<>
+                  <div style={{display:'flex',gap:8,marginBottom:10,flexWrap:'wrap'}}>
+                    <input value={m.receptor} onChange={e=>setRespModal(x=>({...x,receptor:e.target.value}))}
+                      placeholder="Recibió (según la guía) *" style={{...css.input,flex:1,minWidth:170}}/>
+                    <input value={m.rut} onChange={e=>setRespModal(x=>({...x,rut:e.target.value}))}
+                      placeholder="RUT (opc.)" style={{...css.input,width:120}}/>
+                  </div>
+                  <label style={{display:'flex',alignItems:'center',gap:8,fontSize:11.5,fontWeight:700,color:'#3A3A3C',marginBottom:4}}>
+                    Fecha en que recibió (según la guía)
+                    <input type="date" value={m.fecha||fechaLocal()} min={mFSal} max={fechaLocal()}
+                      onChange={e=>setRespModal(x=>({...x,fecha:e.target.value}))} style={{...css.input,width:150}}/>
+                  </label>
+                  <div style={{fontSize:10.5,color:'#767A83',marginBottom:10}}>
+                    Si el cliente recibió otro día, pon esa fecha: la entrega se registra en la fecha real, no en la de hoy.
+                  </div>
+                </>)}
+                <label style={{display:'block',padding:'12px',borderRadius:10,border:'1.5px dashed #C9CDD4',textAlign:'center',
+                  cursor:'pointer',fontSize:12,fontWeight:700,color:m.file?'#248A3D':'#3A3A3C',marginBottom:12}}>
+                  {m.file?`📎 ${m.file.name}`:(m.modo==='retiro'?'📷 Foto o PDF del documento firmado *':'📷 Foto o PDF de la guía firmada por el cliente *')}
+                  <input type="file" accept="image/*,application/pdf" capture="environment" style={{display:'none'}}
+                    onChange={e=>{const f=e.target.files?.[0]||null; e.target.value=''; setRespModal(x=>({...x,file:f}))}}/>
+                </label>
+                <div style={{display:'flex',gap:8,justifyContent:'flex-end'}}>
+                  <Bt v="gry" sm onClick={()=>setRespModal(null)} dis={subiendoResp===mO.id||busy}>Cancelar</Bt>
+                  <Bt v="pri" sm onClick={confirmarRespModal}
+                    dis={!m.file||(m.modo==='cierre'&&!(m.receptor||'').trim())||subiendoResp===mO.id||busy}>
+                    {subiendoResp===mO.id||busy?'Guardando…':m.modo==='retiro'?'Guardar retiro':'✅ Cerrar la entrega'}</Bt>
+                </div>
+              </div>
+            </div>
+          )}
         </>)
       })()}
 
@@ -3030,6 +3654,7 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
                   <tbody>{pendientes.map(o=>{const m=minsDesde(o.recibida_at);const e=EST_PICK[o.estado];return(
                     <tr key={o.id} style={{cursor:'pointer'}} onClick={()=>{
                       setTabVista('cola')
+                      setColaTxt(''); setColaRango('todo')     // que la orden quede visible al abrirla
                       setBandeja(o.estado==='despachada'?'enruta':o.tipo_entrega==='programada'?'programada':'inmediata')
                       setSelId(o.id)}}>
                       <td style={{...td,fontFamily:'monospace',fontWeight:800}}>#{o.folio} <span style={{fontSize:9,color:'#767A83'}}>{DOC_S(o.bsale_doc_type)}</span></td>
