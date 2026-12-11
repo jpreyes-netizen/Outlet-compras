@@ -46,6 +46,12 @@ const FUENTE = {
 const FUENTE_USADA = { pmp_sucursal: 'pmp', pmp_cd: 'pmp', pmp_red: 'pmp', real_ultimo: 'real_bsale', bsale_detalle: 'real_bsale',
                        maestro: 'maestro', recepcion: 'recepcion', inventario: 'inventario', kardex: 'kardex' }
 
+/* El costo real de BSALE se lista con su último mes cargado: cuenta como aplicado sólo si ese mes cae en el período */
+export function fuenteEnPeriodo(f, periodo) {
+  const pd = String(periodo?.desde || '').slice(0, 7), ph = String(periodo?.hasta || '').slice(0, 7)
+  return f.fuente !== 'real_bsale' || !pd || !ph || !f.nota || (String(f.nota) >= pd && String(f.nota) <= ph)
+}
+
 /* ── Cálculo: todo lo que muestra el detalle sale de aquí ─────────── */
 export function analizarComposicion(d, minimo = 20) {
   const p = d.producto || {}, r = d.resumen || {}, t = d.lineas_resumen || {}
@@ -81,15 +87,22 @@ export function analizarComposicion(d, minimo = 20) {
   const fMax = costosF.length ? Math.max(...costosF) : null
   const fuentesDet = String(r.fuentes || '').split(',').filter(Boolean)
   const precioMin = costoU ? costoU / (1 - minimo / 100) : null
-  /* Unidades entregadas sin cobro (precio $0): regalos con costo, no errores de unidad */
+  /* Unidades entregadas sin cobro (cobrado $0, casi siempre con 100 % de descuento): regalos con costo, no errores de unidad.
+     Los totales vienen del período completo (lineas_resumen); el detalle por línea trae solo las 400 más recientes. */
   const ventas = lineas.filter(l => l.tipo === 'venta')
   const gratis = ventas.filter(l => num(l.total) === 0 && num(l.qty) > 0)
   const pagadas = ventas.filter(l => num(l.total) > 0)
-  const regalo = gratis.length ? { q: gratis.reduce((s, l) => s + num(l.qty), 0), costo: gratis.reduce((s, l) => s + num(l.qty) * num(l.costo_unit), 0) } : null
-  const qPag = pagadas.reduce((s, l) => s + num(l.qty), 0)
-  const netoPagado = qPag ? pagadas.reduce((s, l) => s + num(l.neto), 0) / qPag : null
+  const tot = t.qty_sin_cobro != null
+  const qRegalo = tot ? num(t.qty_sin_cobro) : gratis.reduce((s, l) => s + num(l.qty), 0)
+  const regalo = qRegalo > 0 ? {
+    q: qRegalo,
+    costo: tot ? num(t.costo_sin_cobro) : gratis.reduce((s, l) => s + num(l.qty) * num(l.costo_unit), 0),
+    conDescuento: tot ? num(t.desc_sin_cobro) > 0 : gratis.some(l => num(l.descuento) > 0),
+  } : null
+  const qPag = tot ? num(t.qty_cobrada) : pagadas.reduce((s, l) => s + num(l.qty), 0)
+  const netoPagado = qPag ? (tot ? num(t.neto_cobrado) : pagadas.reduce((s, l) => s + num(l.neto), 0)) / qPag : null
   return { p, r, t, lineas, dias, conLineas, u, qn, costoU, margenU, margenP, habitual, listaHoy, ref, refNombre, rebaja, fuentes, fMin, fMax,
-           fuentesDet, minimo, precioMin, regalo, netoPagado, desdeLineas: d.lineas_desde, historia: d.meses || [] }
+           fuentesDet, minimo, precioMin, regalo, netoPagado, periodo: d.periodo || null, desdeLineas: d.lineas_desde, historia: d.meses || [] }
 }
 
 /* Qué explica el margen, en frases cortas y en orden de importancia */
@@ -109,10 +122,10 @@ export function diagnosticoComposicion(a) {
     out.push({ c: ROJO, t: `Se cobró ${fmt(u.lista)} con IVA por unidad: ${fD(pct(rebaja, ref), 0)} % bajo ${a.refNombre} de ${fmt(ref)}. No quedó como descuento en BSALE: el documento ya trae ese precio (BSALE no distingue si se escribió a mano o venía de otra lista).` })
   }
   if (a.regalo) {
-    out.push({ c: AMBAR, t: `${plural(a.regalo.q, 'unidad se entregó', 'unidades se entregaron')} sin cobro (precio $0)${a.regalo.costo ? `, con un costo de ${fmt(a.regalo.costo)}` : ''}: son regalos, por eso el precio promedio queda bajo.${a.netoPagado ? ` Las unidades cobradas salieron a ${fmt(a.netoPagado)} neto.` : ''}` })
+    out.push({ c: AMBAR, t: `${plural(a.regalo.q, 'unidad se entregó', 'unidades se entregaron')} sin cobro (${a.regalo.conDescuento ? 'con 100 % de descuento' : 'a precio $0'})${a.regalo.costo ? `, con un costo de ${fmt(a.regalo.costo)}` : ''}: son regalos, por eso el precio promedio queda bajo.${a.netoPagado ? ` Las unidades cobradas salieron a ${fmt(a.netoPagado)} neto.` : ''}` })
   }
   if (u && u.desc >= 1) {
-    out.push({ c: AMBAR, t: `Descuento registrado en BSALE: ${fmt(u.desc)} por unidad (${fD(pct(u.desc, u.lista), 1)} % del precio del documento).` })
+    out.push({ c: AMBAR, t: `Descuento registrado en BSALE: ${fmt(u.desc)} por unidad (${fD(pct(u.desc, u.lista), 1)} % del precio del documento)${a.regalo?.conDescuento ? ', incluidos los regalos' : ''}.` })
   }
   if (u && costoU != null && u.neto < costoU) {
     out.push({ c: ROJO, t: `El precio neto (${fmt(u.neto)}) no cubre el costo (${fmt(costoU)}): se pierden ${fmt(costoU - u.neto)} por unidad.` })
@@ -351,7 +364,7 @@ function Fuentes({ a, sel }) {
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
           <thead><tr>{['Fuente', 'Costo', 'Fecha', 'Contra el aplicado', ''].map((h, i) => <th key={i} style={th(i === 1 || i === 3 ? 'right' : 'left')}>{h}</th>)}</tr></thead>
           <tbody>{a.fuentes.map((f, i) => {
-            const usada = usadas.has(f.fuente) && (f.fuente !== 'pmp' || !salaUsada || f.sucursal_id === salaUsada)
+            const usada = usadas.has(f.fuente) && (f.fuente !== 'pmp' || !salaUsada || f.sucursal_id === salaUsada) && fuenteEnPeriodo(f, a.periodo)
             const veces = ref && num(f.costo) ? num(f.costo) / ref : null
             const fuera = veces != null && (veces >= 3 || veces <= 1 / 3)
             return (
