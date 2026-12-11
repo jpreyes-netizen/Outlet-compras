@@ -104,6 +104,50 @@ export function checklistDelInventario(estado, checklistItems, defVigente) {
 export const conDefinicion = (checklistItems, def) =>
   ({ ...(checklistItems || {}), [CLAVE_DEF_CHECKLIST]: (def || []).map(({ k, l, grupo, parte }) => ({ k, l, grupo, parte })) })
 
+// ── Foto de stock en vivo desde BSALE ──────────────────────────────────
+// La app Inventario guarda en inv_stock_snap el stock de BSALE por bodega
+// (API stocks.json: cron diario de la 01:30 y a pedido en ~1 minuto). El
+// 11-12-2026 se validó contra el Excel de BSALE: en las 5 bodegas las
+// cantidades calzan en el 100 % de los SKU comunes. Dos diferencias: la API
+// entrega el SKU en mayúsculas y no trae las variantes inactivas en BSALE que
+// aún tienen stock (CD: 1 SKU; LG: 5; LA: 9). Esas líneas conservan el stock
+// que ya tenían.
+
+/**
+ * Aplica la foto en vivo (filas {sku, qty}) a las líneas de un inventario.
+ * Compara SKU sin mayúsculas ni espacios. Devuelve cuántas tienen dato, qué
+ * líneas cambian, las que no tienen registro en BSALE (sinRegistro; si traían
+ * stock van también en sinDato y lo conservan) y qué SKU con stock en BSALE no
+ * están en el documento. Sin registro en BSALE y sin stock: no hay nada que hacer.
+ */
+export function aplicarFotoEnVivo(lineas = [], snap = []) {
+  const k = s => String(s ?? '').trim().toUpperCase()
+  const porSku = new Map()
+  for (const r of snap || []) {
+    const key = k(r?.sku)
+    if (key) porSku.set(key, (porSku.get(key) || 0) + (Number(r.qty) || 0))
+  }
+  const enDoc = new Set()
+  const cambios = [], sinDato = []
+  let conDato = 0, sinRegistro = 0
+  for (const d of lineas || []) {
+    const key = k(d?.sku)
+    if (!key) continue
+    enDoc.add(key)
+    if (!porSku.has(key)) {
+      sinRegistro++
+      if ((Number(d.stock_sistema) || 0) !== 0) sinDato.push(d)
+      continue
+    }
+    conDato++
+    const antes = Number(d.stock_sistema) || 0
+    const ahora = porSku.get(key)
+    if (antes !== ahora) cambios.push({ id: d.id, sku: d.sku, antes, ahora })
+  }
+  const fueraDelDoc = [...porSku].filter(([key, q]) => q > 0 && !enDoc.has(key)).map(([sku, qty]) => ({ sku, qty }))
+  return { conDato, cambios, sinDato, sinRegistro, fueraDelDoc }
+}
+
 // ── Paso de conteo a conciliación ──────────────────────────────────────
 // Hasta el 11-12-2026 ningún inventario podía pasar de EN_CONTEO a
 // CONCILIACIÓN: el aviso de "SKU sin contar" volvía a abrirse después de
