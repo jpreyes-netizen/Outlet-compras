@@ -923,7 +923,8 @@ export function ProyectosApp({ cu, setAppActual, embedded = false, area = null }
   }, [temaAvances])
   const diasAbiertoTema = (t, fechaReunion) => {
     const creado = String(t.created_at || "").slice(0, 10) || fechaReunion
-    const base = fechaReunion && fechaReunion < creado ? fechaReunion : creado
+    // Acta anotada días después de la reunión: cuenta desde la reunión. Punto agregado semanas después a una sesión antigua: desde que se anotó
+    const base = fechaReunion && fechaReunion < creado && difDias(fechaReunion, creado) <= 7 ? fechaReunion : creado
     return diasDesde(base) ?? 0
   }
   /* ── Mi semana: lo mío, ordenado por urgencia ── */
@@ -2916,56 +2917,95 @@ export function ProyectosApp({ cu, setAppActual, embedded = false, area = null }
   const exportarActaPDF = async (r, compartir) => {
     if (!r) return
     try {
+      const h = hoy()
       const serie = serieDe(r)
       const pos = Math.max(0, serie.findIndex(x => x.id === r.id))
       const previas = new Set(serie.slice(0, pos).map(x => x.id))
       const propios = reunionTemas.filter(t => t.reunion_id === r.id).sort((a, b) => (a.orden || 0) - (b.orden || 0))
       const arrastre = reunionTemas.filter(t => previas.has(t.reunion_id) && !TEMA_CERRADOS.includes(estadoTema(t)))
         .sort((a, b) => String(a.fecha_compromiso || "9999").localeCompare(String(b.fecha_compromiso || "9999")))
-      const estTxt = t => { const e = estadoTema(t); return e === "aprobada" ? "Decisión" : e === "permanente" ? "Estándar" : vencidoTema(t) ? "Vencido" : e === "no_iniciado" ? "Pendiente" : (TEMA_ESTADOS[e] || TEMA_ESTADOS.no_iniciado).l }
-      const respTxt = t => { const c = (Array.isArray(t.corresponsables) ? t.corresponsables : []).filter(Boolean); return t.responsable_id ? pdfTxt(nombreDe(t.responsable_id) + (c.length ? "\n+ " + c.map(nombreDe).join(", ") : "")) : "-" }
+      const esFijo = t => ["aprobada", "permanente"].includes(estadoTema(t))
+      const abierto = t => !TEMA_CERRADOS.includes(estadoTema(t))
+      // Estado que se entiende solo: primero la urgencia del plazo, después el avance
+      const estTxt = t => {
+        const e = estadoTema(t)
+        if (e === "aprobada") return "Decisión"
+        if (e === "permanente") return "Estándar"
+        if (e === "cumplido") return "Cumplido"
+        if (!t.fecha_compromiso) return "Sin plazo"
+        const d = difDias(h, t.fecha_compromiso)
+        if (d < 0) return "Vencido hace " + (-d) + " d"
+        if (d === 0) return "Vence hoy"
+        if (d <= 7) return "Vence en " + d + " d"
+        return e === "en_curso" ? "En curso" : "Pendiente"
+      }
+      const respTxt = t => {
+        if (!t.responsable_id) return esFijo(t) || !abierto(t) ? "-" : "Sin asignar"
+        const c = (Array.isArray(t.corresponsables) ? t.corresponsables : []).filter(Boolean)
+        return pdfTxt(nombreDe(t.responsable_id) + (c.length ? "\n+ " + c.map(nombreDe).join(", ") : ""))
+      }
       const puntoTxt = t => pdfTxt((t.tema || "").trim() + (t.tema && t.acuerdo ? "\n" : "") + (t.acuerdo || "").trim()) || "(sin texto)"
-      // Asuntos de la serie: letra estable (A, B…) y número de cada bajada (A.1, A.2…)
+      // Día en que se anotó cada punto (hora local): si la sesión se reutilizó en varias reuniones, el acta lo muestra
+      const regDe = t => { const d = new Date(t.created_at || ""); return isNaN(d) ? String(t.created_at || "").slice(0, 10) : fechaLocal(d) }
+      const regs = [...new Set(propios.map(regDe).filter(Boolean))].sort()
+      const ultReg = regs[regs.length - 1] || r.fecha
+      const varias = regs.length > 1 && difDias(regs[0], ultReg) > 3
+      // Numeración: A.1, A.2… en los asuntos (estable en la serie), 1, 2… los sueltos y P1, P2… los pendientes anteriores
       const mS = mapaAsuntosSerie(new Set(serie.map(x => x.id)))
-      const agrupar = (lista, cols, filaFn) => {
+      const enAsunto = t => !!(t.asunto_id && mS.letra[t.asunto_id])
+      const numSuelto = {}
+      propios.filter(t => !enAsunto(t)).forEach((t, i) => { numSuelto[t.id] = String(i + 1) })
+      arrastre.filter(t => !enAsunto(t)).forEach((t, i) => { numSuelto[t.id] = "P" + (i + 1) })
+      const numT = t => mS.num[t.id] || numSuelto[t.id] || "-"
+      // Los puntos se agrupan por asunto (A, B…) y al final los sueltos
+      const grupos = lista => {
         const porAsu = {}, sueltos = []
-        lista.forEach(t => { if (t.asunto_id && mS.letra[t.asunto_id]) (porAsu[t.asunto_id] = porAsu[t.asunto_id] || []).push(t); else sueltos.push(t) })
+        lista.forEach(t => { if (enAsunto(t)) (porAsu[t.asunto_id] = porAsu[t.asunto_id] || []).push(t); else sueltos.push(t) })
         const out = []
-        const cab = txt => [{ content: pdfTxt(txt), colSpan: cols, styles: { fillColor: [234, 238, 248], textColor: [22, 33, 62], fontStyle: "bold", halign: "left" } }]
         mS.lista.forEach(a => {
           const xs = porAsu[a.id]
           if (!xs || !xs.length) return
-          out.push(cab("Asunto " + mS.letra[a.id] + " · " + a.titulo + "   -   dueño: " + nombreDe(a.responsable_id)))
-          xs.sort((p1, p2) => String(mS.num[p1.id]).localeCompare(String(mS.num[p2.id]), undefined, { numeric: true })).forEach(t => out.push(filaFn(t, mS.num[t.id])))
+          out.push({ titulo: "Asunto " + mS.letra[a.id] + " · " + a.titulo + "   -   dueño: " + nombreDe(a.responsable_id),
+            puntos: xs.sort((p1, p2) => String(mS.num[p1.id]).localeCompare(String(mS.num[p2.id]), undefined, { numeric: true })) })
         })
-        if (sueltos.length && out.length) out.push(cab("Otros acuerdos"))
-        sueltos.forEach((t, i) => out.push(filaFn(t, String(i + 1))))
+        if (sueltos.length) out.push({ titulo: out.length ? "Otros acuerdos" : "", puntos: sueltos })
         return out
       }
+      // Cifras del acta: lo de esta sesión más lo que sigue abierto de las anteriores
+      const universo = [...propios, ...arrastre]
+      const compromisos = universo.filter(t => !esFijo(t))
+      const nAbiertos = compromisos.filter(abierto).length
+      const vencidos = universo.filter(vencidoTema).sort((a, b) => String(a.fecha_compromiso).localeCompare(String(b.fecha_compromiso)))
+      const nPronto = compromisos.filter(t => abierto(t) && t.fecha_compromiso && t.fecha_compromiso >= h && difDias(h, t.fecha_compromiso) <= 7).length
+      const nCumpl = propios.filter(t => estadoTema(t) === "cumplido").length
+      const nDec = propios.filter(t => estadoTema(t) === "aprobada").length
+      const nEst = propios.filter(t => estadoTema(t) === "permanente").length
       // Asuntos abiertos y los resueltos desde esta sesión
       const fechaOrigen = a => (reuniones.find(x => x.id === a.reunion_id) || {}).fecha || ""
       const asuPdf = mS.lista.filter(a => fechaOrigen(a) <= (r.fecha || "") && (a.estado !== "resuelto" || String(a.cerrado_en || "").slice(0, 10) >= (r.fecha || "")))
 
+      const C = { navy: [22, 33, 62], txt: [28, 28, 30], gris: [95, 94, 90], tenue: [142, 142, 147], rojo: [163, 45, 45], ambar: [133, 79, 11], verde: [39, 80, 10], azul: [24, 95, 165], fondo: [244, 245, 249] }
       const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" })
       const W = doc.internal.pageSize.getWidth(), H = doc.internal.pageSize.getHeight(), M = 14
       // Encabezado corporativo
-      doc.setFillColor(22, 33, 62); doc.rect(0, 0, W, 30, "F")
+      doc.setFillColor(...C.navy); doc.rect(0, 0, W, 30, "F")
       doc.setTextColor(202, 220, 252); doc.setFont("helvetica", "bold"); doc.setFontSize(8.5)
       doc.text("OUTLET DE PUERTAS SpA", M, 10)
       doc.setTextColor(255, 255, 255); doc.setFontSize(17)
       doc.text("ACTA DE ACUERDOS", M, 20)
       doc.setFont("helvetica", "normal"); doc.setFontSize(9); doc.setTextColor(202, 220, 252)
       doc.text(pdfTxt(RTIPOS[r.tipo] || "Reunión de trabajo") + (serie.length > 1 ? "  ·  Sesión " + (pos + 1) + " de " + serie.length : ""), W - M, 10, { align: "right" })
-      doc.text(fFecha(r.fecha) + (r.hora ? "  ·  " + String(r.hora).slice(0, 5) : ""), W - M, 20, { align: "right" })
+      doc.text(fFecha(r.fecha) + (r.hora ? "  ·  " + String(r.hora).slice(0, 5) : ""), W - M, varias ? 17 : 20, { align: "right" })
+      if (varias) doc.text("Acuerdos registrados al " + fFecha(ultReg), W - M, 24, { align: "right" })
 
       let y = 40
-      doc.setTextColor(28, 28, 30); doc.setFont("helvetica", "bold"); doc.setFontSize(14)
+      doc.setTextColor(...C.txt); doc.setFont("helvetica", "bold"); doc.setFontSize(14)
       const tit = doc.splitTextToSize(pdfTxt(r.titulo) || "Reunión", W - 2 * M)
       doc.text(tit, M, y); y += tit.length * 6 + 2
       const dato = (l, v) => {
         if (!v) return
-        doc.setFont("helvetica", "bold"); doc.setFontSize(9); doc.setTextColor(95, 94, 90); doc.text(l, M, y)
-        doc.setFont("helvetica", "normal"); doc.setTextColor(28, 28, 30)
+        doc.setFont("helvetica", "bold"); doc.setFontSize(9); doc.setTextColor(...C.gris); doc.text(l, M, y)
+        doc.setFont("helvetica", "normal"); doc.setTextColor(...C.txt)
         const lin = doc.splitTextToSize(pdfTxt(v), W - 2 * M - 26)
         doc.text(lin, M + 26, y); y += lin.length * 4.4 + 1.2
       }
@@ -2974,88 +3014,175 @@ export function ProyectosApp({ cu, setAppActual, embedded = false, area = null }
       dato("Área", AREAS[r.area] ? AREAS[r.area].l : "")
       dato("Proyecto", r.proyecto_id ? nombreProy(r.proyecto_id) : "")
       dato("Convoca", r.convocante_id ? nombreDe(r.convocante_id) : "")
-      const asis = (Array.isArray(r.asistentes) ? r.asistentes : []).map(nombreDe).filter(n => n && n !== "—")
-      dato("Asistentes", asis.length ? asis.join(", ") + " (" + asis.length + ")" : "")
+      // Si se marcó la asistencia, el acta distingue presentes y ausentes
+      const nombres = ids => ids.map(nombreDe).filter(n => n && n !== "—")
+      const pres = nombres(presentesDe(r))
+      const aus = nombres((Array.isArray(r.asistentes) ? r.asistentes : []).filter(x => !presentesDe(r).includes(x)))
+      dato(Array.isArray(r.presentes) ? "Presentes" : "Asistentes", pres.length ? pres.join(", ") + " (" + pres.length + ")" : "")
+      dato("Ausentes", aus.join(", "))
       if ((r.resumen || "").trim()) { y += 1; dato("Resumen", r.resumen) }
       y += 3
+      if (varias) {
+        const nota = "Esta acta reúne acuerdos registrados en " + regs.length + " fechas distintas, del " + fFecha(regs[0]) + " al " + fFecha(ultReg) +
+          ". La columna Registro indica cuándo se anotó cada uno; los del " + fFecha(ultReg) + " van destacados en negrita."
+        doc.setFont("helvetica", "normal"); doc.setFontSize(8.4)
+        const ln = doc.splitTextToSize(pdfTxt(nota), W - 2 * M - 8)
+        const bh = ln.length * 3.7 + 4
+        doc.setFillColor(...C.fondo); doc.roundedRect(M, y - 1, W - 2 * M, bh, 2, 2, "F")
+        doc.setTextColor(...C.gris); doc.text(ln, M + 4, y + 3)
+        y += bh + 5
+      }
 
-      const seccion = (txt) => {
-        if (y > H - 40) { doc.addPage(); y = 18 }
-        doc.setFont("helvetica", "bold"); doc.setFontSize(11); doc.setTextColor(22, 33, 62)
-        doc.text(txt, M, y); y += 2.5
+      // Resumen en cifras: lo que un socio mira primero
+      const tiles = [
+        [nAbiertos, "Compromisos abiertos", C.navy, [234, 238, 248]],
+        [vencidos.length, "Vencidos", vencidos.length ? C.rojo : C.tenue, vencidos.length ? [253, 234, 234] : C.fondo],
+        [nPronto, "Vencen en los próximos 7 días", nPronto ? C.ambar : C.tenue, nPronto ? [253, 243, 230] : C.fondo],
+        [nCumpl, "Cumplidos", nCumpl ? C.verde : C.tenue, nCumpl ? [225, 245, 238] : C.fondo],
+        [nDec + nEst, "Decisiones y estándares", nDec + nEst ? C.azul : C.tenue, nDec + nEst ? [230, 241, 251] : C.fondo]
+      ]
+      const gap = 3, tw = (W - 2 * M - gap * (tiles.length - 1)) / tiles.length, th = 18
+      tiles.forEach(([n, l, c, bg], i) => {
+        const x = M + i * (tw + gap)
+        doc.setFillColor(...bg); doc.roundedRect(x, y, tw, th, 2, 2, "F")
+        doc.setFont("helvetica", "bold"); doc.setFontSize(17); doc.setTextColor(...c)
+        doc.text(String(n), x + tw / 2, y + 8.6, { align: "center" })
+        doc.setFont("helvetica", "normal"); doc.setFontSize(7.4); doc.setTextColor(...C.gris)
+        doc.text(doc.splitTextToSize(pdfTxt(l), tw - 4), x + tw / 2, y + 13, { align: "center" })
+      })
+      y += th + 9
+
+      const seccion = (txt, col, min = 40) => {   // min: espacio que necesita para no quedar huérfana al pie
+        if (y > H - min) { doc.addPage(); y = 18 }
+        doc.setFont("helvetica", "bold"); doc.setFontSize(11); doc.setTextColor(...(col || C.navy))
+        doc.text(pdfTxt(txt), M, y); y += 2.5
       }
       const estilo = {
-        theme: "grid", margin: { left: M, right: M, bottom: 16 },
-        styles: { font: "helvetica", fontSize: 8.6, cellPadding: 1.9, textColor: [28, 28, 30], lineColor: [222, 226, 236], lineWidth: 0.2, valign: "top", overflow: "linebreak" },
-        headStyles: { fillColor: [22, 33, 62], textColor: 255, fontStyle: "bold", fontSize: 8.4 },
-        alternateRowStyles: { fillColor: [248, 249, 252] },
+        theme: "grid", margin: { left: M, right: M, bottom: 16 }, rowPageBreak: "avoid",
+        styles: { font: "helvetica", fontSize: 8.6, cellPadding: 1.9, textColor: C.txt, lineColor: [222, 226, 236], lineWidth: 0.2, valign: "top", overflow: "linebreak" },
+        headStyles: { fillColor: C.navy, textColor: 255, fontStyle: "bold", fontSize: 8.4 },
+        alternateRowStyles: { fillColor: [248, 249, 252] }
+      }
+      const colorEstado = (d, v) => {
+        const s = d.cell.styles
+        if (v.startsWith("Vencido")) { s.textColor = C.rojo; s.fontStyle = "bold" }
+        else if (v === "Vence hoy") { s.textColor = C.ambar; s.fontStyle = "bold" }
+        else if (v.startsWith("Vence en") || v === "Sin plazo") s.textColor = C.ambar
+        else if (v === "Cumplido") { s.textColor = C.verde; s.fontStyle = "bold" }
+        else if (v === "Decisión" || v === "Estándar") { s.textColor = C.azul; s.fontStyle = "bold" }
+        else if (v === "En curso") s.textColor = C.verde
+        else if (v === "Pendiente") s.textColor = C.gris
+      }
+      // Cada asunto va como tarjeta: franja con el asunto, títulos de columna y sus bajadas. En las filas: estado con color,
+      // lo cumplido atenuado, lo sin responsable marcado y lo recién anotado destacado
+      const tarjetas = (lista, head, filaFn, columnStyles, colEst, colReg) => grupos(lista).map(g => ({
+        ...estilo, columnStyles,
+        head: g.titulo ? [[{ content: pdfTxt(g.titulo), colSpan: head.length, styles: { fillColor: C.navy, textColor: 255, fontStyle: "bold", fontSize: 8.8, halign: "left" } }], head] : [head],
+        headStyles: g.titulo ? { fillColor: [234, 238, 248], textColor: C.navy, fontStyle: "bold", fontSize: 7.8 } : estilo.headStyles,
+        body: g.puntos.map(t => { const f = filaFn(t); f.t = t; return f }),
         didParseCell: d => {
           if (d.section !== "body") return
-          const v = d.cell.raw
-          if (v === "Vencido") { d.cell.styles.textColor = [163, 45, 45]; d.cell.styles.fontStyle = "bold" }
-          if (v === "Cumplido") { d.cell.styles.textColor = [39, 80, 10]; d.cell.styles.fontStyle = "bold" }
+          const t = d.row.raw && d.row.raw.t
+          if (!t) return
+          const v = String(d.cell.raw ?? "")
+          if (d.column.index === colEst) colorEstado(d, v)
+          else if (d.column.index === 2 && v === "Sin asignar") { d.cell.styles.textColor = C.ambar; d.cell.styles.fontStyle = "italic" }
+          else if (colReg != null && d.column.index === colReg) { if (regDe(t) === ultReg) { d.cell.styles.textColor = C.navy; d.cell.styles.fontStyle = "bold" } else d.cell.styles.textColor = C.tenue }
+          else if (d.column.index === 1 && estadoTema(t) === "cumplido") d.cell.styles.textColor = C.tenue
         }
+      }))
+      // Alto real de una tarjeta: se dibuja en un borrador para decidir dónde cortar la página
+      const altoDe = o => { const tmp = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" }); autoTable(tmp, { ...o, startY: 20 }); return tmp.getNumberOfPages() > 1 ? Infinity : tmp.lastAutoTable.finalY - 20 }
+      const CHICA = 75, MIN_CORTE = 35   // una tarjeta chica no se parte; una grande se parte solo si caben su franja y un par de filas
+      const espacioPrimera = ops => { if (!ops.length) return 0; const a = altoDe(ops[0]); return a <= CHICA ? a : MIN_CORTE }
+      const dibujar = ops => ops.forEach(o => {
+        const alto = altoDe(o), libre = H - 16 - y
+        if (alto > libre && (alto <= CHICA || libre < MIN_CORTE)) { doc.addPage(); y = 18 }
+        autoTable(doc, { ...o, startY: y })
+        y = doc.lastAutoTable.finalY + (ops.length > 1 ? 4 : 0)
+      })
+
+      // 1. Lo urgente arriba: compromisos vencidos, de esta sesión y de las anteriores
+      if (vencidos.length) {
+        seccion("Requiere atención: " + vencidos.length + (vencidos.length === 1 ? " compromiso vencido" : " compromisos vencidos"), C.rojo)
+        y += 1.5
+        autoTable(doc, {
+          ...estilo, startY: y, headStyles: { ...estilo.headStyles, fillColor: C.rojo },
+          head: [["N°", "Compromiso", "Responsable", "Plazo", "Atraso"]],
+          body: vencidos.map(t => { const d = difDias(t.fecha_compromiso, h); return [numT(t), puntoTxt(t), respTxt(t), fFecha(t.fecha_compromiso), d + (d === 1 ? " día" : " días")] }),
+          columnStyles: { 0: { cellWidth: 11, halign: "center" }, 2: { cellWidth: 38 }, 3: { cellWidth: 19, halign: "center" }, 4: { cellWidth: 19, halign: "center", textColor: C.rojo, fontStyle: "bold" } }
+        })
+        y = doc.lastAutoTable.finalY + 9
       }
-      const nComp = propios.filter(t => !["aprobada", "permanente"].includes(estadoTema(t))).length
-      const nDec = propios.filter(t => estadoTema(t) === "aprobada").length
-      const nEst = propios.filter(t => estadoTema(t) === "permanente").length
+      // 2. Los grandes temas: avance, próximo plazo y por qué está como está
       if (asuPdf.length) {
         seccion("Asuntos en seguimiento (" + asuPdf.length + ")")
         y += 1.5
+        const motivoCorto = s => s.k === "critico" ? (s.ven ? s.ven + (s.ven === 1 ? " bajada vencida" : " bajadas vencidas") : "pasó su objetivo")
+          : s.k === "riesgo" ? (s.dObj !== null && s.dObj >= 0 && s.dObj <= 7 ? (s.dObj === 0 ? "objetivo hoy" : "objetivo en " + s.dObj + " d") : s.qui + " sin movimiento")
+          : s.k === "vacio" ? "sin bajadas" : s.k === "listo" ? "todo cerrado" : ""
         autoTable(doc, {
           ...estilo, startY: y,
-          head: [["", "Asunto", "Dueño", "Avance", "Vencidas", "Objetivo", "Estado"]],
+          head: [["", "Asunto", "Dueño", "Avance", "Próx. plazo", "Objetivo", "Estado"]],
           body: asuPdf.map(a => {
-            const s = saludAsunto(a)
+            const s = saludAsunto(a), mc = motivoCorto(s)
             return [mS.letra[a.id], pdfTxt(a.titulo + (a.estado === "resuelto" && a.conclusion ? "\nConclusión: " + a.conclusion : "")), pdfTxt(nombreDe(a.responsable_id)),
-              s.cerr + " de " + s.tot, s.ven ? String(s.ven) : "-", a.fecha_objetivo ? fFecha(a.fecha_objetivo) : "-", pdfTxt((ASU_SALUD[s.k] || {}).l || "")]
+              s.cerr + " de " + s.tot, s.prox ? fFecha(s.prox) : "-", a.fecha_objetivo ? fFecha(a.fecha_objetivo) : "-", pdfTxt(((ASU_SALUD[s.k] || {}).l || "") + (mc ? "\n" + mc : ""))]
           }),
-          columnStyles: { 0: { cellWidth: 8, halign: "center", fontStyle: "bold" }, 2: { cellWidth: 32 }, 3: { cellWidth: 17, halign: "center" }, 4: { cellWidth: 19, halign: "center" }, 5: { cellWidth: 19, halign: "center" }, 6: { cellWidth: 26 } },
+          columnStyles: { 0: { cellWidth: 8, halign: "center", fontStyle: "bold" }, 2: { cellWidth: 30 }, 3: { cellWidth: 16, halign: "center" }, 4: { cellWidth: 18, halign: "center" }, 5: { cellWidth: 18, halign: "center" }, 6: { cellWidth: 29 } },
           didParseCell: d => {
-            if (d.section !== "body") return
-            const v = d.cell.raw
-            if (v === "Crítico") { d.cell.styles.textColor = [163, 45, 45]; d.cell.styles.fontStyle = "bold" }
-            if (v === "En riesgo" || v === "Sin bajadas") { d.cell.styles.textColor = [133, 79, 11]; d.cell.styles.fontStyle = "bold" }
-            if (v === "Resuelto" || v === "Listo para cerrar") { d.cell.styles.textColor = [39, 80, 10]; d.cell.styles.fontStyle = "bold" }
+            if (d.section !== "body" || d.column.index !== 6) return
+            const v = String(d.cell.raw || ""), s = d.cell.styles
+            if (v.startsWith("Crítico")) { s.textColor = C.rojo; s.fontStyle = "bold" }
+            else if (v.startsWith("En riesgo") || v.startsWith("Sin bajadas")) { s.textColor = C.ambar; s.fontStyle = "bold" }
+            else if (v.startsWith("Resuelto") || v.startsWith("Listo")) { s.textColor = C.verde; s.fontStyle = "bold" }
+            else if (v.startsWith("En curso")) s.textColor = C.verde
           }
         })
         y = doc.lastAutoTable.finalY + 9
       }
-      seccion("Acuerdos de esta sesión (" + propios.length + ")")
+      // 3. El detalle: cada acuerdo con su responsable, plazo y estado
+      const head = varias ? ["N°", "Acuerdo", "Responsable", "Registro", "Plazo", "Estado"] : ["N°", "Acuerdo", "Responsable", "Plazo", "Estado"]
+      const fila = t => {
+        const p = t.fecha_compromiso ? fFecha(t.fecha_compromiso) : "-"
+        return varias ? [numT(t), puntoTxt(t), respTxt(t), fFecha(regDe(t)), p, estTxt(t)] : [numT(t), puntoTxt(t), respTxt(t), p, estTxt(t)]
+      }
+      const opsP = tarjetas(propios, head, fila, varias
+        ? { 0: { cellWidth: 11, halign: "center" }, 2: { cellWidth: 34 }, 3: { cellWidth: 17, halign: "center" }, 4: { cellWidth: 17, halign: "center" }, 5: { cellWidth: 24 } }
+        : { 0: { cellWidth: 11, halign: "center" }, 2: { cellWidth: 38 }, 3: { cellWidth: 19, halign: "center" }, 4: { cellWidth: 25 } },
+        head.length - 1, varias ? 3 : null)
+      seccion("Acuerdos de esta sesión (" + propios.length + ")", null, 16 + 12 + espacioPrimera(opsP))   // el título no queda solo al pie
       if (propios.length) {
-        doc.setFont("helvetica", "normal"); doc.setFontSize(8.4); doc.setTextColor(95, 94, 90)
-        y += 2.5; doc.text(nComp + " compromiso(s)  ·  " + nDec + " decisión(es)  ·  " + nEst + " estándar(es)", M, y); y += 2.5
-        autoTable(doc, {
-          ...estilo, startY: y,
-          head: [["N°", "Acuerdo", "Responsable", "Plazo", "Estado"]],
-          body: agrupar(propios, 5, (t, n) => [n, puntoTxt(t), respTxt(t), t.fecha_compromiso ? fFecha(t.fecha_compromiso) : "-", estTxt(t)]),
-          columnStyles: { 0: { cellWidth: 11, halign: "center" }, 2: { cellWidth: 40 }, 3: { cellWidth: 19, halign: "center" }, 4: { cellWidth: 25 } }
-        })
-        y = doc.lastAutoTable.finalY + 9
+        const nCompP = propios.filter(t => !esFijo(t)).length
+        const resumen = [nCompP ? nCompP + (nCompP === 1 ? " compromiso" : " compromisos") + (nCumpl ? " (" + nCumpl + (nCumpl === 1 ? " cumplido)" : " cumplidos)") : "") : "",
+          nDec ? nDec + (nDec === 1 ? " decisión" : " decisiones") : "", nEst ? nEst + (nEst === 1 ? " estándar" : " estándares") : ""].filter(Boolean).join("  ·  ")
+        doc.setFont("helvetica", "normal"); doc.setFontSize(8.4); doc.setTextColor(...C.gris)
+        y += 2.5; doc.text(resumen, M, y); y += 2.5
+        dibujar(opsP)
+        y += 9
       } else {
-        doc.setFont("helvetica", "normal"); doc.setFontSize(9); doc.setTextColor(142, 142, 147)
+        doc.setFont("helvetica", "normal"); doc.setFontSize(9); doc.setTextColor(...C.tenue)
         y += 5; doc.text("Esta sesión no registró acuerdos nuevos.", M, y); y += 9
       }
+      // 4. Lo que sigue abierto de sesiones anteriores
       if (arrastre.length) {
-        seccion("Compromisos pendientes de sesiones anteriores (" + arrastre.length + ")")
+        const opsA = tarjetas(arrastre, ["N°", "Compromiso", "Responsable", "Plazo", "Estado", "Origen"],
+          t => { const o = serie.find(x => x.id === t.reunion_id); return [numT(t), puntoTxt(t), respTxt(t), t.fecha_compromiso ? fFecha(t.fecha_compromiso) : "-", estTxt(t), o ? fFecha(o.fecha) : "-"] },
+          { 0: { cellWidth: 11, halign: "center" }, 2: { cellWidth: 34 }, 3: { cellWidth: 17, halign: "center" }, 4: { cellWidth: 24 }, 5: { cellWidth: 17, halign: "center" } }, 4, null)
+        seccion("Compromisos pendientes de sesiones anteriores (" + arrastre.length + ")", null, 16 + 6 + espacioPrimera(opsA))
         y += 1.5
-        autoTable(doc, {
-          ...estilo, startY: y,
-          head: [["N°", "Compromiso", "Responsable", "Plazo", "Estado", "Origen"]],
-          body: agrupar(arrastre, 6, (t, n) => { const o = serie.find(x => x.id === t.reunion_id); return [n, puntoTxt(t), respTxt(t), t.fecha_compromiso ? fFecha(t.fecha_compromiso) : "-", estTxt(t), o ? fFecha(o.fecha) : "-"] }),
-          columnStyles: { 0: { cellWidth: 11, halign: "center" }, 2: { cellWidth: 36 }, 3: { cellWidth: 19, halign: "center" }, 4: { cellWidth: 23 }, 5: { cellWidth: 19, halign: "center" } }
-        })
+        dibujar(opsA)
       }
       // Pie en todas las páginas
       const ahora = new Date(), np = doc.getNumberOfPages()
       const gen = "Generado desde ERP Proyectos · Outlet de Puertas SpA · " + fFecha(fechaLocal(ahora)) + " " + String(ahora.getHours()).padStart(2, "0") + ":" + String(ahora.getMinutes()).padStart(2, "0") + " · " + pdfTxt(cu.nombre || "")
       for (let i = 1; i <= np; i++) {
         doc.setPage(i); doc.setDrawColor(222, 226, 236); doc.setLineWidth(0.2); doc.line(M, H - 11, W - M, H - 11)
-        doc.setFont("helvetica", "normal"); doc.setFontSize(7.5); doc.setTextColor(142, 142, 147)
+        doc.setFont("helvetica", "normal"); doc.setFontSize(7.5); doc.setTextColor(...C.tenue)
         doc.text(gen, M, H - 7); doc.text("Página " + i + " de " + np, W - M, H - 7, { align: "right" })
       }
       const slug = normTxt(r.titulo || "reunion").replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "reunion"
-      const nombre = "Acta_" + slug + "_" + (r.fecha || hoy()) + ".pdf"
+      const nombre = "Acta_" + slug + "_" + (varias ? ultReg : (r.fecha || hoy())) + ".pdf"
       if (compartir && navigator.canShare) {
         const file = new File([doc.output("blob")], nombre, { type: "application/pdf" })
         if (navigator.canShare({ files: [file] })) {
