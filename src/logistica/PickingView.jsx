@@ -1085,6 +1085,12 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
     const puedeManual = !!chk && (!!chk.error || (!chk.ok && chk.sinSku>0))
     if(!(chk?.ok || (puedeManual && guiaManual))){ flash('⚠️ Cuadra la guía con la venta antes de registrar la salida'); return }
     setBusy(true)
+    // En modo guía el picking ocurre en este paso: misma regla que tomar() — con un
+    // inventario GENERAL en conteo en la bodega no parte el picking (lista ya está pickeada).
+    if(sel.estado!=='lista'){
+      const bloqueo = await verificarBloqueoInventario(sel.sucursal_codigo)
+      if(bloqueo.bloqueado){ setBusy(false); flash(bloqueo.motivo.replace(/\n+/g,' ')); return }
+    }
     try{
       const ahora = new Date().toISOString()
       const tsSal = cliRetira ? tsRecepcion(fechaRecep) : ahora   // si retira el cliente: salida = el día que se lo llevó
