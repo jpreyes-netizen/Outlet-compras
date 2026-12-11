@@ -117,7 +117,8 @@ import PlanificadorView from './PlanificadorView.jsx'
 import { PmoGestion, PmoResumenHoy } from '../proyectos/ProyectosApp'
 import InvAjusteRespaldo from './InvAjusteRespaldo.jsx'
 import InvCorregirFecha, { leerMetaBD, hoyCL, fmtFechaCL, AVISO_FECHA_EXCEL } from './InvCorregirFecha.jsx'
-import { lineasSinContar, resolverConteo, enLotes } from './invTomaNativa.js'
+import { lineasSinContar, resolverConteo, enLotes, aplicarFotoEnVivo } from './invTomaNativa.js'
+import { sincronizarStockBsale, leerFotoBsale } from './invFotoBsale.js'
 import InvAnular, { anularInventario, restaurarInventario, esAdminLog, tieneRespaldoBsale } from './InvAnular.jsx'
 import InvDocumentos, { subirDocumento } from './InvDocumentos.jsx'
 import { siguienteFolioInv, clasesABCBodega, metodoConteo, parseChecklistDef, checklistDelInventario, conDefinicion, ordenBloqueo, CLAVE_CHECKLIST_PRE } from './invTomaNativa.js'
@@ -30661,6 +30662,7 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
   const [fotoCargando,       setFotoCargando]         = useState(false)
   const [fotoConfirmPending, setFotoConfirmPending]   = useState(null) // {sucExcel,sucInv,fn} para ConfirmModal
   const [fotoMsg,            setFotoMsg]              = useState('')
+  const [confirmFotoVivo,    setConfirmFotoVivo]      = useState(false)
   const fotoRef = useRef()
   const [contadoresCat, setContadoresCat] = useState(() => {
     // {categoria: nombreContador} — un responsable por categoría
@@ -30929,6 +30931,66 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
   // FOTO BSALE: carga el Excel de reposition_stock de la sucursal
   // y actualiza stock_sistema en inv_detalles con los valores reales de BSALE
   // NO modifica la tabla productos — es solo la "foto" para este inventario
+  // ── Foto de stock EN VIVO desde BSALE (pedido de JP, 11-12-2026) ──────
+  // Pide a la API de BSALE el stock de este minuto (función bsale-inv-sync,
+  // la misma de la app Inventario) y lo deja como stock_sistema de las líneas.
+  // Sin exportar ni subir Excel. Validado: calza 100 % con el Excel de BSALE.
+  // Las líneas sin dato en BSALE (variantes inactivas con stock) conservan
+  // el stock que traían.
+  const tomarFotoBsaleEnVivo = async (forzar = false) => {
+    if (fotoCargando) return
+    if (!['BORRADOR','PRE_INVENTARIO','EN_CONTEO'].includes(inv.estado)) {
+      setFotoMsg('⚠️ La foto de stock se toma antes de pasar a conciliación.'); return
+    }
+    const suc = sucs.find(s => s.codigo === inv.sucursal_codigo)
+    const officeId = suc?.bsale_office_id
+    if (!officeId) { setFotoMsg(`❌ ${suc?.nombre || inv.sucursal_codigo} no tiene bodega BSALE asociada.`); return }
+    if (!forzar && detalles.some(d => d.contador1_cantidad != null || d.contador2_cantidad != null)) {
+      setConfirmFotoVivo(true); return
+    }
+    setFotoCargando(true)
+    const inicio = Date.now()
+    try {
+      setFotoMsg('⏳ Pidiendo a BSALE el stock de este minuto (≈1 minuto)...')
+      await sincronizarStockBsale(cu?.nombre)
+      const { filas } = await leerFotoBsale(officeId)
+      const corte = filas.reduce((m, r) => (r.updated_at > m ? r.updated_at : m), '')
+      if (!filas.length || !corte || new Date(corte).getTime() < inicio - 60000)
+        throw new Error('BSALE no entregó una foto nueva de esta bodega. Reintenta en un minuto o sube el Excel.')
+      const lineas = await leerDetallesInv(inv.id)
+      const { conDato, cambios, sinDato, fueraDelDoc } = aplicarFotoEnVivo(lineas, filas)
+      setFotoMsg(`⏳ Actualizando ${cambios.length} línea(s) con el stock de BSALE...`)
+      const rs = await enLotes(cambios, c =>
+        supabase.from('log_inv_detalles').update({ stock_sistema: c.ahora }).eq('id', c.id))
+      const fallidas = rs.filter(x => x?.error).length
+      if (fallidas) throw new Error(`${fallidas} línea(s) no se pudieron actualizar. Reintenta: la foto se vuelve a aplicar completa.`)
+      const fuente = `BSALE en vivo · ${suc.nombre}`
+      const ahora = new Date().toISOString()
+      const { error: eCab } = await supabase.from('log_inv_cabeceras').update({
+        fecha_corte_stock:   corte,
+        foto_bsale_por:      cu.nombre,
+        foto_bsale_at:       ahora,
+        foto_bsale_skus:     conDato,
+        foto_bsale_sucursal: fuente,
+      }).eq('id', inv.id)
+      if (eCab) throw eCab
+      setInv(prev => ({ ...prev, fecha_corte_stock: corte, foto_bsale_por: cu.nombre, foto_bsale_at: ahora,
+        foto_bsale_skus: conDato, foto_bsale_sucursal: fuente }))
+      if (detalles.length) setDetalles(await leerDetallesInv(inv.id, ['tipo_producto','producto','id']))
+      const hora = new Date(corte).toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' })
+      const lista = arr => arr.slice(0, 3).map(x => x.sku).join(', ') + (arr.length > 3 ? '…' : '')
+      const partes = [`✅ Foto BSALE en vivo de las ${hora}: ${conDato} SKU con dato, ${cambios.length} cambiaron`]
+      if (sinDato.length) partes.push(`${sinDato.length} sin dato en BSALE (variante inactiva) conservan su stock: ${lista(sinDato)}`)
+      if (inv.tipo_inventario === 'GENERAL' && fueraDelDoc.length)
+        partes.push(`${fueraDelDoc.length} SKU con stock en BSALE no están en el documento: ${lista(fueraDelDoc)}`)
+      setFotoMsg(partes.join(' · '))
+    } catch (e) {
+      setFotoMsg(`❌ ${e.message}`)
+    } finally {
+      setFotoCargando(false)
+    }
+  }
+
   const cargarFotoBsale = async (file, skipCheck=false) => {
     if (!file) return
     setFotoCargando(true); setFotoMsg('Leyendo Excel...')
@@ -30998,7 +31060,9 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
       // Actualizar stock_sistema en inv_detalles para los SKUs que coincidan
       let actualizados = 0; let noEncontrados = 0
       const CHUNK = 50
-      const detallesArr = [...detalles]
+      // En pre-inventario las líneas no están cargadas en pantalla: se leen de la base
+      // (antes la foto se aplicaba a 0 líneas y decía "✅ 0 SKUs actualizados")
+      const detallesArr = detalles.length ? [...detalles] : await leerDetallesInv(inv.id)
       for (let i = 0; i < detallesArr.length; i += CHUNK) {
         const lote = detallesArr.slice(i, i + CHUNK)
         await Promise.all(lote.map(async d => {
@@ -31679,7 +31743,7 @@ Stock fisico: ${d.stock_fisico} uds
               <Bd c={checkOk?'#1E7A44':'#B25E09'}>{checkCount}/{defChecklist.length} {checkOk?'✅':'⏳'}</Bd>
               {puedeOp&&(
                 <Bt v={showFotoBsale?'gry':'pri'} sm onClick={()=>setShowFotoBsale(v=>!v)}>
-                  📊 {showFotoBsale?'Cerrar':'Cargar stock BSALE'}
+                  📸 {showFotoBsale?'Cerrar':'Foto de stock BSALE'}
                 </Bt>
               )}
             </div>
@@ -31690,14 +31754,37 @@ Stock fisico: ${d.stock_fisico} uds
               {/* Header del panel */}
               <div style={{background:'#175CD3',padding:'14px 18px'}}>
                 <div style={{fontSize:16,fontWeight:800,color:'#fff',marginBottom:2}}>
-                  📊 Sube el archivo de BSALE de reposicion de tu sucursal
+                  📸 Foto de stock BSALE para este inventario
                 </div>
                 <div style={{fontSize:12,color:'rgba(255,255,255,0.85)'}}>
-                  Este archivo define el stock del sistema sobre el cual se realizara el inventario
+                  Define el stock del sistema contra el que se concilia el conteo
                 </div>
               </div>
               {/* Cuerpo */}
               <div style={{padding:'16px 18px'}}>
+                {/* Foto en vivo desde la API de BSALE: la opción principal */}
+                <div style={{background:'#1E7A440D',border:'1.5px solid #1E7A4440',borderRadius:10,padding:'12px 14px',marginBottom:14}}>
+                  <div style={{fontSize:13,fontWeight:800,color:'#1E7A44',marginBottom:4}}>⚡ Foto en vivo desde BSALE (recomendada)</div>
+                  <div style={{fontSize:11,color:'#3C3C3E',lineHeight:1.5,marginBottom:10}}>
+                    Toma el stock de BSALE de este minuto, sin exportar ni subir archivos (≈1 minuto).
+                    Hazlo al empezar a contar, con la bodega sin movimientos.
+                  </div>
+                  <Bt v="suc" sm dis={fotoCargando} onClick={()=>tomarFotoBsaleEnVivo()}>
+                    {fotoCargando?'⏳ Tomando la foto...':'📸 Tomar foto ahora'}
+                  </Bt>
+                </div>
+                {confirmFotoVivo&&(
+                  <ConfirmModal
+                    show={true}
+                    title="Ya hay conteos digitados"
+                    msg="Si tomas la foto ahora, las diferencias se calculan contra el stock de este minuto. Úsala solo si la bodega no tuvo movimientos desde que empezó el conteo."
+                    confirmLabel="Tomar foto igual"
+                    confirmVariant="amb"
+                    onConfirm={()=>{ setConfirmFotoVivo(false); tomarFotoBsaleEnVivo(true) }}
+                    onClose={()=>setConfirmFotoVivo(false)}
+                  />
+                )}
+                <div style={{fontSize:11,color:'#767A83',textAlign:'center',margin:'0 0 12px'}}>— o sube el Excel de BSALE (respaldo) —</div>
                 {/* Instrucciones paso a paso */}
                 <div style={{marginBottom:14}}>
                   {[
@@ -31734,11 +31821,12 @@ Stock fisico: ${d.stock_fisico} uds
                         ? fmtFechaCL(inv.fecha_corte_stock)
                         : new Date(inv.fecha_corte_stock).toLocaleDateString('es-CL',{day:'2-digit',month:'long',year:'numeric'})}</strong></div>
                       {!inv.es_historico&&<div>🕐 Hora: <strong>{new Date(inv.fecha_corte_stock).toLocaleTimeString('es-CL',{hour:'2-digit',minute:'2-digit'})}</strong></div>}
+                      {inv.foto_bsale_sucursal&&<div>🔗 Fuente: <strong>{inv.foto_bsale_sucursal}</strong></div>}
                       {inv.foto_bsale_por&&<div>👤 Cargado por: <strong>{inv.foto_bsale_por}</strong></div>}
                       {inv.foto_bsale_skus&&<div>📦 SKUs actualizados: <strong>{inv.foto_bsale_skus}</strong></div>}
                     </div>
                     <div style={{marginTop:6,fontSize:10,color:'#767A83'}}>
-                      Puedes volver a cargar el archivo para actualizar la foto si es necesario.
+                      Puedes volver a tomar la foto (o cargar el archivo) si es necesario.
                     </div>
                   </div>
                 )}
@@ -31747,7 +31835,7 @@ Stock fisico: ${d.stock_fisico} uds
                 {fotoConfirmPending&&(
                   <ConfirmModal
                     show={true}
-                    titulo="Discrepancia de sucursal"
+                    title="Discrepancia de sucursal"
                     msg={`El Excel es de "${fotoConfirmPending.sucExcel}" pero este inventario es de "${fotoConfirmPending.sucInv}". ¿Usar igual como foto de stock?`}
                     confirmLabel="Usar igual"
                     confirmVariant="amb"
