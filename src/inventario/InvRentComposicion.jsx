@@ -46,6 +46,12 @@ const FUENTE = {
 const FUENTE_USADA = { pmp_sucursal: 'pmp', pmp_cd: 'pmp', pmp_red: 'pmp', real_ultimo: 'real_bsale', bsale_detalle: 'real_bsale',
                        maestro: 'maestro', recepcion: 'recepcion', inventario: 'inventario', kardex: 'kardex' }
 
+/* El costo real de BSALE se lista con su último mes cargado: cuenta como aplicado sólo si ese mes cae en el período */
+export function fuenteEnPeriodo(f, periodo) {
+  const pd = String(periodo?.desde || '').slice(0, 7), ph = String(periodo?.hasta || '').slice(0, 7)
+  return f.fuente !== 'real_bsale' || !pd || !ph || !f.nota || (String(f.nota) >= pd && String(f.nota) <= ph)
+}
+
 /* ── Cálculo: todo lo que muestra el detalle sale de aquí ─────────── */
 export function analizarComposicion(d, minimo = 20) {
   const p = d.producto || {}, r = d.resumen || {}, t = d.lineas_resumen || {}
@@ -96,7 +102,7 @@ export function analizarComposicion(d, minimo = 20) {
   const qPag = tot ? num(t.qty_cobrada) : pagadas.reduce((s, l) => s + num(l.qty), 0)
   const netoPagado = qPag ? (tot ? num(t.neto_cobrado) : pagadas.reduce((s, l) => s + num(l.neto), 0)) / qPag : null
   return { p, r, t, lineas, dias, conLineas, u, qn, costoU, margenU, margenP, habitual, listaHoy, ref, refNombre, rebaja, fuentes, fMin, fMax,
-           fuentesDet, minimo, precioMin, regalo, netoPagado, desdeLineas: d.lineas_desde, historia: d.meses || [] }
+           fuentesDet, minimo, precioMin, regalo, netoPagado, periodo: d.periodo || null, desdeLineas: d.lineas_desde, historia: d.meses || [] }
 }
 
 /* Qué explica el margen, en frases cortas y en orden de importancia */
@@ -358,7 +364,7 @@ function Fuentes({ a, sel }) {
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
           <thead><tr>{['Fuente', 'Costo', 'Fecha', 'Contra el aplicado', ''].map((h, i) => <th key={i} style={th(i === 1 || i === 3 ? 'right' : 'left')}>{h}</th>)}</tr></thead>
           <tbody>{a.fuentes.map((f, i) => {
-            const usada = usadas.has(f.fuente) && (f.fuente !== 'pmp' || !salaUsada || f.sucursal_id === salaUsada)
+            const usada = usadas.has(f.fuente) && (f.fuente !== 'pmp' || !salaUsada || f.sucursal_id === salaUsada) && fuenteEnPeriodo(f, a.periodo)
             const veces = ref && num(f.costo) ? num(f.costo) / ref : null
             const fuera = veces != null && (veces >= 3 || veces <= 1 / 3)
             return (
