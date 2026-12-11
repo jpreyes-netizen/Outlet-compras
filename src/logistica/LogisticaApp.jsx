@@ -34642,11 +34642,33 @@ function GestionTrabajadores({cu,sucs}) {
 }
 
 // ─── GESTIÓN CHOFERES ────────────────────────────────────────
+// 11-12-2026 (Christian Reyes): tipo Propio / Externo obligatorio (antes no se
+// podía marcar y todo chofer nuevo quedaba como reparto propio), empresa obligatoria
+// si es externo, sucursales donde opera (vacío = todas), RUT validado y bloqueo de
+// registros que no son personas ("RETIRO CLIENTE", vehículos).
+const CH_NO_PERSONA = /(^|[^a-záéíóúñ])(retiro|retira|cliente|bodega|cami[oó]n|camioneta|karry|veh[ií]culo|furg[oó]n)([^a-záéíóúñ]|$)/i
+const chRutLimpio = (r)=> String(r||'').replace(/[^0-9kK]/g,'').toUpperCase()
+const chRutValido = (r)=>{
+  const s = chRutLimpio(r)
+  if(s.length<2) return false
+  const cuerpo = s.slice(0,-1), dv = s.slice(-1)
+  if(!/^\d+$/.test(cuerpo)) return false
+  let suma = 0, mul = 2
+  for(let i=cuerpo.length-1;i>=0;i--){ suma += Number(cuerpo[i])*mul; mul = mul===7?2:mul+1 }
+  const res = 11-(suma%11)
+  return (res===11?'0':res===10?'K':String(res))===dv
+}
+const chRutFormato = (r)=>{
+  const s = chRutLimpio(r)
+  if(s.length<2) return String(r||'').trim()
+  return `${s.slice(0,-1).replace(/\B(?=(\d{3})+(?!\d))/g,'.')}-${s.slice(-1)}`
+}
 function GestionChoferes({cu}) {
   const [lista,        setLista]        = useState([])
   const [showForm,     setShowForm]     = useState(false)
   const [editando,     setEditando]     = useState(null)
-  const [form,         setForm]         = useState({nombre:'',apellido:'',rut:'',telefono:'',patente:'',patentes:[],empresa_transporte:'',activo:true})
+  const [form,         setForm]         = useState({nombre:'',apellido:'',rut:'',telefono:'',patente:'',patentes:[],empresa_transporte:'',es_externo:null,sucursales:[],activo:true})
+  const [sucsCh,       setSucsCh]       = useState([])   // sucursales donde puede operar un chofer
   const [guardando,    setGuardando]    = useState(false)
   const {toast,ToastUI}=useToast(); const setMsg=toast
   const [mostrarInact, setMostrarInact] = useState(false)
@@ -34658,27 +34680,39 @@ function GestionChoferes({cu}) {
     const{data}=await supabase.from('log_choferes').select('*').order('nombre')
     if(data) setLista(data)
   }
-  useEffect(()=>{cargar()},[])
+  useEffect(()=>{
+    cargar()
+    supabase.from('log_sucursales').select('codigo,nombre,activa,tipo_ubicacion').eq('activa',true).order('nombre')
+      .then(({data})=>setSucsCh((data||[]).filter(s=>s.tipo_ubicacion!=='bodega_auxiliar')))
+  },[])
+  const nomSucCh=(c)=>(sucsCh.find(s=>s.codigo===c)?.nombre)||c
 
   const listaFiltrada=mostrarInact?lista:lista.filter(c=>c.activo!==false)
 
   const abrirNuevo=()=>{
     setEditando(null)
-    setForm({nombre:'',apellido:'',rut:'',telefono:'',patente:'',patentes:[],empresa_transporte:'',activo:true})
+    setForm({nombre:'',apellido:'',rut:'',telefono:'',patente:'',patentes:[],empresa_transporte:'',es_externo:null,sucursales:[],activo:true})
     setMsg('');setShowForm(true)
   }
   const abrirEditar=(c)=>{
     setEditando(c)
-    setForm({nombre:c.nombre||'',apellido:c.apellido||'',rut:c.rut||'',telefono:c.telefono||'',patente:c.patente||'',patentes:c.patentes||[],empresa_transporte:c.empresa_transporte||'',activo:c.activo!==false})
+    setForm({nombre:c.nombre||'',apellido:c.apellido||'',rut:c.rut||'',telefono:c.telefono||'',patente:c.patente||'',patentes:c.patentes||[],
+      empresa_transporte:c.empresa_transporte||'',es_externo:c.es_externo===true,sucursales:Array.isArray(c.sucursales)?c.sucursales:[],activo:c.activo!==false})
     setMsg('');setShowForm(true)
   }
 
   const guardar=async()=>{
     if(!form.nombre.trim()||!form.apellido.trim()){setMsg('⚠️ Nombre y apellido son obligatorios');return}
+    if(CH_NO_PERSONA.test(`${form.nombre} ${form.apellido}`)){setMsg('⚠️ Un chofer es una persona. Para entregas que retira el cliente usa "Retira el cliente" en Picking; el vehículo va en la patente.');return}
     if(!form.patente.trim()){setMsg('⚠️ La patente del camión es obligatoria');return}
+    if(form.es_externo===null){setMsg('⚠️ Indica si es reparto propio o transportista externo');return}
+    if(form.es_externo&&!form.empresa_transporte.trim()){setMsg('⚠️ Indica la empresa de transporte del externo');return}
+    if(form.rut.trim()&&!chRutValido(form.rut)){setMsg('⚠️ RUT inválido: revisa el dígito verificador');return}
     setGuardando(true);setMsg('Guardando...')
     try{
-      const payload={nombre:form.nombre.trim(),apellido:form.apellido.trim(),rut:form.rut.trim()||null,telefono:form.telefono.trim()||null,patente:form.patente.trim().toUpperCase(),patentes:form.patentes.filter(p=>p.trim()).map(p=>p.trim().toUpperCase()),empresa_transporte:form.empresa_transporte.trim()||null,activo:form.activo}
+      const payload={nombre:form.nombre.trim(),apellido:form.apellido.trim(),rut:form.rut.trim()?chRutFormato(form.rut):null,telefono:form.telefono.trim()||null,patente:form.patente.trim().toUpperCase(),patentes:form.patentes.filter(p=>p.trim()).map(p=>p.trim().toUpperCase()),
+        es_externo:!!form.es_externo,empresa_transporte:form.es_externo?form.empresa_transporte.trim():null,
+        sucursales:form.sucursales||[],activo:form.activo}
       if(editando){const{error}=await supabase.from('log_choferes').update(payload).eq('id',editando.id);if(error)throw error}
       else{const{error}=await supabase.from('log_choferes').insert(payload);if(error)throw error}
       setMsg('✅ Chofer guardado');await cargar()
@@ -34692,7 +34726,7 @@ function GestionChoferes({cu}) {
   }
 
   // Importar desde Excel
-  // Formato: Nombre | Apellido | RUT | Teléfono | Patente | Empresa
+  // Formato: Nombre | Apellido | RUT | Teléfono | Patente | Empresa | Tipo (Propio/Externo) | Sucursales (códigos)
   const importarExcel=async(e)=>{
     const file=e.target.files?.[0];if(!file) return
     setImportando(true);setImportMsg('Leyendo archivo...')
@@ -34705,17 +34739,34 @@ function GestionChoferes({cu}) {
       const inicio=String(raw[0]?.[0]||'').toLowerCase().includes('nombre')?1:0
       const rows=raw.slice(inicio).filter(r=>String(r[0]||'').trim()&&String(r[1]||'').trim())
       if(!rows.length){setImportMsg('⚠️ Sin datos válidos. Revisa que tenga Nombre y Apellido.');return}
-      const nuevos=rows.map(r=>({
-        nombre:             String(r[0]||'').trim(),
-        apellido:           String(r[1]||'').trim(),
-        rut:                String(r[2]||'').trim()||null,
-        telefono:           String(r[3]||'').trim()||null,
-        patente:            String(r[4]||'').trim().toUpperCase()||null,
-        empresa_transporte: String(r[5]||'').trim()||null,
-        patentes:           [],
-        activo:             true,
-      })).filter(c=>c.nombre&&c.apellido&&c.patente)
-      if(!nuevos.length){setImportMsg('⚠️ Sin filas válidas (nombre, apellido y patente son requeridos)');return}
+      const codsOk=new Set(sucsCh.map(s=>s.codigo))
+      const rechazos=[]
+      const nuevos=rows.map((r,ix)=>{
+        const tipoTxt=String(r[6]||'').trim()
+        const esExt=/extern/i.test(tipoTxt)?true:/propi/i.test(tipoTxt)?false:null
+        const emp=String(r[5]||'').trim()
+        const rutTxt=String(r[2]||'').trim()
+        const c={
+          nombre:             String(r[0]||'').trim(),
+          apellido:           String(r[1]||'').trim(),
+          rut:                rutTxt?chRutFormato(rutTxt):null,
+          telefono:           String(r[3]||'').trim()||null,
+          patente:            String(r[4]||'').trim().toUpperCase()||null,
+          es_externo:         !!esExt,
+          empresa_transporte: esExt?emp:null,
+          sucursales:         String(r[7]||'').split(/[,;\s]+/).map(x=>x.trim().toLowerCase()).filter(x=>codsOk.has(x)),
+          patentes:           [],
+          activo:             true,
+        }
+        const fila=ix+1+inicio
+        if(!c.nombre||!c.apellido||!c.patente){ rechazos.push(`fila ${fila}: falta nombre, apellido o patente`); return null }
+        if(CH_NO_PERSONA.test(`${c.nombre} ${c.apellido}`)){ rechazos.push(`fila ${fila}: no es una persona`); return null }
+        if(esExt===null){ rechazos.push(`fila ${fila}: tipo debe ser Propio o Externo`); return null }
+        if(esExt&&!emp){ rechazos.push(`fila ${fila}: externo sin empresa`); return null }
+        if(rutTxt&&!chRutValido(rutTxt)){ rechazos.push(`fila ${fila}: RUT inválido`); return null }
+        return c
+      }).filter(Boolean)
+      if(!nuevos.length){setImportMsg(`⚠️ Sin filas válidas${rechazos.length?` — ${rechazos.slice(0,4).join(' · ')}`:''}`);return}
       setImportMsg(`Importando ${nuevos.length} choferes...`)
       let ok=0,err=0
       for(let i=0;i<nuevos.length;i+=50){
@@ -34723,7 +34774,7 @@ function GestionChoferes({cu}) {
         const{error}=await supabase.from('log_choferes').insert(chunk)
         if(error) err+=chunk.length; else ok+=chunk.length
       }
-      setImportMsg(`✅ ${ok} importados${err>0?` · ${err} con error`:''}`)
+      setImportMsg(`✅ ${ok} importados${err>0?` · ${err} con error`:''}${rechazos.length?` · ⚠️ ${rechazos.length} rechazados: ${rechazos.slice(0,4).join(' · ')}`:''}`)
       await cargar()
     }catch(e){setImportMsg(`❌ ${e.message}`)}
     finally{setImportando(false);if(fileRef.current)fileRef.current.value=''}
@@ -34731,6 +34782,7 @@ function GestionChoferes({cu}) {
 
   const puedeEditar=cu?.rol==='admin'||cu?.rol==='jefe_bodega'
   const inactivos=lista.filter(c=>c.activo===false).length
+  const nExt=lista.filter(c=>c.activo!==false&&c.es_externo).length
 
   return(
     <div>
@@ -34738,30 +34790,31 @@ function GestionChoferes({cu}) {
 
       <div style={{...css.rowSb,marginBottom:8}}>
         <div>
-          <div style={css.cap}>Choferes externos ({lista.filter(c=>c.activo!==false).length} activos{inactivos>0?` · ${inactivos} inactivos`:''})</div>
-          <div style={{fontSize:11,color:'#767A83',marginTop:2}}>Choferes asociados a cada camión. Se usan al registrar el despacho físico.</div>
+          <div style={css.cap}>Choferes y transportistas ({lista.filter(c=>c.activo!==false).length} activos · {nExt} externos{inactivos>0?` · ${inactivos} inactivos`:''})</div>
+          <div style={{fontSize:11,color:'#767A83',marginTop:2}}>Reparto propio y transportistas externos. Se usan al registrar la salida de despachos y los viajes; a un externo Picking le exige el retiro firmado.</div>
         </div>
         {puedeEditar&&<div style={css.row}>
           <input ref={fileRef} type="file" accept=".xlsx,.xls" style={{display:'none'}} onChange={importarExcel}/>
           <Bt v="gry" sm onClick={async()=>{
             const XLSX=await cargarXLSX()
             const datos=[
-              ['Nombre','Apellido','RUT','Teléfono','Patente','Empresa transporte'],
-              ['Luis','Fuentes','15.555.555-5','+56915555555','ABCD-12','Transportes Sur Ltda.'],
-              ['Roberto','Araya','16.666.666-6','+56916666666','WXYZ-34','Fletes Rápidos SpA'],
-              ['Diego','Castro','17.777.777-7','+56917777777','EFGH-56',''],
+              ['Nombre','Apellido','RUT','Teléfono','Patente','Empresa transporte','Tipo (Propio/Externo)','Sucursales (códigos)'],
+              ['Luis','Fuentes','15.555.555-5','+56915555555','ABCD-12','Transportes Sur Ltda.','Externo','lg, mp'],
+              ['Roberto','Araya','16.666.666-6','+56916666666','WXYZ-34','Fletes Rápidos SpA','Externo',''],
+              ['Diego','Castro','17.777.777-7','+56917777777','EFGH-56','','Propio','la'],
             ]
             const ws=XLSX.utils.aoa_to_sheet(datos)
-            ws['!cols']=[{wch:14},{wch:14},{wch:14},{wch:16},{wch:12},{wch:22}]
+            ws['!cols']=[{wch:14},{wch:14},{wch:14},{wch:16},{wch:12},{wch:22},{wch:20},{wch:20}]
             XLSX.utils.sheet_add_aoa(ws,[
               [''],
-              ['Nombre, Apellido y Patente son obligatorios. Los demás campos son opcionales.'],
-              ['La patente se guardará en mayúsculas automáticamente.'],
+              ['Nombre, Apellido, Patente y Tipo son obligatorios. Un externo debe indicar su empresa.'],
+              [`Sucursales: códigos separados por coma (${sucsCh.map(s=>s.codigo).join(', ')}). Vacío = opera en todas.`],
+              ['La patente se guardará en mayúsculas automáticamente. El RUT se valida con su dígito verificador.'],
             ],{origin:'A6'})
             const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,'Choferes')
             XLSX.writeFile(wb,'Plantilla_Choferes.xlsx')
           }} ic="📥" tooltip="Descargar plantilla Excel con formato y ejemplos">Plantilla</Bt>
-          <Bt v="gry" sm onClick={()=>fileRef.current?.click()} dis={importando} ic="📊" tooltip="Importar choferes desde Excel. Columnas: Nombre, Apellido, RUT, Teléfono, Patente, Empresa">
+          <Bt v="gry" sm onClick={()=>fileRef.current?.click()} dis={importando} ic="📊" tooltip="Importar choferes desde Excel. Columnas: Nombre, Apellido, RUT, Teléfono, Patente, Empresa, Tipo, Sucursales">
             {importando?'Importando...':'Importar Excel'}
           </Bt>
           <Bt v="pri" sm onClick={abrirNuevo} ic="➕">Nuevo chofer</Bt>
@@ -34771,7 +34824,7 @@ function GestionChoferes({cu}) {
       {importMsg&&<div style={{marginBottom:12,padding:'8px 12px',borderRadius:8,fontSize:12,background:importMsg.includes('✅')?'#1E7A4415':importMsg.includes('❌')||importMsg.includes('⚠️')?'#B4231815':'#175CD315',color:importMsg.includes('✅')?'#1E7A44':importMsg.includes('❌')||importMsg.includes('⚠️')?'#B42318':'#175CD3'}}>{importMsg}</div>}
 
       {puedeEditar&&<div style={{...css.card,padding:10,marginBottom:12,background:'#FAFBFC',fontSize:11,color:'#767A83',lineHeight:1.6}}>
-        <strong style={{color:'#1C1C1E'}}>Formato Excel:</strong> Columnas en orden — Nombre · Apellido · RUT · Teléfono · Patente · Empresa de transporte. Primera fila puede ser encabezado o dato directo.
+        <strong style={{color:'#1C1C1E'}}>Formato Excel:</strong> Columnas en orden — Nombre · Apellido · RUT · Teléfono · Patente · Empresa de transporte · Tipo (Propio/Externo) · Sucursales (códigos, vacío = todas). Primera fila puede ser encabezado o dato directo.
       </div>}
 
       {inactivos>0&&<label style={{display:'flex',alignItems:'center',gap:8,marginBottom:12,cursor:'pointer',fontSize:12,color:'#6E6E73',userSelect:'none'}}>
@@ -34791,6 +34844,12 @@ function GestionChoferes({cu}) {
                 <div style={{flex:1,minWidth:0}}>
                   <div style={{display:'flex',alignItems:'center',gap:6,flexWrap:'wrap'}}>
                     <div style={{...css.t3,textDecoration:inactivo?'line-through':'none',color:inactivo?'#767A83':'#1C1C1E'}}>{c.nombre} {c.apellido}</div>
+                    {c.es_externo
+                      ? <Bd c='#B25E09'>🚛 Externo{c.empresa_transporte?` · ${c.empresa_transporte}`:''}</Bd>
+                      : <Bd c='#175CD3'>🚚 Propio</Bd>}
+                    {Array.isArray(c.sucursales)&&c.sucursales.length>0
+                      ? <span style={{fontSize:10.5,color:'#6E6E73',fontWeight:700}}>📍 {c.sucursales.map(nomSucCh).join(' · ')}</span>
+                      : <span style={{fontSize:10.5,color:'#C9CDD4',fontWeight:700}}>📍 todas las sucursales</span>}
                     {inactivo&&<Bd c='#767A83'>Inactivo</Bd>}
                   </div>
                   <div style={{...css.sm,textDecoration:inactivo?'line-through':'none',color:inactivo?'#C9CDD4':'#6E6E73'}}>
@@ -34798,7 +34857,7 @@ function GestionChoferes({cu}) {
                     {(c.patentes||[]).filter(Boolean).map((pt,i)=>(
                       <span key={`spt-${i}`} style={{color:'#767A83',marginRight:6,fontSize:11}}>· {pt}</span>
                     ))}
-                    {c.empresa_transporte&&<span style={{marginRight:8}}>{c.empresa_transporte}</span>}
+                    {!c.es_externo&&c.empresa_transporte&&<span style={{marginRight:8}}>{c.empresa_transporte}</span>}
                     {c.telefono&&<span>{c.telefono}</span>}
                   </div>
                   {!inactivo&&c.rut&&<div style={{fontSize:11,color:'#767A83'}}>RUT: {c.rut}</div>}
@@ -34823,7 +34882,48 @@ function GestionChoferes({cu}) {
             <div><label style={css.label}>Patente del camión principal <span style={{color:'#B42318'}}>*</span></label><input style={css.input} placeholder="Ej: ABCD-12" value={form.patente} onChange={e=>setForm(p=>({...p,patente:e.target.value.toUpperCase()}))}/></div>
             <div><label style={css.label}>RUT</label><input style={css.input} placeholder="Ej: 12.345.678-9" value={form.rut} onChange={e=>setForm(p=>({...p,rut:e.target.value}))}/></div>
             <div><label style={css.label}>Teléfono</label><input style={css.input} placeholder="+56 9 XXXX XXXX" value={form.telefono} onChange={e=>setForm(p=>({...p,telefono:e.target.value}))}/></div>
-            <div><label style={css.label}>Empresa de transporte</label><input style={css.input} placeholder="Nombre empresa..." value={form.empresa_transporte} onChange={e=>setForm(p=>({...p,empresa_transporte:e.target.value}))}/></div>
+          </div>
+          {/* Tipo: define cómo lo trata Picking (externo = se le exige el retiro firmado) */}
+          <div style={{marginBottom:16}}>
+            <label style={css.label}>Tipo <span style={{color:'#B42318'}}>*</span></label>
+            <div style={{display:'flex',gap:8,marginTop:4}}>
+              {[[false,'🚚 Reparto propio','Chofer de Outlet de Puertas'],[true,'🚛 Transportista externo','Empresa contratada: firma el retiro de la carga']].map(([v,l,d])=>(
+                <button key={String(v)} onClick={()=>setForm(p=>({...p,es_externo:v}))}
+                  style={{flex:1,textAlign:'left',padding:'10px 12px',borderRadius:10,cursor:'pointer',
+                    border:form.es_externo===v?`2px solid ${v?'#B25E09':'#175CD3'}`:'1px solid #E5E7EB',
+                    background:form.es_externo===v?(v?'#B25E0910':'#175CD310'):'#FAFBFC'}}>
+                  <div style={{fontSize:13,fontWeight:800,color:'#1C1C1E'}}>{l}</div>
+                  <div style={{fontSize:11,color:'#767A83',marginTop:2}}>{d}</div>
+                </button>
+              ))}
+            </div>
+            {form.es_externo&&(
+              <div style={{marginTop:10}}>
+                <label style={css.label}>Empresa de transporte <span style={{color:'#B42318'}}>*</span></label>
+                <input style={css.input} placeholder="Ej: Transportes Cartes" value={form.empresa_transporte}
+                  list="ch-empresas" onChange={e=>setForm(p=>({...p,empresa_transporte:e.target.value}))}/>
+                <datalist id="ch-empresas">
+                  {[...new Set(lista.filter(c=>c.es_externo&&c.empresa_transporte).map(c=>c.empresa_transporte))].map(e=><option key={e} value={e}/>)}
+                </datalist>
+              </div>
+            )}
+          </div>
+          {/* Sucursales donde opera: Picking solo lo ofrece ahí (ninguna marcada = todas) */}
+          <div style={{marginBottom:16}}>
+            <label style={css.label}>Sucursales donde opera <span style={{color:'#767A83',fontWeight:400}}>(ninguna marcada = todas)</span></label>
+            <div style={{display:'flex',gap:8,flexWrap:'wrap',marginTop:4}}>
+              {sucsCh.map(s=>{
+                const on=(form.sucursales||[]).includes(s.codigo)
+                return (
+                  <label key={s.codigo} style={{display:'inline-flex',alignItems:'center',gap:6,padding:'6px 10px',borderRadius:9,cursor:'pointer',
+                    border:on?'1.5px solid #175CD3':'1px solid #E5E7EB',background:on?'#175CD310':'#FAFBFC',fontSize:12,fontWeight:700}}>
+                    <input type="checkbox" checked={on} onChange={()=>setForm(p=>({...p,
+                      sucursales:on?(p.sucursales||[]).filter(x=>x!==s.codigo):[...(p.sucursales||[]),s.codigo]}))}/>
+                    {s.nombre}
+                  </label>
+                )
+              })}
+            </div>
           </div>
           <div style={{marginBottom:16}}>
             <div style={{...css.rowSb,marginBottom:8}}>

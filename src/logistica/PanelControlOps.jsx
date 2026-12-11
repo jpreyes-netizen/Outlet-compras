@@ -79,7 +79,7 @@ export const KPIS = [
     def: 'Retiros inmediatos entregados completos en menos de 30 minutos / retiros medibles (vista oficial v_log_otif_diario, la misma de BI › Despacho).' },
   { k: 'pick_resp', area: 'pick', rol: 'resp', tipo: 'pct', meta: 100, tol: 3,
     l: 'Entregas con respaldo firmado', c: 'Con firma', falta: 'entregas sin firma',
-    def: 'Órdenes entregadas con respaldo firmado / órdenes entregadas (por día de llegada de la orden, igual que el OTIF).' },
+    def: 'Órdenes entregadas con respaldo firmado / órdenes entregadas más despachos en ruta sin acreditar (por día de llegada de la orden, igual que el OTIF).' },
   { k: 'pick_fecha', area: 'pick', rol: 'ctrl', tipo: 'pct', meta: 100, tol: 10,
     l: 'Despachos con fecha comprometida', c: 'Despachos con fecha', falta: 'despachos sin fecha comprometida',
     def: 'Despachos no anulados con fecha comprometida / despachos no anulados. Sin esta fecha no se puede medir el OTIF de despacho.' },
@@ -315,8 +315,11 @@ export async function cargarPeriodo(p, fams, codigos, conRepoTotal) {
       await Promise.all(fams.map(async f => {
         const base = () => supabase.from('log_picking_ordenes').select('id', { count: 'exact', head: true })
           .eq('estado', 'entregada').in('sucursal_codigo', f.codigos).gte('recibida_at', t1).lt('recibida_at', t2)
-        const [ent, firm] = await Promise.all([contar(base()), contar(base().not('respaldo_firmado_at', 'is', null))])
-        out[f.cod] = { ent, firm }
+        // 11-12-2026: un despacho en ruta tampoco tiene su respaldo (falta la guía firmada del cliente)
+        const ruta = () => supabase.from('log_picking_ordenes').select('id', { count: 'exact', head: true })
+          .eq('estado', 'despachada').eq('archivada', false).in('sucursal_codigo', f.codigos).gte('recibida_at', t1).lt('recibida_at', t2)
+        const [ent, firm, enRuta] = await Promise.all([contar(base()), contar(base().not('respaldo_firmado_at', 'is', null)), contar(ruta())])
+        out[f.cod] = { ent, firm, enRuta }
       }))
       return out
     },
@@ -390,8 +393,8 @@ export async function cargarDetalle(fam, p) {
       .in('estado', PICK_ABIERTOS).in('sucursal_codigo', fam.codigos).lt('emitida_at', hace7)
       .or('archivada.is.null,archivada.eq.false').order('emitida_at').order('id'), 1000, 10000),
     sinFirma: () => traerTodo(() => supabase.from('log_picking_ordenes')
-      .select('id,folio,sucursal_codigo,modalidad_entrega,tipo_entrega,recibida_at,entregada_at,cliente_nombre,entregado_por,monto_total')
-      .eq('estado', 'entregada').is('respaldo_firmado_at', null).in('sucursal_codigo', fam.codigos)
+      .select('id,folio,estado,sucursal_codigo,modalidad_entrega,tipo_entrega,recibida_at,entregada_at,despachada_at,cliente_nombre,entregado_por,monto_total')
+      .or('estado.eq.entregada,and(estado.eq.despachada,archivada.eq.false)').is('respaldo_firmado_at', null).in('sucursal_codigo', fam.codigos)
       .gte('recibida_at', t1).lt('recibida_at', t2).order('recibida_at').order('id'), 1000, 10000),
   })
 }
@@ -433,7 +436,7 @@ export function calcularUbicacion(f, per, foto, { hoy = hoyCL(), ahora = Date.no
     const ri = rows.filter(r => r.modalidad === 'retiro_inmediato'), de = rows.filter(r => r.modalidad === 'despacho')
     const ordenes = S(rows, 'n_total') - S(rows, 'n_anuladas')
     const desp = S(de, 'n_total') - S(de, 'n_anuladas')
-    const firmas = d.firmas ? { ent: sumaFam(d.firmas, 'ent'), firm: sumaFam(d.firmas, 'firm') } : null
+    const firmas = d.firmas ? { ent: sumaFam(d.firmas, 'ent') + sumaFam(d.firmas, 'enRuta'), firm: sumaFam(d.firmas, 'firm') } : null
     out.pick = {
       vol: { n: ordenes, txt: `${pl(ordenes, 'orden', 'órdenes')} · ${pl(desp, 'despacho', 'despachos')}` },
       kpis: {
@@ -652,8 +655,8 @@ export function armarPendientes({ fam, per, foto, det, hoy = hoyCL(), ahora = Da
       dias: diasEntre(f0, hoy), monto: null, ref: s.id, ir: ['repo', 'solicitudes'] })
   })
   ;(dt.sinFirma || []).forEach(o => {
-    const f0 = fechaCL(o.entregada_at || o.recibida_at)
-    add({ area: 'pick', tipo: 'Entrega sin respaldo firmado', fecha: f0, doc: o.folio || '—',
+    const f0 = fechaCL(o.entregada_at || o.despachada_at || o.recibida_at)
+    add({ area: 'pick', tipo: o.estado === 'despachada' ? 'Despacho en ruta sin guía firmada' : 'Entrega sin respaldo firmado', fecha: f0, doc: o.folio || '—',
       detalle: `${modalidadTxt(o)} · ${o.cliente_nombre || 'sin nombre de cliente'}${o.entregado_por ? ` · entregó ${o.entregado_por}` : ''}`,
       dias: diasEntre(f0, hoy), monto: Number(o.monto_total) || 0, ref: o.id, ir: ['pick', 'respaldos'] })
   })
@@ -690,7 +693,7 @@ const SRC = {
   rec_bsale: ['log_recepciones', 'Recepciones con fecha de recepción en el período; cuenta las que tienen días de demora ≤ 1.'],
   rec_resp: ['log_recepciones + log_recepcion_adjuntos', 'Recepciones del período y sus adjuntos por tipo (documento proveedor, formulario, comprobante BSALE, foto de daños).'],
   pick_otif: ['v_log_otif_diario', 'Vista oficial de OTIF por día y modalidad (retiro inmediato). Es la misma de BI › Despacho.'],
-  pick_resp: ['log_picking_ordenes', 'Órdenes en estado entregada que llegaron en el período; con firma = tienen respaldo firmado.'],
+  pick_resp: ['log_picking_ordenes', 'Órdenes entregadas y despachos en ruta (sin archivar) que llegaron en el período; con firma = entregadas con respaldo firmado. Un despacho en ruta cuenta sin firma hasta que se sube la guía firmada por el cliente.'],
   pick_fecha: ['v_log_otif_diario', 'Despachos no anulados del período y cuántos no tienen fecha comprometida.'],
   pick_otifd: ['v_log_otif_diario', 'Despachos medibles (con fecha comprometida ya vencida) y cuántos cumplieron.'],
   pick_back: ['log_picking_ordenes', 'Órdenes pendientes, asignadas, en picking, listas o en ruta, sin archivar, emitidas hace más de 7 días. Foto al momento.'],
@@ -774,10 +777,10 @@ export function fuenteDe(k, fam, per, foto, det, { hoy = hoyCL(), ahora = Date.n
       nota = 'La vista entrega el consolidado por día; el detalle orden por orden está en BI › Despacho.'; break }
     case 'pick_resp':
       if (!dt.sinFirma) { falta = 'detalle'; break }
-      rows = dt.sinFirma.map(o => ({ id: o.id, fecha: fechaCL(o.entregada_at || o.recibida_at), suc: nomSuc(o.sucursal_codigo), folio: o.folio || '—', mod: modalidadTxt(o),
-        cli: o.cliente_nombre || '—', quien: o.entregado_por || '—', monto: Number(o.monto_total) || 0, cumple: 'No' }))
-      cols = [C_('fecha', 'Entrega', 92, { fecha: true }), C_('suc', 'Ubicación', 120), C_('folio', 'Folio', 90), C_('mod', 'Modalidad', 130), C_('cli', 'Cliente', 220), C_('quien', 'Entregó', 150), C_('monto', 'Monto', 100, plata('monto')), C_('cumple', 'Con firma', 84)]
-      nota = 'Se listan las entregas sin firma, que son las que restan al indicador.'; break
+      rows = dt.sinFirma.map(o => ({ id: o.id, fecha: fechaCL(o.entregada_at || o.despachada_at || o.recibida_at), suc: nomSuc(o.sucursal_codigo), folio: o.folio || '—', mod: modalidadTxt(o),
+        cli: o.cliente_nombre || '—', quien: o.estado === 'despachada' ? 'En ruta' : (o.entregado_por || '—'), monto: Number(o.monto_total) || 0, cumple: 'No' }))
+      cols = [C_('fecha', 'Entrega / salida', 110, { fecha: true }), C_('suc', 'Ubicación', 120), C_('folio', 'Folio', 90), C_('mod', 'Modalidad', 130), C_('cli', 'Cliente', 220), C_('quien', 'Entregó', 150), C_('monto', 'Monto', 100, plata('monto')), C_('cumple', 'Con firma', 84)]
+      nota = 'Se listan las entregas sin firma y los despachos en ruta sin guía firmada, que son los que restan al indicador.'; break
     case 'pick_back':
       if (!dt.abiertas) { falta = 'detalle'; break }
       rows = dt.abiertas.map(o => ({ id: o.id, fecha: fechaCL(o.emitida_at), suc: nomSuc(o.sucursal_codigo), folio: o.folio || '—', est: ESTADO_PICK[o.estado] || o.estado, mod: modalidadTxt(o),
