@@ -121,7 +121,7 @@ import { lineasSinContar, resolverConteo, enLotes, aplicarFotoEnVivo } from './i
 import { sincronizarStockBsale, leerFotoBsale } from './invFotoBsale.js'
 import InvAnular, { anularInventario, restaurarInventario, esAdminLog, tieneRespaldoBsale } from './InvAnular.jsx'
 import InvDocumentos, { subirDocumento } from './InvDocumentos.jsx'
-import { siguienteFolioInv, clasesABCBodega, metodoConteo, parseChecklistDef, checklistDelInventario, conDefinicion, CLAVE_CHECKLIST_PRE, CD_CODIGO, origenSolicitud, destinoSolicitud, categoriasDeItems } from './invTomaNativa.js'
+import { siguienteFolioInv, clasesABCBodega, metodoConteo, parseChecklistDef, checklistDelInventario, checklistAplicable, conDefinicion, CLAVE_CHECKLIST_PRE, CD_CODIGO, origenSolicitud, destinoSolicitud, categoriasDeItems } from './invTomaNativa.js'
 import { verificarBloqueoMovimiento } from './invBloqueo.js'
 import { traerTodas } from '../paginar'
 import VincularOCPanel from './VincularRecepcionOC.jsx'
@@ -30698,7 +30698,13 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
   // P5: soportar formato legacy (bool) y nuevo (obj con metadata)
   const isChecked = (k) => { const v = checklist[k]; return typeof v === 'object' ? v?.ok : !!v }
   // Antes de contar rige el checklist vigente; desde EN_CONTEO, el que quedó guardado en el documento
-  const defChecklist = checklistDelInventario(inv.estado, checklist, defChecklistVigente)
+  // Solo los ítems que aplican a este conteo: parte B solo en general, específicos
+  // por categoría y por tipo de bodega (CD o sucursal)
+  const defChecklist = checklistDelInventario(inv.estado, checklist, checklistAplicable(defChecklistVigente, {
+    tipo: inv.tipo_inventario,
+    categorias: inv.categorias_asignadas?.length ? inv.categorias_asignadas : (inv.categoria_asignada ? [inv.categoria_asignada] : []),
+    esCD: !!sucs?.find(s => s.codigo === inv.sucursal_codigo)?.es_centro_distribucion,
+  }))
   const checkCount = defChecklist.filter(c=>isChecked(c.k)).length
   const checkOk    = defChecklist.length > 0 && checkCount === defChecklist.length
 
@@ -31883,7 +31889,7 @@ Stock fisico: ${d.stock_fisico} uds
                 {nuevoGrupo&&(
                   <div style={{padding:'8px 16px 6px',background:'#F4F5F7',fontSize:11,fontWeight:700,
                     color:'#6E6E73',textTransform:'uppercase',letterSpacing:0.4}}>
-                    {item.grupo}{item.parte?` · parte ${item.parte}`:''}
+                    {item.grupo}
                   </div>
                 )}
                 <div onClick={()=>toggleCheck(item.k)} style={{
