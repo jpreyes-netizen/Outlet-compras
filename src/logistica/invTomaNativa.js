@@ -104,6 +104,38 @@ export function checklistDelInventario(estado, checklistItems, defVigente) {
 export const conDefinicion = (checklistItems, def) =>
   ({ ...(checklistItems || {}), [CLAVE_DEF_CHECKLIST]: (def || []).map(({ k, l, grupo, parte }) => ({ k, l, grupo, parte })) })
 
+// ── Paso de conteo a conciliación ──────────────────────────────────────
+// Hasta el 11-12-2026 ningún inventario podía pasar de EN_CONTEO a
+// CONCILIACIÓN: el aviso de "SKU sin contar" volvía a abrirse después de
+// elegir una opción. Estas reglas se usan en ese paso.
+
+/** Líneas que ningún equipo contó (sin físico, sin conteo A y sin conteo B). */
+export const lineasSinContar = (dets = []) =>
+  (dets || []).filter(d => d && d.stock_fisico == null && d.contador1_cantidad == null && d.contador2_cantidad == null)
+
+/**
+ * Resultado del conteo de una línea al pasar a conciliación (regla vigente):
+ * nadie contó → queda como está; solo A o solo B → ese valor; A = B → ese
+ * valor, salvo 0 y 0 con stock en sistema, que pide reconteo; A ≠ B → reconteo.
+ */
+export function resolverConteo(d) {
+  const a = d?.contador1_cantidad ?? null
+  const b = d?.contador2_cantidad ?? null
+  if (a === null && b === null) return { stock_fisico: d?.stock_fisico ?? null, requiere_reconteo: false }
+  if (b === null) return { stock_fisico: a, requiere_reconteo: false }
+  if (a === null) return { stock_fisico: b, requiere_reconteo: false }
+  if (Number(a) === 0 && Number(b) === 0 && (Number(d?.stock_sistema) || 0) > 0) return { stock_fisico: null, requiere_reconteo: true }
+  if (Number(a) === Number(b)) return { stock_fisico: a, requiere_reconteo: false }
+  return { stock_fisico: null, requiere_reconteo: true }
+}
+
+/** Ejecuta fn sobre los ítems en lotes (50 en paralelo por defecto); devuelve los resultados en orden. */
+export async function enLotes(items = [], fn, tam = 50) {
+  const out = []
+  for (let i = 0; i < (items || []).length; i += tam) out.push(...await Promise.all(items.slice(i, i + tam).map(fn)))
+  return out
+}
+
 /** Inventarios en conteo ordenados para revisar bloqueos: primero los generales. */
 export const ordenBloqueo = invs =>
   [...(invs || [])].sort((a, b) => (a?.tipo_inventario === 'GENERAL' ? 0 : 1) - (b?.tipo_inventario === 'GENERAL' ? 0 : 1))

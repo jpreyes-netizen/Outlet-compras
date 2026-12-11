@@ -117,6 +117,7 @@ import PlanificadorView from './PlanificadorView.jsx'
 import { PmoGestion, PmoResumenHoy } from '../proyectos/ProyectosApp'
 import InvAjusteRespaldo from './InvAjusteRespaldo.jsx'
 import InvCorregirFecha, { leerMetaBD, hoyCL, fmtFechaCL, AVISO_FECHA_EXCEL } from './InvCorregirFecha.jsx'
+import { lineasSinContar, resolverConteo, enLotes } from './invTomaNativa.js'
 import InvAnular, { anularInventario, restaurarInventario, esAdminLog, tieneRespaldoBsale } from './InvAnular.jsx'
 import InvDocumentos, { subirDocumento } from './InvDocumentos.jsx'
 import { siguienteFolioInv, clasesABCBodega, metodoConteo, parseChecklistDef, checklistDelInventario, conDefinicion, ordenBloqueo, CLAVE_CHECKLIST_PRE } from './invTomaNativa.js'
@@ -31090,7 +31091,10 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
     return {requiere: razones.length > 0, razones, pctValor, pctSKUs}
   }
 
-  const avanzarEstado = async (nuevoEstado) => {
+  // opts.detalles: líneas vigentes cuando el aviso de "sin contar" acaba de
+  // marcarlas en 0 (el estado de React todavía no se actualiza en este cierre).
+  // opts.sinContarResuelto: el usuario ya eligió qué hacer con los no contados.
+  const avanzarEstado = async (nuevoEstado, opts = {}) => {
     if (bloqueado) return
     // Bloquear si hay conteos pendientes de sincronizar
     if ((nuevoEstado==='CONCILIACION'||nuevoEstado==='CERRADO') && Object.keys(colaSyncRef.current).length>0) {
@@ -31105,9 +31109,11 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
     if (nuevoEstado === 'CERRADO' && inv.estado === 'EN_AUDITORIA' && !esAdminLog(cu)) {
       setMsg('⚠️ Este inventario está en auditoría: lo valida y cierra un director (administrador de Logística).'); return
     }
-    if (nuevoEstado === 'CONCILIACION' && detalles.length > 0) {
-      // Mostrar modal de decisión (marcar como 0 o sin inventariar)
-      // La auto-resolución doble ciego ocurre dentro del modal al confirmar
+    const dets = opts.detalles || detalles
+    if (nuevoEstado === 'CONCILIACION' && !opts.sinContarResuelto && lineasSinContar(dets).length > 0) {
+      // Hay SKU que nadie contó: primero se elige marcarlos en 0 o dejarlos sin
+      // inventariar. Antes este aviso salía siempre y, al elegir una opción, se
+      // volvía a abrir: ningún inventario podía pasar a conciliación.
       setShowJustifSinContar(true)
       return
     }
@@ -31146,54 +31152,22 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
         // ── AUTO-RESOLUCIÓN DOBLE CIEGO ─────────────────────────────
         // Antes de pasar a conciliación, resolver stock_fisico por comparación A vs B
         setMsg('Resolviendo doble ciego...')
-        const resolviendo = detalles.map(d => {
-          const a = d.contador1_cantidad
-          const b = d.contador2_cantidad
-          // Regla: si solo A contó → usar A. Si ambos contaron y coinciden → usar valor.
-          // Si ambos contaron y difieren → stock_fisico=null + requiere_reconteo=true
-          if (a === null && b === null) {
-            // Ninguno contó — se deja null (sin inventariar o se resuelve en modal)
-            return {id:d.id, stock_fisico: d.stock_fisico, requiere_reconteo: false}
-          }
-          if (a !== null && b === null) {
-            // Solo Equipo A contó
-            // Para C/D (UNICO_SIN_VERIF): directo sin reconteo
-            // Para B (UNICO_VERIF) sin verificación muestral: también aceptar
-            return {id:d.id, stock_fisico: a, requiere_reconteo: false}
-          }
-          if (a === null && b !== null) {
-            // Solo Equipo B contó — usar su valor
-            return {id:d.id, stock_fisico: b, requiere_reconteo: false}
-          }
-          // Ambos contaron
-          // EDGE CASE CRÍTICO: A===0 y B===0 pero sistema > 0
-          // Ambos no encontraron nada — puede ser pallet mal ubicado
-          // NO autoconciliar: forzar reconteo supervisado
-          if (a === 0 && b === 0 && (d.stock_sistema||0) > 0) {
-            return {id:d.id, stock_fisico: null, requiere_reconteo: true}
-            // nota: no usar obs_item aquí — campo no existe en inv_detalles
-          }
-          if (a === b) {
-            // Coinciden — valor oficial
-            return {id:d.id, stock_fisico: a, requiere_reconteo: false}
-          }
-          // Difieren — requiere reconteo
-          return {id:d.id, stock_fisico: null, requiere_reconteo: true}
-        })
-        // Bulk update de todos los ítems con el resultado de la resolución
-        const promesasResolucion = resolviendo.map(r =>
+        // Regla en resolverConteo (invTomaNativa.js): solo A o solo B → ese valor;
+        // A = B → ese valor (0 y 0 con stock en sistema pide reconteo); A ≠ B → reconteo.
+        const resolviendo = dets.map(d => ({ id: d.id, ...resolverConteo(d) }))
+        // En lotes de 50 (un general del CD son ~1.000 líneas) y sin seguir si alguna falla:
+        // el documento queda en conteo y se puede reintentar.
+        const resultados = await enLotes(resolviendo, r =>
           supabase.from('log_inv_detalles').update({
             stock_fisico:      r.stock_fisico,
             requiere_reconteo: r.requiere_reconteo,
-            // obs_item NO existe en inv_detalles — no incluir
           }).eq('id', r.id)
         )
-        await Promise.all(promesasResolucion)
+        const fallidas = resultados.filter(x => x?.error).length
+        if (fallidas) throw new Error(`${fallidas} línea(s) no se pudieron conciliar. Reintenta: lo ya guardado no se pierde.`)
         // Actualizar estado local
-        setDetalles(prev => prev.map(d => {
-          const res = resolviendo.find(r=>r.id===d.id)
-          return res ? {...d, stock_fisico:res.stock_fisico, requiere_reconteo:res.requiere_reconteo} : d
-        }))
+        const porId = new Map(resolviendo.map(r => [r.id, r]))
+        setDetalles(dets.map(d => porId.has(d.id) ? { ...d, ...porId.get(d.id) } : d))
         // ─────────────────────────────────────────────────────────────
       }
       if (nuevoEstado==='CERRADO') {
@@ -33480,7 +33454,7 @@ Stock fisico: ${d.stock_fisico} uds
       {showJustifSinContar&&(
         <div style={{...css.card,background:'#B25E0910',border:'2px solid #B25E0940',padding:16,marginBottom:8}}>
           <div style={{fontSize:14,fontWeight:700,color:'#B25E09',marginBottom:8}}>
-            ⚠️ {detalles.filter(d=>d.stock_fisico===null&&d.contador1_cantidad===null&&d.contador2_cantidad===null).length} SKU(s) sin contar
+            ⚠️ {lineasSinContar(detalles).length} SKU(s) sin contar
           </div>
           <div style={{fontSize:12,color:'#3C3C3E',marginBottom:16,lineHeight:1.6}}>
             Hay productos que ningún equipo contó. Elige cómo tratarlos:
@@ -33489,21 +33463,25 @@ Stock fisico: ${d.stock_fisico} uds
             <div style={{padding:'12px 14px',borderRadius:10,background:'#1E7A4410',border:'1.5px solid #1E7A4440',cursor:'pointer'}}
               onClick={async()=>{
                 setShowJustifSinContar(false)
-                setBloqueado(true); setGuardando(true); setMsg('Marcando SKUs sin contar como 0...')
+                setGuardando(true); setMsg('Marcando SKUs sin contar como 0...')
+                let actualizados = detalles
                 try {
-                  const sinContar = detalles.filter(d=>d.stock_fisico===null&&d.contador1_cantidad===null&&d.contador2_cantidad===null)
+                  const sinContar = lineasSinContar(detalles)
                   if (sinContar.length>0) {
-                    await Promise.all(sinContar.map(d=>
+                    const rs = await enLotes(sinContar, d=>
                       supabase.from('log_inv_detalles').update({stock_fisico:0,contador1_cantidad:0}).eq('id',d.id)
-                    ))
-                    setDetalles(prev=>prev.map(d=>
-                      sinContar.find(x=>x.id===d.id) ? {...d,stock_fisico:0,contador1_cantidad:0} : d
-                    ))
+                    )
+                    const fallidas = rs.filter(x=>x?.error).length
+                    if (fallidas) throw new Error(`${fallidas} SKU(s) no se pudieron marcar en 0. Reintenta.`)
+                    const ids = new Set(sinContar.map(d=>d.id))
+                    actualizados = detalles.map(d=> ids.has(d.id) ? {...d,stock_fisico:0,contador1_cantidad:0} : d)
+                    setDetalles(actualizados)
                   }
                   await supabase.from('log_inv_cabeceras').update({motivo_sin_contar:'No encontrado fisicamente'}).eq('id',inv.id)
-                } catch(e){ setMsg('❌ '+e.message); setBloqueado(false); setGuardando(false); return }
-                finally { setGuardando(false) }
-                avanzarEstado('CONCILIACION')
+                } catch(e){ setMsg('❌ '+e.message); setGuardando(false); return }
+                setGuardando(false)
+                // Sigue con las líneas recién marcadas en 0 (el estado aún no se actualiza aquí)
+                avanzarEstado('CONCILIACION', {sinContarResuelto:true, detalles:actualizados})
               }}>
               <div style={{fontSize:13,fontWeight:700,color:'#1E7A44',marginBottom:3}}>✅ Marcar como 0 — No encontrados</div>
               <div style={{fontSize:11,color:'#6E6E73'}}>Los SKUs sin contar se registran con stock físico = 0. Aparecerán como faltantes en conciliación si el sistema tiene stock.</div>
@@ -33512,7 +33490,7 @@ Stock fisico: ${d.stock_fisico} uds
               onClick={async()=>{
                 setShowJustifSinContar(false)
                 await supabase.from('log_inv_cabeceras').update({motivo_sin_contar:'Sin inventariar'}).eq('id',inv.id)
-                avanzarEstado('CONCILIACION')
+                avanzarEstado('CONCILIACION', {sinContarResuelto:true})
               }}>
               <div style={{fontSize:13,fontWeight:700,color:'#767A83',marginBottom:3}}>— Mantener sin inventariar</div>
               <div style={{fontSize:11,color:'#6E6E73'}}>Los SKUs sin contar quedan como nulos. No aparecerán en las diferencias de conciliación.</div>
