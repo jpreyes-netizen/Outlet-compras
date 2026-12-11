@@ -17,6 +17,11 @@
 //     (clave log_inv_checklist_pre, JSON); si no está, se usa el base.
 //   · Bloqueo de movimientos: se revisan todos los inventarios en conteo de
 //     la bodega, primero el general.
+//   · Bloqueo en origen y destino (10-12-2026): un movimiento se frena si
+//     la bodega de donde sale o la que recibe tiene un inventario en conteo
+//     que lo afecte (general: todo; cíclico: sus categorías). Antes el
+//     despacho miraba solo la tienda de destino y la recepción nunca
+//     detectaba el cíclico (leía un campo que sus ítems no traen).
 // Funciones puras: se prueban sin red ni React.
 // ═════════════════════════════════════════════════════════════════════
 
@@ -183,3 +188,61 @@ export async function enLotes(items = [], fn, tam = 50) {
 /** Inventarios en conteo ordenados para revisar bloqueos: primero los generales. */
 export const ordenBloqueo = invs =>
   [...(invs || [])].sort((a, b) => (a?.tipo_inventario === 'GENERAL' ? 0 : 1) - (b?.tipo_inventario === 'GENERAL' ? 0 : 1))
+
+// ── Bloqueo de movimientos en origen y destino ────────────────────────
+
+export const CD_CODIGO = 'cd_mp'
+
+/**
+ * Bodega de donde sale la mercadería de una solicitud: la de origen si viene;
+ * si no, la tienda en el flujo inverso y el CD en el resto.
+ */
+export const origenSolicitud = (sol, cd = CD_CODIGO) =>
+  sol?.sucursal_origen_codigo || (sol?.es_flujo_inverso ? sol?.sucursal_codigo : cd) || null
+
+/** Bodega que recibe la mercadería de una solicitud: el flujo inverso vuelve al CD. */
+export const destinoSolicitud = (sol, cd = CD_CODIGO) =>
+  (sol?.es_flujo_inverso ? cd : sol?.sucursal_codigo) || null
+
+/** Categorías (tipo de producto) de los ítems que se mueven; ignora los eliminados. */
+export const categoriasDeItems = (items = []) =>
+  [...new Set((items || []).filter(it => it && !it.eliminado)
+    .map(it => String(it.tipo_producto || it._tipo_prod || '').trim()).filter(Boolean))]
+
+const normCat = c => String(c ?? '').trim().toUpperCase()
+
+/**
+ * ¿Algún inventario en conteo impide el movimiento?
+ * invs: cabeceras EN_CONTEO de las bodegas involucradas. categorias: tipos de
+ * producto que se mueven. Un general frena todo; un cíclico, solo sus
+ * categorías (sin importar mayúsculas ni espacios). Revisa primero los generales.
+ */
+export function evaluarBloqueo(invs = [], categorias = []) {
+  const moviendo = new Set((categorias || []).map(normCat).filter(Boolean))
+  for (const inv of ordenBloqueo(invs)) {
+    const donde = inv?.sucursal_nombre || inv?.sucursal_codigo || 'esta bodega'
+    const base = { bloqueado: true, invId: inv?.id, sucursal: inv?.sucursal_codigo || null, sucursalNombre: donde }
+    if (inv?.tipo_inventario === 'GENERAL') {
+      return { ...base, tipo: 'GENERAL',
+        motivo: `🔒 Inventario general activo en ${donde} (${inv.id}).
+
+Durante un inventario general NO se pueden generar movimientos de stock.
+
+Coordina con el supervisor del inventario antes de continuar.` }
+    }
+    if (inv?.tipo_inventario === 'CICLICO') {
+      const asignadas = inv.categorias_asignadas?.length ? inv.categorias_asignadas
+        : (inv.categoria_asignada ? [inv.categoria_asignada] : [])
+      const cat = asignadas.find(a => moviendo.has(normCat(a)))
+      if (cat) {
+        return { ...base, tipo: 'CICLICO', categoriaAfectada: cat,
+          motivo: `🔒 Inventario cíclico activo en ${donde} (${inv.id}) incluye la categoría "${cat}".
+
+No se pueden mover productos de esa categoría mientras se inventarian.
+
+Si el movimiento es urgente, coordina con el supervisor del inventario.` }
+      }
+    }
+  }
+  return { bloqueado: false }
+}

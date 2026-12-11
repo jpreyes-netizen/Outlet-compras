@@ -121,7 +121,8 @@ import { lineasSinContar, resolverConteo, enLotes, aplicarFotoEnVivo } from './i
 import { sincronizarStockBsale, leerFotoBsale } from './invFotoBsale.js'
 import InvAnular, { anularInventario, restaurarInventario, esAdminLog, tieneRespaldoBsale } from './InvAnular.jsx'
 import InvDocumentos, { subirDocumento } from './InvDocumentos.jsx'
-import { siguienteFolioInv, clasesABCBodega, metodoConteo, parseChecklistDef, checklistDelInventario, conDefinicion, ordenBloqueo, CLAVE_CHECKLIST_PRE } from './invTomaNativa.js'
+import { siguienteFolioInv, clasesABCBodega, metodoConteo, parseChecklistDef, checklistDelInventario, conDefinicion, CLAVE_CHECKLIST_PRE, CD_CODIGO, origenSolicitud, destinoSolicitud, categoriasDeItems } from './invTomaNativa.js'
+import { verificarBloqueoMovimiento } from './invBloqueo.js'
 import { traerTodas } from '../paginar'
 import VincularOCPanel from './VincularRecepcionOC.jsx'
 // ── Librerías pesadas — lazy load bajo demanda ────────────────────────────
@@ -5227,12 +5228,12 @@ function TraspasoInternoModal({show,onClose,cu,sucs,prods,bodegaPresel,onCreado,
   const guardar=async()=>{
     if(!bodegaObj||!salaObj){setMsg('⚠️ No se encontró la relación bodega-sala');return}
     if(!emisor.trim()){setMsg('⚠️ El nombre del emisor es obligatorio');return}
-    // BLOQUEO: verificar inventario activo en la sala destino
+    // BLOQUEO: inventario en conteo en la bodega de origen o en la sala destino
     if(salaObj?.codigo){
       const catsCarrito=[...new Set(
         Object.keys(carrito).map(sku=>datos.find(x=>x.sku===sku)?.tipo_producto||'').filter(Boolean)
       )]
-      const bloqueo=await verificarBloqueoInventario(salaObj.codigo,[],catsCarrito)
+      const bloqueo=await verificarBloqueoMovimiento({bodegas:[bodegaObj?.codigo,salaObj.codigo],categorias:catsCarrito,skus:Object.keys(carrito)})
       if(bloqueo.bloqueado){setMsg('🔒 '+bloqueo.motivo.replace(/\n/g,' '));return}
     }
     if(motivo.trim()){
@@ -16367,10 +16368,20 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
   const edicionBloqueada = ETAPAS_BLOQUEADAS_EDICION.includes(sol?.etapa)
   const [itemsElim,setItemsElim]=useState(solProp.items?.filter(i=>i.eliminado)||[])
   const [invActivoSuc,setInvActivoSuc]=useState(null)
+  // Bodegas del movimiento: de donde sale y la que recibe (el flujo inverso vuelve al CD)
+  const cdCod=sucs?.find(s=>s.es_centro_distribucion)?.codigo||CD_CODIGO
+  const bodegaOrigen=origenSolicitud(sol,cdCod)
+  const bodegaDestino=destinoSolicitud(sol,cdCod)
+  // Bloqueo de un movimiento de esta solicitud: categorías de los ítems + maestro por SKU
+  const bloqueoMovimiento=(bodegas,its)=>verificarBloqueoMovimiento({
+    bodegas,
+    categorias:categoriasDeItems(its),
+    skus:(its||[]).filter(i=>!i.eliminado).map(i=>i.sku),
+  })
 
-  // Verificar bloqueo por inventario activo al montar
+  // Verificar bloqueo por inventario general activo al montar (origen o destino)
   useEffect(()=>{
-    verificarBloqueoInventario(solProp.sucursal_codigo||'').then(b=>{
+    verificarBloqueoMovimiento({bodegas:[origenSolicitud(solProp,cdCod),destinoSolicitud(solProp,cdCod)]}).then(b=>{
       if(b.bloqueado) setInvActivoSuc(b)
     })
   },[solProp.id])
@@ -16971,6 +16982,9 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
     const hayTrabajadores=Object.values(regsEtapa).filter(Boolean).length>0
     if(!hayTrabajadores){setMsg('⚠️ Asigna al menos un operario antes de confirmar el inicio del picking');return}
     if(!emisorEdit.trim()){setMsg('⚠️ El supervisor de turno es obligatorio');return}
+    // BLOQUEO: el picking mueve stock dentro de la bodega de origen
+    const bloqueoPick=await bloqueoMovimiento([bodegaOrigen],items)
+    if(bloqueoPick.bloqueado){setMsg('🔒 '+bloqueoPick.motivo.replace(/\n/g,' '));return}
     setGuardando(true);setMsg('Confirmando inicio de picking...')
     try{
       await supabase.from('log_solicitudes_reposicion').update({
@@ -17221,6 +17235,9 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
         }
       }
     }
+    // BLOQUEO al registrar: el inventario pudo partir con el formulario abierto
+    const bloqueoDesp=await bloqueoMovimiento([bodegaOrigen,bodegaDestino],itemsConCantidad)
+    if(bloqueoDesp.bloqueado){setMsg('🔒 '+bloqueoDesp.motivo.replace(/\n/g,' '));return}
     setGuardando(true);setMsg('Registrando despacho...')
     try{
       const numDesp=(despachos.length||0)+1
@@ -17409,9 +17426,8 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
   }
 
     const avanzarE3=async()=>{
-    // BLOQUEO REAL por inventario activo
-    const catsItems=[...new Set(items.filter(i=>!i.eliminado).map(i=>i.tipo_producto||'').filter(Boolean))]
-    const bloqueo=await verificarBloqueoInventario(sol.sucursal_codigo,[],catsItems)
+    // BLOQUEO REAL por inventario activo en la bodega de origen o en la de destino
+    const bloqueo=await bloqueoMovimiento([bodegaOrigen,bodegaDestino],items)
     if(bloqueo.bloqueado){
       setMsg('🔒 '+bloqueo.motivo.replace(/\n/g,' '))
       return
@@ -17449,6 +17465,9 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
     if(!receptorSel.trim()){setMsg('⚠️ El receptor es obligatorio');return}
     const fechaMinRec=desp.fecha_despacho||sol.created_at?.slice(0,10)
     if(fechaMinRec&&fechaRecepcion<fechaMinRec){setMsg(`⚠️ La fecha de recepción no puede ser anterior al despacho (${fechaMinRec})`);return}
+    // BLOQUEO: la bodega que recibe no puede estar contando lo que llega
+    const bloqueoRec=await bloqueoMovimiento([bodegaDestino],desp.despacho_items||[])
+    if(bloqueoRec.bloqueado){setMsg('🔒 '+bloqueoRec.motivo.replace(/\n/g,' '));return}
     setGuardando(true);setMsg('Registrando recepción...')
     try{
       // Actualizar el despacho
@@ -17510,6 +17529,9 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
     if(!receptorSel.trim()){setMsg('⚠️ El receptor es obligatorio');return}
     const fechaMinRec=sol.fecha_despacho||sol.created_at?.slice(0,10)
     if(fechaMinRec&&fechaRecepcion<fechaMinRec){setMsg(`⚠️ La fecha de recepción no puede ser anterior al despacho (${fechaMinRec})`);return}
+    // BLOQUEO: la bodega que recibe no puede estar contando lo que llega
+    const bloqueoRec=await bloqueoMovimiento([bodegaDestino],items)
+    if(bloqueoRec.bloqueado){setMsg('🔒 '+bloqueoRec.motivo.replace(/\n/g,' '));return}
     setGuardando(true);setMsg('Registrando recepción...')
     try{
       // Actualizar ítems: update con .in('id') — nunca inserta, solo modifica existentes
@@ -17736,7 +17758,7 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
       {invActivoSuc?.bloqueado&&(
         <div style={{...css.card,background:'#B4231810',border:'2px solid #B4231840',padding:'12px 14px',marginBottom:8}}>
           <div style={{fontSize:13,fontWeight:700,color:'#B42318',marginBottom:4}}>
-            🔒 {invActivoSuc.tipo==='GENERAL'?'Inventario general activo':'Inventario ciclico activo'} — {invActivoSuc.invId}
+            🔒 {invActivoSuc.tipo==='GENERAL'?'Inventario general activo':'Inventario ciclico activo'}{invActivoSuc.sucursalNombre?` en ${invActivoSuc.sucursalNombre}`:''} — {invActivoSuc.invId}
           </div>
           <div style={{fontSize:11,color:'#3C3C3E',lineHeight:1.6}}>
             {invActivoSuc.tipo==='GENERAL'
@@ -23239,64 +23261,11 @@ function ReposicionView({cu,sucs,prods,config,onRefresh,loadProds,folioAlerta,on
 }
 
 // ════════════════════════════════════════════════════════════
-// HELPER: verificarBloqueoInventario
-// Verifica si hay inventario activo que bloquea un movimiento
-// tipo_inventario GENERAL → bloquea todo
-// tipo_inventario CICLICO → bloquea solo si el SKU o categoría está en conteo
+// BLOQUEO POR INVENTARIO EN CONTEO → ./invBloqueo.js
+// verificarBloqueoMovimiento({bodegas, categorias, skus}) revisa la bodega de
+// origen y la de destino (general: todo; cíclico: sus categorías).
+// verificarBloqueoInventario(sucursal, skus, categorias) es la forma de una bodega.
 // ════════════════════════════════════════════════════════════
-const verificarBloqueoInventario = async (sucursal_codigo, skus=[], categorias=[]) => {
-  try {
-    // Buscar inventarios EN_CONTEO o PRE_INVENTARIO en esa sucursal
-    // Solo EN_CONTEO bloquea: durante PRE_INVENTARIO la foto aún no se toma
-    // y recibir mercadería no corrompe ningún conteo.
-    // Todos los inventarios en conteo de la bodega, el general primero.
-    // Antes se tomaban 3 sin orden: con más documentos abiertos el general
-    // podía quedar fuera y no bloquear (10-12-2026).
-    const {data:invs} = await supabase
-      .from('log_inv_cabeceras')
-      .select('id,tipo_inventario,categorias_asignadas,categoria_asignada')
-      .eq('sucursal_codigo', sucursal_codigo)
-      .eq('estado','EN_CONTEO')
-    if (!invs || invs.length === 0) return {bloqueado:false}
-
-    for (const inv of ordenBloqueo(invs)) {
-      // GENERAL → bloquea todo movimiento en la sucursal
-      if (inv.tipo_inventario === 'GENERAL') {
-        return {
-          bloqueado: true,
-          invId: inv.id,
-          tipo: 'GENERAL',
-          motivo: `🔒 Inventario general activo en esta sucursal (${inv.id}).
-
-Durante un inventario general NO se pueden generar movimientos de stock.
-
-Coordina con el supervisor del inventario antes de continuar.`,
-        }
-      }
-      // CICLICO → bloquea solo si el SKU pertenece a una categoría inventariada
-      if (inv.tipo_inventario === 'CICLICO') {
-        const catsBloqueadas = inv.categorias_asignadas || (inv.categoria_asignada ? [inv.categoria_asignada] : [])
-        if (catsBloqueadas.length === 0) continue
-        // Si se pasaron categorías a verificar
-        const catBloqueada = categorias.find(c => catsBloqueadas.includes(c))
-        if (catBloqueada) {
-          return {
-            bloqueado: true,
-            invId: inv.id,
-            tipo: 'CICLICO',
-            motivo: `🔒 Inventario cíclico activo (${inv.id}) incluye la categoría "${catBloqueada}".
-
-No se pueden mover productos de esa categoría mientras se inventarian.
-
-Si el movimiento es urgente, coordina con el supervisor del inventario.`,
-            categoriaAfectada: catBloqueada,
-          }
-        }
-      }
-    }
-    return {bloqueado:false}
-  } catch { return {bloqueado:false} }
-}
 
 // ─── MÓDULO RECEPCIÓN v3 ─────────────────────────────────────────────────────
 // Basado en formulario físico "Registro de Recepción de Mercaderías" CD Maipú
@@ -24508,8 +24477,14 @@ function RecepcionNueva({cu, sucs, sucCD, esSucursal=false, sucFiltro=null, onVo
     // Bloqueo inventario activo en CD
     // Si es usuario de sucursal, el stock se actualiza en su sucursal; si es CD, en CD
     const sucCdCodigo = sucFiltro || sucCD?.codigo || 'cd_mp'
-    const catsItems = [...new Set(items.map(i=>i.tipo_producto||'').filter(Boolean))]
-    const bloqueo = await verificarBloqueoInventario(sucCdCodigo, [], catsItems)
+    // Los ítems de recepción no traen tipo_producto (el buscador lo deja en
+    // _tipo_prod y los de OC/Excel no lo traen): las categorías salen del
+    // maestro por SKU. Antes el cíclico nunca bloqueaba una recepción.
+    const bloqueo = await verificarBloqueoMovimiento({
+      bodegas:[sucCdCodigo],
+      categorias:categoriasDeItems(items),
+      skus:items.map(i=>i.sku),
+    })
     if (bloqueo.bloqueado) { setMsg('🔒 '+bloqueo.motivo.replace(/\n/g,' ')); return }
 
     // ── Integración ERP Compras ───────────────────────────────────────────
@@ -25845,6 +25820,9 @@ function CuarentenaPanel({rec, items, cu, sucCdCodigo, onRefresh, toast}) {
     if(totalLib+totalDev===0){toast('⚠️ Ingresa cantidad a liberar o a devolver');return}
     if(totalLib+totalDev > enCuar){toast(`⚠️ Total (${totalLib+totalDev}) supera cuarentena (${enCuar})`);return}
     if(!lib.motivo?.trim()){toast('⚠️ El motivo es obligatorio');return}
+    // Bloqueo: liberar o devolver mueve stock de la bodega
+    const bloqueo = await verificarBloqueoMovimiento({bodegas:[sucCdCodigo],skus:[it.sku]})
+    if(bloqueo.bloqueado){toast('🔒 '+bloqueo.motivo);return}
     setProcesando(true)
     try {
       // Registrar en tabla de auditoría
@@ -26011,7 +25989,8 @@ function CompletarRecepcionPanel({rec, items, cu, sucCdCodigo, guardando, setGua
         toast(`⚠️ Cuarentena de ${it.sku} (${cuar}) supera cantidad recibida (${it.cantidad})`); return
       }
     }
-    const bloqueo = await verificarBloqueoInventario(sucCdCodigo,[],[])
+    // Bloqueo: general en la bodega, o cíclico de alguna categoría recibida (por SKU)
+    const bloqueo = await verificarBloqueoMovimiento({bodegas:[sucCdCodigo],skus:(items||[]).map(i=>i.sku)})
     if(bloqueo.bloqueado){toast('🔒 '+bloqueo.motivo);return}
     setGuardando(true)
     try {
@@ -26713,6 +26692,13 @@ function CrossdockPanel({recId, items, sucCdCodigo, cu, sucs, onCrossdockExecute
   },[recId])
 
   const ejecutarCrossdock = async (sol, skusMatch) => {
+    // Bloqueo: el cross-dock saca stock del CD hacia la tienda de la solicitud
+    const bloqueo = await verificarBloqueoMovimiento({
+      bodegas:[sucCdCodigo, destinoSolicitud(sol, sucCdCodigo)],
+      categorias:categoriasDeItems(skusMatch),
+      skus:(skusMatch||[]).map(si=>si.sku),
+    })
+    if(bloqueo.bloqueado){toast('🔒 '+bloqueo.motivo);return}
     setEjecutando(sol.id)
     try {
       const ahora = new Date().toISOString()
@@ -27281,7 +27267,8 @@ function RecepcionDetalle({rec: recProp, cu, sucs, onVolver, onRefresh}) {
   }
 
   const completar = async () => {
-    const bloqueo = await verificarBloqueoInventario(sucCdCodigo,[],[])
+    // Bloqueo: general en la bodega, o cíclico de alguna categoría recibida (por SKU)
+    const bloqueo = await verificarBloqueoMovimiento({bodegas:[sucCdCodigo],skus:(items||[]).map(i=>i.sku)})
     if (bloqueo.bloqueado) { toast('🔒 '+bloqueo.motivo); return }
     setGuardando(true); toast('Actualizando stock...')
     try {

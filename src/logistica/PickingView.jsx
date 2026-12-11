@@ -7,6 +7,7 @@ import React, { useState, useEffect, useRef } from 'react'
 import { supabase } from '../supabase'
 import { css, Bt, BRAND_ORANGE, subInicial, useNavMenu } from './ui_compartida.jsx'
 import { LOGO_B64 } from './logo_b64.js'
+import { verificarBloqueoInventario } from './invBloqueo.js'
 
 // ═══════════════════════════════════════════════════════════════════════════
 // PICKING & ENTREGA v4 — Estándar WMS profesional
@@ -396,6 +397,10 @@ function PickingView({cu, sucs, nav, onSub, embebido=false}) {
   // (marcarLista), que es cuando el dato es cierto y verificable.
   const tomar = async (orden)=>{
     setBusy(true)
+    // Con un inventario GENERAL en conteo en la bodega no parte el picking.
+    // Un cíclico no lo frena: lo que se entrega ya está vendido y la tienda sigue abierta.
+    const bloqueo = await verificarBloqueoInventario(orden.sucursal_codigo)
+    if(bloqueo.bloqueado){ setBusy(false); flash(bloqueo.motivo.replace(/\n+/g,' ')); return }
     const {error,data} = await supabase.from('log_picking_ordenes').update({
       estado:'asignada', asignada_por:cu?.nombre||'', asignada_at:new Date().toISOString(),
     }).eq('id',orden.id).eq('estado','pendiente').select('id')
