@@ -84,12 +84,20 @@ export function parseChecklistDef(valor) {
     try { arr = JSON.parse(valor) } catch { return null }
   }
   if (!Array.isArray(arr) || arr.length === 0) return null
-  const items = arr.map(x => ({
-    k:     String(x?.k ?? '').trim(),
-    l:     String(x?.l ?? '').trim(),
-    grupo: String(x?.grupo ?? '').trim() || null,
-    parte: String(x?.parte ?? '').trim() || null,
-  }))
+  const items = arr.map(x => {
+    const it = {
+      k:     String(x?.k ?? '').trim(),
+      l:     String(x?.l ?? '').trim(),
+      grupo: String(x?.grupo ?? '').trim() || null,
+      parte: String(x?.parte ?? '').trim() || null,
+    }
+    // Alcance (opcional): categorías a las que aplica y tipo de bodega
+    const cats = Array.isArray(x?.cats) ? x.cats.map(c => String(c ?? '').trim()).filter(Boolean) : []
+    if (cats.length) it.cats = cats
+    const bod = String(x?.bodega ?? '').trim().toLowerCase()
+    if (bod === 'cd' || bod === 'sucursal') it.bodega = bod
+    return it
+  })
   if (items.some(x => !x.k || !x.l || x.k === CLAVE_DEF_CHECKLIST)) return null
   if (new Set(items.map(x => x.k)).size !== items.length) return null
   return items
@@ -108,6 +116,28 @@ export function checklistDelInventario(estado, checklistItems, defVigente) {
 /** Copia del checklist con la definición aplicada, para guardarla en el documento. */
 export const conDefinicion = (checklistItems, def) =>
   ({ ...(checklistItems || {}), [CLAVE_DEF_CHECKLIST]: (def || []).map(({ k, l, grupo, parte }) => ({ k, l, grupo, parte })) })
+
+// ── Alcance del checklist (propuesta de Christian Reyes, 11-12-2026) ────
+// Parte A: todo conteo. Parte B: solo inventario general. Un ítem con `cats`
+// es específico: aparece solo si el conteo incluye alguna de esas categorías
+// (un general las incluye todas). `bodega`: 'cd' o 'sucursal' lo limita a ese
+// tipo de bodega. Sin esos campos, el ítem aplica siempre.
+
+const sinTildes = s => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toUpperCase()
+
+/** Ítems de la definición que aplican a un inventario: {tipo, categorias, esCD}. */
+export function checklistAplicable(def = [], { tipo, categorias = [], esCD = false } = {}) {
+  const general = tipo === 'GENERAL'
+  const enConteo = new Set((categorias || []).map(sinTildes).filter(Boolean))
+  return (def || []).filter(it => {
+    if (!it) return false
+    if (sinTildes(it.parte) === 'B' && !general) return false
+    if (it.bodega === 'cd' && !esCD) return false
+    if (it.bodega === 'sucursal' && esCD) return false
+    if (it.cats?.length && !general && !it.cats.some(c => enConteo.has(sinTildes(c)))) return false
+    return true
+  })
+}
 
 // ── Foto de stock en vivo desde BSALE ──────────────────────────────────
 // La app Inventario guarda en inv_stock_snap el stock de BSALE por bodega
