@@ -44,11 +44,17 @@ export async function verificarBloqueoMovimiento({ bodegas = [], categorias = []
   try {
     const cods = [...new Set((bodegas || []).filter(Boolean))]
     if (!cods.length) return { bloqueado: false }
-    const { data: invs, error } = await supabase.from('log_inv_cabeceras')
-      .select('id,sucursal_codigo,sucursal_nombre,tipo_inventario,categorias_asignadas,categoria_asignada')
+    const { data: todos, error } = await supabase.from('log_inv_cabeceras')
+      .select('id,sucursal_codigo,sucursal_nombre,tipo_inventario,categorias_asignadas,categoria_asignada,es_prueba')
       .in('sucursal_codigo', cods)
       .eq('estado', 'EN_CONTEO')
-    if (error || !invs?.length) return { bloqueado: false }
+    if (error) return { bloqueado: false }
+    // Regla del 15-12-2026 (Christian Reyes): solo bloquea un inventario general
+    // real, y solo los movimientos que tocan su bodega. Un documento de prueba
+    // nunca bloquea y un cíclico tampoco (un cíclico de prueba en Maipú frenó la
+    // reposición de Cielo desde el CD).
+    const invs = (todos || []).filter(i => i.tipo_inventario === 'GENERAL' && !i.es_prueba)
+    if (!invs.length) return { bloqueado: false }
     let cats = [...(categorias || [])]
     if (skus?.length && invs.some(i => i.tipo_inventario === 'CICLICO')) {
       cats = cats.concat(await categoriasDeSkus(skus))

@@ -30,13 +30,15 @@ const NEGRO = [20, 20, 20], GRIS = [110, 110, 110], BORDE = [90, 90, 90], SUAVE 
  */
 export function armarPlanillaPdf(lib, inv, planillas = [], opts = {}) {
   const { jsPDF, autoTable } = lib
-  const { sucNombre = inv?.sucursal_codigo || '', modo = 'conteo', logo = null, ahora = new Date() } = opts
+  const { sucNombre = inv?.sucursal_codigo || '', modo = 'conteo', logo = null, ahora = new Date(), fechaInventario = null } = opts
   const reconteo = modo === 'reconteo'
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' })
   const W = doc.internal.pageSize.getWidth(), H = doc.internal.pageSize.getHeight()
   const mx = 12, top = 47
   const fecha = ahora.toLocaleDateString('es-CL', { day: '2-digit', month: '2-digit', year: 'numeric' })
   const hora = ahora.toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' })
+  // En la hoja va la fecha planificada del inventario; la de impresión queda en el pie
+  const fechaInv = /^\d{4}-\d{2}-\d{2}/.test(String(fechaInventario || '')) ? String(fechaInventario).slice(0, 10).split('-').reverse().join('-') : fecha
   const hojas = []          // una entrada por página: a qué categoría pertenece
   const conLineas = planillas.filter(p => p?.lineas?.length)
 
@@ -96,7 +98,7 @@ export function armarPlanillaPdf(lib, inv, planillas = [], opts = {}) {
     doc.setFontSize(9)
     doc.text(`Hoja ${h.hoja} de ${h.deCat} de la categoría`, W - mx, 20, { align: 'right' })
     doc.setFont('helvetica', 'normal'); doc.setFontSize(7.5); doc.setTextColor(...GRIS)
-    doc.text(`${h.lineas || 0} línea(s) · ${sucNombre} · ${fecha}${reconteo ? '' : ' · conteo ciego'}`, W - mx, 24.5, { align: 'right' })
+    doc.text(`${h.lineas || 0} línea(s) · ${sucNombre} · inventario del ${fechaInv}${reconteo ? '' : ' · conteo ciego'}`, W - mx, 24.5, { align: 'right' })
 
     // Quién contó, firma y hora de término
     doc.setDrawColor(...BORDE); doc.setLineWidth(0.3)
