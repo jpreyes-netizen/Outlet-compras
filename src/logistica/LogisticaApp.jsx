@@ -117,12 +117,14 @@ import PlanificadorView from './PlanificadorView.jsx'
 import { PmoGestion, PmoResumenHoy } from '../proyectos/ProyectosApp'
 import InvAjusteRespaldo from './InvAjusteRespaldo.jsx'
 import InvCorregirFecha, { leerMetaBD, hoyCL, fmtFechaCL, AVISO_FECHA_EXCEL } from './InvCorregirFecha.jsx'
-import { lineasSinContar, resolverConteo, enLotes, aplicarFotoEnVivo } from './invTomaNativa.js'
+import { enLotes, aplicarFotoEnVivo } from './invTomaNativa.js'
 import { sincronizarStockBsale, leerFotoBsale } from './invFotoBsale.js'
 import InvAnular, { anularInventario, restaurarInventario, esAdminLog, tieneRespaldoBsale } from './InvAnular.jsx'
 import InvDocumentos, { subirDocumento } from './InvDocumentos.jsx'
-import { siguienteFolioInv, clasesABCBodega, metodoConteo, parseChecklistDef, checklistDelInventario, conDefinicion, CLAVE_CHECKLIST_PRE, CD_CODIGO, origenSolicitud, destinoSolicitud, categoriasDeItems } from './invTomaNativa.js'
+import { siguienteFolioInv, clasesABCBodega, metodoConteo, parseChecklistDef, checklistDelInventario, checklistAplicable, conDefinicion, CLAVE_CHECKLIST_PRE, CD_CODIGO, origenSolicitud, destinoSolicitud, categoriasDeItems } from './invTomaNativa.js'
 import { verificarBloqueoMovimiento } from './invBloqueo.js'
+import InvDigitacion, { InvImprimirPlanillas, InvFotoControl, InvResumenCategorias, guardarToma } from './InvPlanillas.jsx'
+import { leerToma, resolverDocumento, categoriaDe, lineasDesdeFoto, FORMA_AB, FORMA_FINAL } from './invPlanillas.js'
 import { traerTodas } from '../paginar'
 import VincularOCPanel from './VincularRecepcionOC.jsx'
 // ── Librerías pesadas — lazy load bajo demanda ────────────────────────────
@@ -30208,6 +30210,8 @@ function InvNuevo({cu, sucs, onBack, planData=null}) {
     zona_asignada:      '',
     notas:              '',
     es_prueba:          false,   // real por defecto (10-12-2026): un "de prueba" queda fuera de informes y no ajusta stock
+    forma_registro:     FORMA_AB, // registro por defecto de las planillas: A y B, o solo cantidad final (se cambia por planilla)
+    incluir_sin_stock:  true,    // norma 14-12-2026: las planillas incluyen los productos con stock 0
   })
   const [categorias,     setCategorias]     = useState([])   // disponibles
   const [catsSeleccionadas, setCatsSeleccionadas] = useState([]) // elegidas
@@ -30322,11 +30326,13 @@ function InvNuevo({cu, sucs, onBack, planData=null}) {
         // Para CICLICO → solo productos con stock > 0 en esa categoría
         const prodsConStock = prods.filter(p => (parseFloat(p.stock_actual)||0) > 0)
         const prodsSinStock = prods.filter(p => (parseFloat(p.stock_actual)||0) === 0)
-        // En inventario GENERAL: incluir todos pero marcar los sin stock
-        // En inventario CÍCLICO: solo los que tienen stock (menos ruido operativo)
-        const prodsParaInventariar = form.tipo_inventario === 'GENERAL'
-          ? prods  // todos
-          : prodsConStock  // solo con stock para cíclico
+        // Norma del 14-12-2026 (Christian Reyes): toda planilla, general o cíclica,
+        // incluye los productos con stock 0, porque es frecuente encontrar en el
+        // conteo un producto que figuraba en quiebre. En el cíclico se pueden
+        // excluir con el filtro del formulario (desactivado por defecto).
+        const prodsParaInventariar = form.tipo_inventario === 'GENERAL' || form.incluir_sin_stock
+          ? prods
+          : prodsConStock
 
         const rows = prodsParaInventariar.map(p=>({
           inventario_id:  newId,
@@ -30347,6 +30353,9 @@ function InvNuevo({cu, sucs, onBack, planData=null}) {
           const {error:eD} = await supabase.from('log_inv_detalles').insert(rows.slice(i,i+chunkSize))
           if (eD) throw eD
         }
+        // Forma de registro por defecto de las planillas (columna toma). Si no se
+        // puede guardar, el documento queda con planillas A y B.
+        await supabase.from('log_inv_cabeceras').update({toma:{forma:form.forma_registro, incluye_sin_stock:form.tipo_inventario==='GENERAL'||form.incluir_sin_stock}}).eq('id',newId)
         const nA = rows.filter(r=>r.cat_abcd==='A').length
         setMsg(`✅ ${newId} creado — ${rows.length} SKUs (${nA} clase A en doble ciego), stock congelado a las ` + new Date().toLocaleTimeString('es-CL',{hour:'2-digit',minute:'2-digit'}))
       } else {
@@ -30458,6 +30467,27 @@ function InvNuevo({cu, sucs, onBack, planData=null}) {
                 onChange={e=>set('zona_asignada',e.target.value)}/>
             )}
           </div>
+        )}
+
+        <div style={{marginBottom:12}}>
+          <label style={css.label}>Registro de las planillas <span style={{fontWeight:400, color:'#767A83'}}>(por defecto; se puede cambiar por planilla antes de digitarla)</span></label>
+          <div style={{display:'grid', gridTemplateColumns:'1fr 1fr', gap:8}}>
+            {[[FORMA_AB,'Planilla A y B','Se digitan las dos planillas de la pareja y el sistema las compara por línea.'],
+              [FORMA_FINAL,'Solo cantidad final','La pareja cruza sus planillas en papel y se digita una cantidad por línea. Más rápido.']].map(([k,t,d])=>(
+              <div key={k} onClick={()=>set('forma_registro',k)} style={{padding:'10px 12px',borderRadius:10,cursor:'pointer',
+                border:`2px solid ${form.forma_registro===k?'#175CD3':'#E5E7EB'}`,background:form.forma_registro===k?'#175CD30D':'#fff'}}>
+                <div style={{fontSize:13,fontWeight:700,color:form.forma_registro===k?'#175CD3':'#1C1C1E'}}>{t}</div>
+                <div style={{fontSize:11,color:'#6E6E73',marginTop:2,lineHeight:1.4}}>{d}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {form.tipo_inventario === 'CICLICO' && (
+          <label style={{display:'flex',gap:8,alignItems:'flex-start',marginBottom:12,cursor:'pointer',fontSize:12,color:'#3C3C3E',lineHeight:1.5}}>
+            <input type="checkbox" checked={!form.incluir_sin_stock} onChange={e=>set('incluir_sin_stock',!e.target.checked)} style={{marginTop:3}}/>
+            <span>Excluir de la planilla los productos con stock 0. <span style={{color:'#767A83'}}>Por norma se incluyen: es frecuente encontrar en el conteo un producto que figuraba en quiebre.</span></span>
+          </label>
         )}
 
         <div>
@@ -30650,6 +30680,10 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
   const [fotoConfirmPending, setFotoConfirmPending]   = useState(null) // {sucExcel,sucInv,fn} para ConfirmModal
   const [fotoMsg,            setFotoMsg]              = useState('')
   const [confirmFotoVivo,    setConfirmFotoVivo]      = useState(false)
+  const [motivoFoto,         setMotivoFoto]           = useState('')   // obligatorio para retomar la foto con el conteo iniciado
+  const [showImprimir,       setShowImprimir]         = useState(false)
+  const [vistaConteo,        setVistaConteo]          = useState('planillas') // 'planillas' | 'dispositivo'
+  const [catConc,            setCatConc]              = useState(null) // categoría filtrada en conciliación
   const fotoRef = useRef()
   const [contadoresCat, setContadoresCat] = useState(() => {
     // {categoria: nombreContador} — un responsable por categoría
@@ -30698,9 +30732,26 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
   // P5: soportar formato legacy (bool) y nuevo (obj con metadata)
   const isChecked = (k) => { const v = checklist[k]; return typeof v === 'object' ? v?.ok : !!v }
   // Antes de contar rige el checklist vigente; desde EN_CONTEO, el que quedó guardado en el documento
-  const defChecklist = checklistDelInventario(inv.estado, checklist, defChecklistVigente)
+  // Solo los ítems que aplican a este conteo: parte B solo en general, específicos
+  // por categoría y por tipo de bodega (CD o sucursal)
+  const defChecklist = checklistDelInventario(inv.estado, checklist, checklistAplicable(defChecklistVigente, {
+    tipo: inv.tipo_inventario,
+    categorias: inv.categorias_asignadas?.length ? inv.categorias_asignadas : (inv.categoria_asignada ? [inv.categoria_asignada] : []),
+    esCD: !!sucs?.find(s => s.codigo === inv.sucursal_codigo)?.es_centro_distribucion,
+  }))
   const checkCount = defChecklist.filter(c=>isChecked(c.k)).length
   const checkOk    = defChecklist.length > 0 && checkCount === defChecklist.length
+
+  // Planillas por categoría (14-12-2026): estado en la columna toma del documento.
+  // Al abrir se lee la vigente (la lista puede traer una anterior).
+  const alGuardarToma = toma => setInv(prev => ({ ...prev, toma }))
+  useEffect(() => {
+    let vivo = true
+    supabase.from('log_inv_cabeceras').select('toma').eq('id', invProp.id).maybeSingle()
+      .then(({ data }) => { if (vivo && data && Object.prototype.hasOwnProperty.call(data, 'toma')) alGuardarToma(data.toma) })
+    return () => { vivo = false }
+  }, [invProp.id])
+  const frenosConteo = () => resolverDocumento(detalles, inv.toma).frenos
 
   // Cargar detalles de conteo (por páginas: un general supera las 1.000 filas que entrega la API)
   const leerDetallesInv = (invId, orden=['sku','id']) =>
@@ -30924,6 +30975,30 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
   // Sin exportar ni subir Excel. Validado: calza 100 % con el Excel de BSALE.
   // Las líneas sin dato en BSALE (variantes inactivas con stock) conservan
   // el stock que traían.
+  // Foto congelada (R4): iniciado el conteo, solo un administrador la vuelve a
+  // tomar, y con motivo, que queda en el historial del documento.
+  const fotoSePuedeRetomar = () => {
+    if (inv.estado !== 'EN_CONTEO') return true
+    if (!esAdminLog(cu)) { setFotoMsg('🔒 La foto quedó congelada al iniciar el conteo. Solo un administrador puede volver a tomarla, con motivo.'); return false }
+    if (motivoFoto.trim().length < 10) { setFotoMsg('⚠️ El conteo ya partió: escribe el motivo para volver a tomar la foto (queda en el historial).'); return false }
+    return true
+  }
+  // Al cambiar la foto se pierde la validación contra BSALE y, si el conteo ya
+  // partió, queda el motivo en el historial.
+  const registrarFotoNueva = async (campos) => {
+    const extra = {}
+    if (inv.estado === 'EN_CONTEO') {
+      extra.historial_estados = [...(inv.historial_estados||[]), { tipo:'FOTO_RETOMADA', estado:inv.estado, usuario:cu.nombre, fecha:hoy(),
+        hora:new Date().toLocaleTimeString('es-CL',{hour:'2-digit',minute:'2-digit'}), timestamp:new Date().toISOString(), motivo:motivoFoto.trim() }]
+    }
+    const { error } = await supabase.from('log_inv_cabeceras').update({ ...campos, ...extra }).eq('id', inv.id)
+    if (error) throw error
+    let toma = inv.toma
+    if (leerToma(inv.toma).control) { try { toma = await guardarToma(inv.id, t => { delete t.control }) } catch { /* sin columna toma no hay validación que borrar */ } }
+    setInv(prev => ({ ...prev, ...campos, ...extra, toma }))
+    setMotivoFoto('')
+  }
+
   const tomarFotoBsaleEnVivo = async (forzar = false) => {
     if (fotoCargando) return
     if (!['BORRADOR','PRE_INVENTARIO','EN_CONTEO'].includes(inv.estado)) {
@@ -30932,6 +31007,7 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
     const suc = sucs.find(s => s.codigo === inv.sucursal_codigo)
     const officeId = suc?.bsale_office_id
     if (!officeId) { setFotoMsg(`❌ ${suc?.nombre || inv.sucursal_codigo} no tiene bodega BSALE asociada.`); return }
+    if (!fotoSePuedeRetomar()) return
     if (!forzar && detalles.some(d => d.contador1_cantidad != null || d.contador2_cantidad != null)) {
       setConfirmFotoVivo(true); return
     }
@@ -30951,25 +31027,40 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
         supabase.from('log_inv_detalles').update({ stock_sistema: c.ahora }).eq('id', c.id))
       const fallidas = rs.filter(x => x?.error).length
       if (fallidas) throw new Error(`${fallidas} línea(s) no se pudieron actualizar. Reintenta: la foto se vuelve a aplicar completa.`)
+      // General: un SKU con stock en BSALE que no está en el documento se agrega
+      // como línea (nombre, categoría y costo del maestro o del catálogo de
+      // Inventario), para que el control "SKU con stock fuera del documento" sea 0.
+      let agregadas = []
+      if (inv.tipo_inventario === 'GENERAL' && fueraDelDoc.length) {
+        setFotoMsg(`⏳ Agregando ${fueraDelDoc.length} SKU con stock en BSALE que no estaban en el documento...`)
+        const maestro = await traerTodas(() => supabase.from('log_productos')
+          .select('sku,producto,tipo_producto,precio_costo').eq('sucursal_codigo', inv.sucursal_codigo), ['sku'])
+        const { data: catalogo } = await supabase.from('inv_sku_meta').select('sku,producto,tipo_producto,costo_unit').in('sku', fueraDelDoc.map(f => f.sku))
+        agregadas = lineasDesdeFoto(fueraDelDoc, maestro, catalogo || []).map(l => ({ ...l, inventario_id: inv.id, ...metodoConteo('D'), stock_fisico: null }))
+        const { error: eIns } = await supabase.from('log_inv_detalles').insert(agregadas)
+        if (eIns) throw eIns
+        // Si la planilla ya se imprimió, van al final de su categoría para no mover los números de las hojas
+        if (leerToma(inv.toma).impresa) {
+          try { alGuardarToma(await guardarToma(inv.id, t => { agregadas.forEach(l => t.agregadas.push({ sku: l.sku, motivo: 'foto', por: cu.nombre, at: new Date().toISOString() })) })) } catch { /* sin columna toma */ }
+        }
+      }
       const fuente = `BSALE en vivo · ${suc.nombre}`
       const ahora = new Date().toISOString()
-      const { error: eCab } = await supabase.from('log_inv_cabeceras').update({
+      await registrarFotoNueva({
         fecha_corte_stock:   corte,
         foto_bsale_por:      cu.nombre,
         foto_bsale_at:       ahora,
         foto_bsale_skus:     conDato,
         foto_bsale_sucursal: fuente,
-      }).eq('id', inv.id)
-      if (eCab) throw eCab
-      setInv(prev => ({ ...prev, fecha_corte_stock: corte, foto_bsale_por: cu.nombre, foto_bsale_at: ahora,
-        foto_bsale_skus: conDato, foto_bsale_sucursal: fuente }))
+      })
       if (detalles.length) setDetalles(await leerDetallesInv(inv.id, ['tipo_producto','producto','id']))
       const hora = new Date(corte).toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' })
       const lista = arr => arr.slice(0, 3).map(x => x.sku).join(', ') + (arr.length > 3 ? '…' : '')
       const partes = [`✅ Foto BSALE en vivo de las ${hora}: ${conDato} SKU con dato, ${cambios.length} cambiaron`]
       if (sinDato.length) partes.push(`${sinDato.length} sin dato en BSALE (variante inactiva) conservan su stock: ${lista(sinDato)}`)
-      if (inv.tipo_inventario === 'GENERAL' && fueraDelDoc.length)
-        partes.push(`${fueraDelDoc.length} SKU con stock en BSALE no están en el documento: ${lista(fueraDelDoc)}`)
+      if (agregadas.length)
+        partes.push(`${agregadas.length} SKU con stock en BSALE no estaban en el documento y se agregaron: ${lista(agregadas)}`)
+      if (inv.tipo_inventario === 'GENERAL') partes.push(`SKU con stock fuera del documento: 0`)
       setFotoMsg(partes.join(' · '))
     } catch (e) {
       setFotoMsg(`❌ ${e.message}`)
@@ -30980,6 +31071,7 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
 
   const cargarFotoBsale = async (file, skipCheck=false) => {
     if (!file) return
+    if (!fotoSePuedeRetomar()) { if (fotoRef.current) fotoRef.current.value = ''; return }
     setFotoCargando(true); setFotoMsg('Leyendo Excel...')
     try {
       const XLSX = await cargarXLSX()
@@ -31069,20 +31161,14 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
       setDetalles(await leerDetallesInv(inv.id, ['tipo_producto','producto','id']))
       // Registrar en cabecera que se usó foto BSALE
       // Registrar foto con todos los datos de trazabilidad
-      await supabase.from('log_inv_cabeceras').update({
-        fecha_corte_stock: new Date().toISOString(),
+      const ahoraFoto = new Date().toISOString()
+      await registrarFotoNueva({
+        fecha_corte_stock: ahoraFoto,
         foto_bsale_por:    cu.nombre,
-        foto_bsale_at:     new Date().toISOString(),
+        foto_bsale_at:     ahoraFoto,
         foto_bsale_skus:   actualizados,
-        foto_bsale_sucursal: [...sucsEnExcel].join(', '),
-      }).eq('id', inv.id)
-      // Actualizar el inv local para mostrar el registro inmediatamente
-      setInv(prev=>({
-        ...prev,
-        fecha_corte_stock: new Date().toISOString(),
-        foto_bsale_por:    cu.nombre,
-        foto_bsale_skus:   actualizados,
-      }))
+        foto_bsale_sucursal: `Archivo BSALE · ${[...sucsEnExcel].join(', ')}`,
+      })
       setFotoMsg(`✅ Foto BSALE aplicada: ${actualizados} SKUs actualizados, ${noEncontrados} sin coincidencia en el Excel`)
       setShowFotoBsale(false)
     } catch(e) {
@@ -31160,12 +31246,38 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
     if (nuevoEstado === 'CERRADO' && inv.estado === 'EN_AUDITORIA' && !esAdminLog(cu)) {
       setMsg('⚠️ Este inventario está en auditoría: lo valida y cierra un director (administrador de Logística).'); return
     }
-    const dets = opts.detalles || detalles
-    if (nuevoEstado === 'CONCILIACION' && !opts.sinContarResuelto && lineasSinContar(dets).length > 0) {
-      // Hay SKU que nadie contó: primero se elige marcarlos en 0 o dejarlos sin
-      // inventariar. Antes este aviso salía siempre y, al elegir una opción, se
-      // volvía a abrir: ningún inventario podía pasar a conciliación.
-      setShowJustifSinContar(true)
+    // General: la foto se cuadra con BSALE antes de contar (R4). Solo aplica si
+    // el documento tiene planillas habilitadas (columna toma).
+    if (nuevoEstado === 'EN_CONTEO' && inv.tipo_inventario === 'GENERAL' && Object.prototype.hasOwnProperty.call(inv,'toma')) {
+      const ctl = leerToma(inv.toma).control
+      if (!ctl || !(ctl.cuadra || ctl.excepcion)) {
+        setMsg('⚠️ Antes de contar, cuadra la foto con BSALE: abre "Foto de stock BSALE" y registra los totales de control (SKU con stock, unidades y valor).'); return
+      }
+    }
+    let dets = opts.detalles || detalles
+    let tomaVigente = inv.toma
+    if (nuevoEstado === 'CONCILIACION' && !opts.detalles) {
+      // Varias personas digitan a la vez: se concilia con lo que está guardado
+      // en la base en este momento, no con lo que quedó en esta pantalla.
+      try {
+        dets = await leerDetallesInv(inv.id)
+        setDetalles(dets)
+        const { data: cabToma } = await supabase.from('log_inv_cabeceras').select('toma').eq('id', inv.id).maybeSingle()
+        if (cabToma && Object.prototype.hasOwnProperty.call(cabToma, 'toma')) { tomaVigente = cabToma.toma; alGuardarToma(cabToma.toma) }
+      } catch (e) { setMsg(`❌ No se pudieron leer los conteos guardados: ${e.message}`); return }
+    }
+    // Paso a conciliación (R1 y R2): no pasa una línea con stock en la foto sin
+    // cantidad, ni un conteo único en una planilla A y B que el jefe no aceptó.
+    // Antes un solo conteo quedaba como final sin aviso y las líneas sin contar
+    // se podían dejar fuera del cálculo.
+    const resolucion = nuevoEstado === 'CONCILIACION' ? resolverDocumento(dets, tomaVigente) : null
+    if (resolucion && (resolucion.frenos.sinContar.length > 0 || resolucion.frenos.unicos.length > 0)) {
+      const f = resolucion.frenos
+      setVistaTab('conteo'); setVistaConteo('planillas')
+      setMsg('⚠️ No se puede pasar a conciliación: '
+        + [f.sinContar.length ? `${f.sinContar.length} línea(s) con stock en la foto sin contar (cuéntalas o confírmalas en 0)` : '',
+           f.unicos.length ? `${f.unicos.length} línea(s) con un solo conteo en planillas A y B (digita la otra planilla o acéptalas)` : ''].filter(Boolean).join(' y ')
+        + '. Resuélvelas en "Ver y resolver", arriba en la pestaña Conteo.')
       return
     }
     setBloqueado(true); setGuardando(true); setMsg('Actualizando...')
@@ -31202,10 +31314,11 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
         campos.conciliacion_por=cu.nombre
         // ── AUTO-RESOLUCIÓN DOBLE CIEGO ─────────────────────────────
         // Antes de pasar a conciliación, resolver stock_fisico por comparación A vs B
-        setMsg('Resolviendo doble ciego...')
-        // Regla en resolverConteo (invTomaNativa.js): solo A o solo B → ese valor;
-        // A = B → ese valor (0 y 0 con stock en sistema pide reconteo); A ≠ B → reconteo.
-        const resolviendo = dets.map(d => ({ id: d.id, ...resolverConteo(d) }))
+        setMsg('Comparando los conteos con la foto...')
+        // Regla en resolverLinea (invPlanillas.js), según la forma de cada planilla:
+        // A y B iguales o cantidad final → esa cantidad; A ≠ B, 0 y 0 con stock, o
+        // cantidad fuera de tolerancia contra la foto → reconteo de esa línea.
+        const resolviendo = resolucion.cambios
         // En lotes de 50 (un general del CD son ~1.000 líneas) y sin seguir si alguna falla:
         // el documento queda en conteo y se puede reintentar.
         const resultados = await enLotes(resolviendo, r =>
@@ -31608,18 +31721,13 @@ Stock fisico: ${d.stock_fisico} uds
 
   return (
     <>{pendingConfirm&&<ConfirmModal show title={pendingConfirm.titulo} msg={pendingConfirm.texto} onConfirm={pendingConfirm.onConfirm} onClose={()=>setPendingConfirm(null)}/>}
+    {showImprimir&&<InvImprimirPlanillas inv={inv} cu={cu} sucs={sucs} detalles={detalles} onClose={()=>setShowImprimir(false)} onToma={alGuardarToma}/>}
     <div style={css.body}>
       <div style={{...css.rowSb, marginBottom:12}}>
         <Bt v="gry" sm onClick={onBack}>← Volver</Bt>
         <div style={{display:'flex',gap:8,alignItems:'center'}}>
-          <Bt v="out" sm dis={imprimiendo||detalles.length===0}
-            onClick={async()=>{
-              setImprimiendo(true)
-              try{ await generarPlanillaInventario(inv, detalles, sucs) }
-              catch(e){}
-              finally{ setImprimiendo(false) }
-            }}>
-            {imprimiendo?'Generando...':'🖨️ Imprimir planilla'}
+          <Bt v="out" sm dis={inv.estado==='BORRADOR'} onClick={()=>setShowImprimir(true)}>
+            🖨️ Imprimir planillas
           </Bt>
           <Bd c={es.c} bg={es.bg} lg>{es.ic} {es.l}</Bd>
         </div>
@@ -31680,6 +31788,7 @@ Stock fisico: ${d.stock_fisico} uds
                       : h.tipo==='ANULACION' ? `Anulado${h.reemplazado_por?` · reemplazado por ${h.reemplazado_por}`:''}`
                       : h.tipo==='RESTAURACION' ? `Restaurado a ${INV_ESTADOS[h.estado]?.l||h.estado}`
                       : h.tipo==='REEMPLAZO_LINEAS' ? 'Líneas reemplazadas'
+                      : h.tipo==='FOTO_RETOMADA' ? 'Foto de stock retomada'
                       : (INV_ESTADOS[h.estado]?.l||h.estado)}
                   </div>
                   <div style={{fontSize:11,color:'#767A83'}}>{h.usuario}</div>
@@ -31813,9 +31922,26 @@ Stock fisico: ${d.stock_fisico} uds
                       {inv.foto_bsale_skus&&<div>📦 SKUs actualizados: <strong>{inv.foto_bsale_skus}</strong></div>}
                     </div>
                     <div style={{marginTop:6,fontSize:10,color:'#767A83'}}>
-                      Puedes volver a tomar la foto (o cargar el archivo) si es necesario.
+                      {inv.estado==='EN_CONTEO'
+                        ? 'La foto queda congelada desde que parte el conteo.'
+                        : 'Hasta iniciar el conteo puedes volver a tomar la foto (o cargar el archivo sin modificar). Después queda congelada.'}
                     </div>
                   </div>
+                )}
+
+                {inv.estado==='EN_CONTEO'&&(
+                  <div style={{background:'#B25E0910',border:'1.5px solid #B25E0940',borderRadius:8,padding:'10px 12px',marginBottom:14}}>
+                    <div style={{fontSize:12,fontWeight:700,color:'#B25E09',marginBottom:4}}>🔒 Foto congelada: el conteo ya partió</div>
+                    {esAdminLog(cu) ? (
+                      <input style={{...css.input,fontSize:12}} placeholder="Motivo para volver a tomar la foto (obligatorio, queda en el historial)"
+                        value={motivoFoto} onChange={e=>setMotivoFoto(e.target.value)}/>
+                    ) : (
+                      <div style={{fontSize:11,color:'#3C3C3E'}}>Solo un administrador puede volver a tomarla, con motivo.</div>
+                    )}
+                  </div>
+                )}
+                {Object.prototype.hasOwnProperty.call(inv,'toma')&&(
+                  <InvFotoControl inv={inv} cu={cu} detalles={detalles} esAdmin={esAdminLog(cu)} onToma={alGuardarToma} codigoSucursal={CODIGO_SUC_BSALE}/>
                 )}
 
                 {/* ConfirmModal foto BSALE — discrepancia sucursal */}
@@ -31883,7 +32009,7 @@ Stock fisico: ${d.stock_fisico} uds
                 {nuevoGrupo&&(
                   <div style={{padding:'8px 16px 6px',background:'#F4F5F7',fontSize:11,fontWeight:700,
                     color:'#6E6E73',textTransform:'uppercase',letterSpacing:0.4}}>
-                    {item.grupo}{item.parte?` · parte ${item.parte}`:''}
+                    {item.grupo}
                   </div>
                 )}
                 <div onClick={()=>toggleCheck(item.k)} style={{
@@ -32261,7 +32387,21 @@ Stock fisico: ${d.stock_fisico} uds
         )
       })()}
 
-      {vistaTab==='conteo' && (
+      {vistaTab==='conteo' && inv.estado==='EN_CONTEO' && puedeOp && (
+        <div style={{display:'flex',gap:6,alignItems:'center',marginBottom:10}}>
+          {[['planillas','📋 Digitar planillas'],['dispositivo','📱 Conteo por dispositivo']].map(([k,l])=>(
+            <div key={k} onClick={()=>setVistaConteo(k)} style={{padding:'6px 14px',borderRadius:20,fontSize:12,fontWeight:700,cursor:'pointer',
+              background:vistaConteo===k?'#16213E':'#F4F5F7',color:vistaConteo===k?'#fff':'#767A83'}}>{l}</div>
+          ))}
+        </div>
+      )}
+      {vistaTab==='conteo' && inv.estado==='EN_CONTEO' && puedeOp && vistaConteo==='planillas' && (
+        loadDet
+          ? <div style={css.empty}><div style={{fontSize:28}}>⏳</div><div>Cargando planillas...</div></div>
+          : <InvDigitacion inv={inv} detalles={detalles} setDetalles={setDetalles} cu={cu} onToma={alGuardarToma}
+              onRecargar={async()=>{ await loadDetalles(); await reload() }}/>
+      )}
+      {vistaTab==='conteo' && !(inv.estado==='EN_CONTEO' && puedeOp && vistaConteo==='planillas') && (
         <>
           {/* KPIs conteo */}
           {(() => {
@@ -32753,6 +32893,7 @@ Stock fisico: ${d.stock_fisico} uds
         const sobrantes  = contados.filter(d=>d.stock_fisico>d.stock_sistema)
         // Filtro buscador + diferencia
         const detallesFil = detalles.filter(d=>{
+          if (catConc && categoriaDe(d) !== catConc) return false
           if (buscaDet) {
             const q = buscaDet.toLowerCase()
             if (!(d.sku||'').toLowerCase().includes(q) &&
@@ -32772,6 +32913,10 @@ Stock fisico: ${d.stock_fisico} uds
         const puedesCerrar  = (!hayCriticas || authOk || esAdmin) && reconteosPend===0
         return (
           <div>
+            {inv.estado==='CONCILIACION'&&(
+              <InvResumenCategorias inv={inv} detalles={detalles} cu={cu} sucs={sucs} puedeOp={puedeOp}
+                catSel={catConc} onCat={setCatConc} onToma={alGuardarToma}/>
+            )}
             {/* Buscador y filtro de diferencias */}
             <div style={{display:'flex',gap:8,marginBottom:12,flexWrap:'wrap',alignItems:'center'}}>
               <input style={{...css.input,width:200,padding:'6px 10px',fontSize:12}}
@@ -32792,9 +32937,9 @@ Stock fisico: ${d.stock_fisico} uds
                     :`⬜ Sin contar (${sinContar.length})`}
                 </div>
               ))}
-              {(buscaDet||filtroDif!=='todos')&&(
+              {(buscaDet||filtroDif!=='todos'||catConc)&&(
                 <div style={{fontSize:11,color:'#767A83'}}>
-                  Mostrando {detallesFil.length} de {detalles.length}
+                  {catConc?`${catConc} · `:''}Mostrando {detallesFil.length} de {detalles.length}
                 </div>
               )}
             </div>
@@ -33328,6 +33473,10 @@ Stock fisico: ${d.stock_fisico} uds
       {/* Estado CERRADO */}
       {inv.estado==='CERRADO'&&(
         <div>
+        {detalles.length>0&&!inv.es_historico&&(
+          <InvResumenCategorias inv={inv} detalles={detalles} cu={cu} sucs={sucs} puedeOp={puedeOp}
+            catSel={null} onCat={null} onToma={alGuardarToma}/>
+        )}
         <InvAjusteRespaldo inv={inv} detalles={detalles} cu={cu} onRefresh={onRefresh} onActualizado={setInv}/>
         <InvDocumentos inv={inv} cu={cu}/>
         <div style={{...css.card,background:'#1E7A4415',border:'1.5px solid #1E7A4440',textAlign:'center',padding:24,marginBottom:12}}>
@@ -33525,58 +33674,6 @@ Stock fisico: ${d.stock_fisico} uds
         <PanelAccesosPIN inv={inv} trabajadores={trabajadores} cu={cu}/>
       )}
 
-      {/* Modal justificación SKUs sin contar */}
-      {showJustifSinContar&&(
-        <div style={{...css.card,background:'#B25E0910',border:'2px solid #B25E0940',padding:16,marginBottom:8}}>
-          <div style={{fontSize:14,fontWeight:700,color:'#B25E09',marginBottom:8}}>
-            ⚠️ {lineasSinContar(detalles).length} SKU(s) sin contar
-          </div>
-          <div style={{fontSize:12,color:'#3C3C3E',marginBottom:16,lineHeight:1.6}}>
-            Hay productos que ningún equipo contó. Elige cómo tratarlos:
-          </div>
-          <div style={{display:'flex',flexDirection:'column',gap:10,marginBottom:16}}>
-            <div style={{padding:'12px 14px',borderRadius:10,background:'#1E7A4410',border:'1.5px solid #1E7A4440',cursor:'pointer'}}
-              onClick={async()=>{
-                setShowJustifSinContar(false)
-                setGuardando(true); setMsg('Marcando SKUs sin contar como 0...')
-                let actualizados = detalles
-                try {
-                  const sinContar = lineasSinContar(detalles)
-                  if (sinContar.length>0) {
-                    const rs = await enLotes(sinContar, d=>
-                      supabase.from('log_inv_detalles').update({stock_fisico:0,contador1_cantidad:0}).eq('id',d.id)
-                    )
-                    const fallidas = rs.filter(x=>x?.error).length
-                    if (fallidas) throw new Error(`${fallidas} SKU(s) no se pudieron marcar en 0. Reintenta.`)
-                    const ids = new Set(sinContar.map(d=>d.id))
-                    actualizados = detalles.map(d=> ids.has(d.id) ? {...d,stock_fisico:0,contador1_cantidad:0} : d)
-                    setDetalles(actualizados)
-                  }
-                  await supabase.from('log_inv_cabeceras').update({motivo_sin_contar:'No encontrado fisicamente'}).eq('id',inv.id)
-                } catch(e){ setMsg('❌ '+e.message); setGuardando(false); return }
-                setGuardando(false)
-                // Sigue con las líneas recién marcadas en 0 (el estado aún no se actualiza aquí)
-                avanzarEstado('CONCILIACION', {sinContarResuelto:true, detalles:actualizados})
-              }}>
-              <div style={{fontSize:13,fontWeight:700,color:'#1E7A44',marginBottom:3}}>✅ Marcar como 0 — No encontrados</div>
-              <div style={{fontSize:11,color:'#6E6E73'}}>Los SKUs sin contar se registran con stock físico = 0. Aparecerán como faltantes en conciliación si el sistema tiene stock.</div>
-            </div>
-            <div style={{padding:'12px 14px',borderRadius:10,background:'#767A8310',border:'1.5px solid #767A8340',cursor:'pointer'}}
-              onClick={async()=>{
-                setShowJustifSinContar(false)
-                await supabase.from('log_inv_cabeceras').update({motivo_sin_contar:'Sin inventariar'}).eq('id',inv.id)
-                avanzarEstado('CONCILIACION', {sinContarResuelto:true})
-              }}>
-              <div style={{fontSize:13,fontWeight:700,color:'#767A83',marginBottom:3}}>— Mantener sin inventariar</div>
-              <div style={{fontSize:11,color:'#6E6E73'}}>Los SKUs sin contar quedan como nulos. No aparecerán en las diferencias de conciliación.</div>
-            </div>
-          </div>
-          <Bt v="gry" sm full onClick={()=>setShowJustifSinContar(false)}>
-            Cancelar — volver a contar
-          </Bt>
-        </div>
-      )}
-
       {/* En auditoría no hay botón genérico: cierra solo el director desde su panel */}
       {puedeAvanzar&&estadoSig&&inv.estado!=='CERRADO'&&inv.estado!=='CONCILIACION'&&inv.estado!=='EN_AUDITORIA'&&(
         <div style={css.col}>
@@ -33642,11 +33739,19 @@ Stock fisico: ${d.stock_fisico} uds
               </div>
             </div>
           )}
-          {estadoSig==='CONCILIACION'&&!conteoCompleto&&detalles.length>0&&(
-            <div style={{...css.card,background:'#B25E0910',border:'1.5px solid #B25E0930',padding:10}}>
-              <div style={{fontSize:12,color:'#B25E09',fontWeight:600}}>⚠️ {kpisConteo.sinContar} SKUs sin contar — quedarán como SIN INVENTARIAR si avanzas</div>
-            </div>
-          )}
+          {estadoSig==='CONCILIACION'&&detalles.length>0&&(()=>{
+            const f = frenosConteo()
+            return (f.sinContar.length>0||f.unicos.length>0) ? (
+              <div style={{...css.card,background:'#B25E0910',border:'1.5px solid #B25E0930',padding:10}}>
+                <div style={{fontSize:12,color:'#B25E09',fontWeight:600}}>
+                  ⚠️ Para pasar a conciliación falta resolver
+                  {f.sinContar.length>0&&` ${f.sinContar.length} línea(s) sin contar con stock en la foto`}
+                  {f.sinContar.length>0&&f.unicos.length>0&&' y'}
+                  {f.unicos.length>0&&` ${f.unicos.length} línea(s) con un solo conteo`}.
+                </div>
+              </div>
+            ) : null
+          })()}
           <Bt
             v={estadoSig==='CERRADO'?'suc':estadoSig==='EN_CONTEO'?'pri':estadoSig==='CONCILIACION'?'pur':'gry'}
             full
