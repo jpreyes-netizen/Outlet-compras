@@ -67,6 +67,7 @@ export function leerToma(valor) {
     forma: t.forma === FORMA_FINAL ? FORMA_FINAL : FORMA_AB,
     planillas: t.planillas && typeof t.planillas === 'object' ? t.planillas : {},
     agregadas: Array.isArray(t.agregadas) ? t.agregadas : [],
+    excepciones: t.excepciones && typeof t.excepciones === 'object' && !Array.isArray(t.excepciones) ? t.excepciones : {},
   }
 }
 
@@ -123,7 +124,9 @@ const confirmada = d => !!d?.reconteo_completado && num(d?.stock_fisico) !== nul
  *     tolerancia contra la foto (solo esas líneas se recuentan).
  * Una línea sin contar y sin stock en la foto queda en 0 (no se encontró).
  */
-export function resolverLinea(d, forma = FORMA_AB, { unicoAceptado = false } = {}) {
+export function resolverLinea(d, forma = FORMA_AB, { unicoAceptado = false, excepcion = false } = {}) {
+  // No inventariado por excepción: no se cuenta, no se ajusta y no entra en el ERI
+  if (excepcion) return { stock_fisico: null, requiere_reconteo: false, marca: 'excepcion', bloquea: null }
   if (confirmada(d)) return { stock_fisico: num(d.stock_fisico), requiere_reconteo: false, marca: 'confirmada', bloquea: null }
   const a = num(d?.contador1_cantidad), b = num(d?.contador2_cantidad)
   const foto = n0(d?.stock_sistema)
@@ -164,9 +167,11 @@ export function armarPlanillas(lineas = [], toma = null) {
   return ordenarPlanillas(lineas, t).map(({ cat, lineas: ls }) => {
     const meta = t.planillas[cat] || {}
     const forma = formaPlanilla(t, cat)
-    const res = ls.map(d => ({ d, r: resolverLinea(d, forma, { unicoAceptado: !!meta.unico }) }))
+    const res = ls.map(d => ({ d, r: resolverLinea(d, forma, { unicoAceptado: !!meta.unico, excepcion: !!t.excepciones[d.id] }) }))
     return {
-      cat, forma, meta, lineas: ls,
+      cat, forma, meta, lineas: ls, resueltas: res,
+      excepciones: res.filter(x => x.r.marca === 'excepcion').map(x => x.d),
+      aRecontar: res.filter(x => x.r.requiere_reconteo || x.r.bloquea).map(x => x.d),
       estado: estadoPlanilla(ls, forma, meta),
       total: ls.length,
       conA: ls.filter(tieneA).length,
@@ -205,7 +210,7 @@ export function resolverDocumento(lineas = [], toma = null) {
   for (const d of lineas || []) {
     if (!d) continue
     const cat = categoriaDe(d)
-    const r = resolverLinea(d, formaPlanilla(t, cat), { unicoAceptado: !!t.planillas[cat]?.unico })
+    const r = resolverLinea(d, formaPlanilla(t, cat), { unicoAceptado: !!t.planillas[cat]?.unico, excepcion: !!t.excepciones[d.id] })
     if (r.bloquea === 'sin_contar') frenos.sinContar.push(d)
     else if (r.bloquea === 'unico') frenos.unicos.push(d)
     else cambios.push({ id: d.id, stock_fisico: r.stock_fisico, requiere_reconteo: r.requiere_reconteo })
@@ -278,16 +283,19 @@ export function lineasDesdeFoto(fueraDelDoc = [], maestro = [], catalogo = []) {
 
 // ── R3 · Conciliación por categoría ───────────────────────────────────
 /** Líneas de la hoja de reconteo: fuera de tolerancia o con reconteo pendiente, y las sin cantidad. */
-export const lineasReconteo = (lineas = []) =>
-  (lineas || []).filter(d => (d.requiere_reconteo && !d.reconteo_completado) || num(d.stock_fisico) === null)
+export const lineasReconteo = (lineas = [], toma = null) => {
+  const exc = leerToma(toma).excepciones
+  return (lineas || []).filter(d => !exc[d.id] && ((d.requiere_reconteo && !d.reconteo_completado) || num(d.stock_fisico) === null))
+}
 
 /** Resumen por categoría: líneas, contadas, faltantes y sobrantes en unidades y pesos, sin contar y reconteos. */
 export function resumenCategorias(lineas = [], toma = null) {
   const t = leerToma(toma)
   return ordenarPlanillas(lineas, t).map(({ cat, lineas: ls }) => {
-    const r = { cat, lineas: ls.length, contadas: 0, sinContar: 0, reconteo: 0, conDiferencia: 0,
+    const r = { cat, lineas: ls.length, contadas: 0, sinContar: 0, reconteo: 0, conDiferencia: 0, excepcion: 0,
       faltUds: 0, faltMonto: 0, sobUds: 0, sobMonto: 0, revisada: !!t.planillas[cat]?.rev, forma: formaPlanilla(t, cat) }
     for (const d of ls) {
+      if (t.excepciones[d.id]) { r.excepcion++; continue }
       if (d.requiere_reconteo && !d.reconteo_completado) r.reconteo++
       const f = num(d.stock_fisico)
       if (f === null) { r.sinContar++; continue }
@@ -358,8 +366,8 @@ const fechaDeCelda = v => {
 export function leerReporteStockBsale(raw = [], codigoDe = () => null, bodega = '') {
   const sucB1 = String(raw?.[0]?.[1] ?? '').trim()
   const fecha = fechaDeCelda(raw?.[1]?.[1])
-  const hi = [4, 5, 3, 6].find(i => (raw?.[i] || []).some(h => String(h ?? '').trim().toLowerCase() === 'sku'))
-  if (hi === undefined) return { error: 'No se encontró la columna SKU. Sube el reporte de stock de BSALE sin modificar (hoja reposition_stock).' }
+  const hi = filaEncabezados(raw)
+  if (hi < 0) return { error: 'No se encontró la columna SKU. Sube el reporte de stock de BSALE sin modificar (hoja reposition_stock).' }
   const h = raw[hi].map(x => String(x ?? '').trim().toLowerCase())
   const iSku = h.indexOf('sku')
   const iStock = h.findIndex(x => x.includes('stock actual')) >= 0 ? h.findIndex(x => x.includes('stock actual')) : h.findIndex(x => x.includes('stock'))
@@ -414,3 +422,66 @@ export function compararFotoConReporte(lineas = [], filas = []) {
   }
   return { reporte, difs, fueraDelDoc, costos }
 }
+
+// ── Ajustes del ensayo del 15-12-2026 (Christian Reyes) ────────────────
+
+/** Causas de "No inventariado — excepción" (producto o categoría que no se alcanzó a contar). */
+export const CAUSAS_EXCEPCION = ['Zona de cuarentena', 'Sin acceso', 'Falta de tiempo', 'Recepción pendiente', 'Mal clasificado', 'Fuera de horario planificado', 'Otra']
+
+/**
+ * Excepciones del documento: productos, unidades y valor que quedaron sin
+ * inventariar, y qué parte del valor de la foto representan. No generan
+ * ajuste ni entran en el ERI o en la pérdida.
+ */
+export function resumenExcepciones(lineas = [], toma = null) {
+  const t = leerToma(toma)
+  const ls = (lineas || []).filter(d => d && t.excepciones[d.id])
+  const valor = Math.round(ls.reduce((s, d) => s + n0(d.stock_sistema) * costoDe(d), 0))
+  const total = (lineas || []).reduce((s, d) => s + n0(d?.stock_sistema) * costoDe(d), 0)
+  const porCausa = {}
+  ls.forEach(d => { const c = t.excepciones[d.id]?.causa || 'Sin causa'; porCausa[c] = (porCausa[c] || 0) + 1 })
+  return {
+    lineas: ls.map(d => ({ ...d, excepcion: t.excepciones[d.id] })),
+    productos: ls.length,
+    unidades: ls.reduce((s, d) => s + n0(d.stock_sistema), 0),
+    valor, pctValor: total > 0 ? Math.round(valor / total * 1000) / 10 : 0,
+    porCausa, validada: t.excepcionesVal || null,
+  }
+}
+
+/** Unidades y valor que quedan como faltante al confirmar líneas en 0 (se muestra antes de confirmar). */
+export const faltanteAlConfirmar = (lineas = []) => ({
+  lineas: lineas.length,
+  unidades: lineas.reduce((s, d) => s + Math.max(0, n0(d.stock_sistema)), 0),
+  valor: Math.round(lineas.reduce((s, d) => s + Math.max(0, n0(d.stock_sistema)) * costoDe(d), 0)),
+})
+
+/** Líneas con cantidad oficial fuera de tolerancia que todavía no están marcadas ni recontadas. */
+export const pendientesDeMarcar = (lineas = []) =>
+  (lineas || []).filter(d => num(d.stock_fisico) !== null && !d.reconteo_completado && !d.requiere_reconteo && fueraDeTolerancia(d, d.stock_fisico))
+
+/**
+ * Fila de encabezados de un reporte de BSALE: la primera, entre las 12
+ * iniciales, que tiene una celda "SKU". El reporte Reposición de stock trae
+ * 5 filas antes de los títulos (Sucursal, Fecha, Attr. Producto, Solo
+ * Vendido y una en blanco); otros reportes traen 4.
+ */
+export function filaEncabezados(raw = []) {
+  for (let i = 0; i < Math.min(12, raw.length); i++) {
+    if ((raw[i] || []).some(h => String(h ?? '').trim().toLowerCase() === 'sku')) return i
+  }
+  return -1
+}
+
+/** Categorías que no se inventarían (servicios): por defecto DESPACHO. */
+export const CATEGORIAS_EXCLUIDAS = ['DESPACHO']
+export function seInventaria(prod, { excluidas = CATEGORIAS_EXCLUIDAS, inactivos = null } = {}) {
+  const cat = String(prod?.tipo_producto ?? '').trim().toUpperCase()
+  if ((excluidas || []).some(c => String(c).trim().toUpperCase() === cat)) return false
+  // Inactivo en BSALE y sin stock: no va a la planilla. Con stock sí va (hay que revisarlo).
+  if (inactivos && inactivos.has(kSku(prod?.sku)) && n0(prod?.stock_actual) <= 0) return false
+  return true
+}
+
+/** Umbrales de auditoría (R9). En conteos chicos el % de productos con error no sirve. */
+export const UMBRAL_AUDITORIA = { pctPerdida: 0.5, pctSkuError: 5, difClaseA: 500000, minProductos: 20, perdidaChico: 100000 }

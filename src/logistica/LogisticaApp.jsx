@@ -123,8 +123,9 @@ import InvAnular, { anularInventario, restaurarInventario, esAdminLog, tieneResp
 import InvDocumentos, { subirDocumento } from './InvDocumentos.jsx'
 import { siguienteFolioInv, clasesABCBodega, metodoConteo, parseChecklistDef, checklistDelInventario, checklistAplicable, conDefinicion, CLAVE_CHECKLIST_PRE, CD_CODIGO, origenSolicitud, destinoSolicitud, categoriasDeItems } from './invTomaNativa.js'
 import { verificarBloqueoMovimiento } from './invBloqueo.js'
-import InvDigitacion, { InvImprimirPlanillas, InvFotoControl, InvResumenCategorias, guardarToma } from './InvPlanillas.jsx'
-import { leerToma, resolverDocumento, categoriaDe, lineasDesdeFoto, FORMA_AB, FORMA_FINAL } from './invPlanillas.js'
+import InvDigitacion, { InvImprimirPlanillas, InvFotoControl, InvResumenCategorias, InvReconteo, InvExcepciones, guardarToma, completarCostos } from './InvPlanillas.jsx'
+import { leerToma, resolverDocumento, categoriaDe, lineasDesdeFoto, FORMA_AB, FORMA_FINAL, filaEncabezados, leerReporteStockBsale,
+  pendientesDeMarcar, seInventaria, CATEGORIAS_EXCLUIDAS, resumenExcepciones } from './invPlanillas.js'
 import { traerTodas } from '../paginar'
 import VincularOCPanel from './VincularRecepcionOC.jsx'
 // ── Librerías pesadas — lazy load bajo demanda ────────────────────────────
@@ -30032,9 +30033,12 @@ function BsaleStockLoader({cu, sucs, onCargado}) {
       const fechaB1    = String(raw[1]?.[1] || '').trim()
       const formatoB   = sucursalB1.toLowerCase() === 'todas' || sucursalB1 === ''
 
-      // Fila 6 (idx 5) = headers
-      // FIX: este Excel tiene headers en fila 5 (raw[4]), no fila 6
-      const headers = (raw[4] || raw[5] || []).map(h => String(h||'').trim().toLowerCase())
+      // Fila de encabezados: la que trae la celda "SKU". El reporte Reposición de
+      // stock de una bodega trae 5 filas antes (Sucursal, Fecha, Attr. Producto,
+      // Solo Vendido y una en blanco) y el de todas las sucursales, 4. Antes se
+      // leía siempre la fila 5 y el reporte de una bodega fallaba (15-12-2026).
+      const filaHead = filaEncabezados(raw)
+      const headers = (raw[filaHead] || []).map(h => String(h||'').trim().toLowerCase())
 
       // Detectar columnas dinámicamente por header
       const iSku      = formatoB ? headers.findIndex(h=>h==='sku')         : headers.findIndex(h=>h==='sku')
@@ -30059,7 +30063,7 @@ function BsaleStockLoader({cu, sucs, onCargado}) {
 
       // Filas de datos (desde fila 7, idx 6 en adelante)
       // FIX: datos desde raw[5] (fila 6 del Excel)
-      const dataRows = raw.slice(5).filter(r => {
+      const dataRows = raw.slice(filaHead + 1).filter(r => {
         const sku = String(r?.[iSku] || '').trim()
         return sku && sku.length > 0
       })
@@ -30113,13 +30117,18 @@ function BsaleStockLoader({cu, sucs, onCargado}) {
       for (const [cod, prods] of Object.entries(porSuc)) {
         setProg('Actualizando ' + (sucs.find(s=>s.codigo===cod)?.nombre||cod) + ' (' + prods.length + ' SKUs)...')
         const chunk = 100
-        for (let i = 0; i < prods.length; i += chunk) {
-          // ignorarColumnas: precio_costo se preserva si el nuevo valor no está en el objeto
-          const {error} = await supabase.from('log_productos').upsert(
-            prods.slice(i, i+chunk),
-            {onConflict: 'sku,sucursal_codigo', ignoreDuplicates: false}
-          )
-          if (error) throw error
+        // Los productos con costo y sin costo se guardan en lotes separados. En un
+        // mismo lote, la fila sin precio_costo se guardaba con costo vacío y se
+        // perdía el último costo conocido de todo producto que quedaba sin stock
+        // (15-12-2026: 686 de 1.006 líneas del general del CD sin costo).
+        for (const grupo of [prods.filter(x => x.precio_costo > 0), prods.filter(x => !(x.precio_costo > 0))]) {
+          for (let i = 0; i < grupo.length; i += chunk) {
+            const {error} = await supabase.from('log_productos').upsert(
+              grupo.slice(i, i+chunk),
+              {onConflict: 'sku,sucursal_codigo', ignoreDuplicates: false}
+            )
+            if (error) throw error
+          }
         }
         totalSkus += prods.length
       }
@@ -30330,9 +30339,17 @@ function InvNuevo({cu, sucs, onBack, planData=null}) {
         // incluye los productos con stock 0, porque es frecuente encontrar en el
         // conteo un producto que figuraba en quiebre. En el cíclico se pueden
         // excluir con el filtro del formulario (desactivado por defecto).
+        // No van a la planilla los servicios (categoría DESPACHO) ni los productos
+        // inactivos en BSALE que no tienen stock. Un inactivo con stock sí va.
+        let inactivos = null
+        try {
+          const meta = await traerTodas(() => supabase.from('inv_sku_meta').select('sku,activo').eq('activo', false), ['sku'])
+          inactivos = new Set(meta.map(m => String(m.sku||'').trim().toUpperCase()))
+        } catch { /* sin catálogo: no se filtra por estado */ }
+        const contables = prods.filter(p => seInventaria(p, { excluidas: CATEGORIAS_EXCLUIDAS, inactivos }))
         const prodsParaInventariar = form.tipo_inventario === 'GENERAL' || form.incluir_sin_stock
-          ? prods
-          : prodsConStock
+          ? contables
+          : contables.filter(p => (p.stock_actual||0) > 0)
 
         const rows = prodsParaInventariar.map(p=>({
           inventario_id:  newId,
@@ -30572,6 +30589,7 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
   const [dictamen,   setDictamen]  = useState('')        // dictamen editable para PDF — vacío = auto-generado
   const [authPass,   setAuthPass]  = useState('')
   const [authOk,     setAuthOk]    = useState(false)
+  const [authComentario, setAuthComentario] = useState('')
   const [authLoading,setAuthLoading]= useState(false)
   const [authError,  setAuthError] = useState('')
   const [imprimiendo,setImprimiendo]= useState(false)
@@ -30748,7 +30766,7 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
   useEffect(() => {
     let vivo = true
     supabase.from('log_inv_cabeceras').select('toma').eq('id', invProp.id).maybeSingle()
-      .then(({ data }) => { if (vivo && data && Object.prototype.hasOwnProperty.call(data, 'toma')) alGuardarToma(data.toma) })
+      .then(({ data }) => { if (vivo && data && Object.prototype.hasOwnProperty.call(data, 'toma')) { alGuardarToma(data.toma); if (leerToma(data.toma).autorizacion) setAuthOk(true) } })
     return () => { vivo = false }
   }, [invProp.id])
   const frenosConteo = () => resolverDocumento(detalles, inv.toma).frenos
@@ -30920,7 +30938,11 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
     // Contados = al menos un equipo registró cantidad (no depende de stock_fisico)
     contados:   detalles.filter(d => hayConteo(d)).length,
     // Sin contar = ningún equipo contó todavía
-    sinContar:  detalles.filter(d => !hayConteo(d) && !d.requiere_reconteo).length,
+    // En conteo: nadie la digitó. Después: no tiene cantidad oficial (una línea sin
+    // stock que no se anotó queda en 0), para que coincida con Conciliación.
+    sinContar:  inv.estado==='EN_CONTEO'||inv.estado==='PRE_INVENTARIO'
+      ? detalles.filter(d => !hayConteo(d) && !d.requiere_reconteo).length
+      : detalles.filter(d => d.stock_fisico === null && !d.requiere_reconteo).length,
     conDiff:    detalles.filter(d => d.stock_fisico !== null && d.diferencia !== 0).length,
     pctAvance:  detalles.length > 0
       ? Math.round(detalles.filter(d => hayConteo(d)).length / detalles.length * 100)
@@ -31080,61 +31102,15 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
       const hojaFlat = wb.SheetNames.find(n =>
         n.toLowerCase().includes('reposition') || n.toLowerCase().includes('reposicion')
       )
-      if (!hojaFlat) throw new Error('Hoja reposition_stock no encontrada. Descarga el Excel desde BSALE → Reportes → Stock por Sucursal.')
-      const ws  = wb.Sheets[hojaFlat]
-      const raw = XLSX.utils.sheet_to_json(ws, {header:1, defval:0})
-      // Headers en fila 5 (raw[4]), datos desde fila 6 (raw[5])
-      const headers = (raw[4] || []).map(h => String(h||'').trim().toLowerCase())
-      const iSku   = headers.findIndex(h => h === 'sku')
-      const iStock = headers.findIndex(h => h.includes('stock actual') || h.includes('stock'))
-      if (iSku < 0 || iStock < 0) throw new Error(`No se encontraron columnas SKU o Stock. Headers: ${headers.slice(0,8).join(' | ')}`)
-      const dataRows = raw.slice(5).filter(r => String(r[iSku]||'').trim())
-      // Detectar las sucursales presentes en el Excel
-      const sucsEnExcel = new Set(dataRows.map(r => String(r[3]||'').trim()).filter(Boolean))
-      const sucInv      = inv.sucursal_nombre || inv.sucursal_codigo || ''
-
-      // Si hay múltiples sucursales → filtrar solo la del inventario
-      const norm = s => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim()
-      const debeFiltrarse = sucsEnExcel.size > 1
-      const sucCoincide = (nomSucExcel) => {
-        if (!debeFiltrarse) return true  // Excel de una sola sucursal → tomar todo
-        // FIX 05-08: comparar por CÓDIGO canónico ('Sucursal Maipú'→mp,
-        // 'CD Maipu'→cd_mp) — el includes anterior nunca calzaba la tienda.
-        const codExcel = CODIGO_SUC_BSALE(nomSucExcel)
-        if (codExcel && inv.sucursal_codigo) return codExcel === inv.sucursal_codigo
-        const nExcel = norm(nomSucExcel), nInv = norm(sucInv)
-        return nExcel.includes(nInv) || nInv.includes(nExcel)
-      }
-
-      // Advertir si el Excel tiene solo una sucursal que NO coincide
-      if (!skipCheck && sucsEnExcel.size === 1) {
-        const [sucExcel] = sucsEnExcel
-        const codE = CODIGO_SUC_BSALE(sucExcel)
-        const coincide = (codE && inv.sucursal_codigo) ? codE === inv.sucursal_codigo
-          : (norm(sucExcel).includes(norm(sucInv)) || norm(sucInv).includes(norm(sucExcel)))
-        if (!coincide) {
-          // Discrepancia sucursal — mostrar ConfirmModal antes de continuar
-          setFotoConfirmPending({ sucExcel, sucInv,
-            continuar: async () => {
-              setFotoConfirmPending(null)
-              // Continuar con la carga — el resto del procesamiento sigue abajo
-              await cargarFotoBsale(file, true)  // skipCheck=true (el usuario confirmó)
-            }
-          })
-          setFotoCargando(false); return
-        }
-      }
-
-      // Construir mapa SKU → stock BSALE filtrado por sucursal
+      if (!hojaFlat) throw new Error('Hoja reposition_stock no encontrada. Descarga el Excel desde BSALE → Reportes → Reposición de stock.')
+      const raw = XLSX.utils.sheet_to_json(wb.Sheets[hojaFlat], {header:1, defval:null})
+      // Mismo lector que la cuadratura: ubica la fila de encabezados, acepta el
+      // reporte de una bodega o el de todas, y toma solo la bodega del documento.
+      const rep = leerReporteStockBsale(raw, CODIGO_SUC_BSALE, inv.sucursal_codigo)
+      if (rep.error) throw new Error(rep.error)
+      const sucsEnExcel = new Set(rep.sucursales.filter(n => CODIGO_SUC_BSALE(n) === inv.sucursal_codigo))
       const mapaStock = {}
-      dataRows.forEach(r => {
-        const sku      = String(r[iSku]||'').trim()
-        const stock    = parseFloat(r[iStock]) || 0
-        const nomSuc   = String(r[3]||r[6]||'').trim()
-        if (sku && sucCoincide(nomSuc)) {
-          mapaStock[sku] = (mapaStock[sku] || 0) + stock
-        }
-      })
+      rep.filas.forEach(f => { mapaStock[String(f.sku).trim().toUpperCase()] = f.qty })
       setFotoMsg(`Mapa listo: ${Object.keys(mapaStock).length} SKUs encontrados en BSALE. Actualizando inv_detalles...`)
       // Actualizar stock_sistema en inv_detalles para los SKUs que coincidan
       let actualizados = 0; let noEncontrados = 0
@@ -31145,7 +31121,7 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
       for (let i = 0; i < detallesArr.length; i += CHUNK) {
         const lote = detallesArr.slice(i, i + CHUNK)
         await Promise.all(lote.map(async d => {
-          const stockBsale = mapaStock[d.sku]
+          const stockBsale = mapaStock[String(d.sku||'').trim().toUpperCase()]
           if (stockBsale !== undefined) {
             await supabase.from('log_inv_detalles').update({
               stock_sistema: stockBsale,
@@ -31222,10 +31198,20 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
       Math.abs(d.diferencia||0) * getCosto(d) > 500000
     )
     const razones = []
-    if (pctValor > 0.005)  razones.push(`Pérdida ${(pctValor*100).toFixed(2)}% del valor (umbral: 0.5%)`)
-    if (pctSKUs  > 0.05)   razones.push(`${(pctSKUs*100).toFixed(1)}% de SKUs con error (umbral: 5%)`)
+    // Conteos chicos (cíclicos de menos de 20 productos): los porcentajes no
+    // sirven (una diferencia en 1 producto es "100 % con error"). Van a auditoría
+    // solo por pérdida neta sobre $100.000 o por una diferencia clase A sobre $500.000.
+    const chico = inv.tipo_inventario !== 'GENERAL' && contados.length < 20
+    if (chico) {
+      const sobrante = contados.reduce((a,d) => { const diff=(d.stock_fisico||0)-(d.stock_sistema||0); return a + (diff>0 ? diff*getCosto(d) : 0) }, 0)
+      const neta = perdidaTotal - sobrante
+      if (neta > 100000) razones.push(`Pérdida neta $${Math.round(neta).toLocaleString('es-CL')} (límite para conteos de menos de 20 productos: $100.000)`)
+    } else {
+      if (pctValor > 0.005)  razones.push(`Pérdida ${(pctValor*100).toFixed(2)}% del valor (umbral: 0.5%)`)
+      if (pctSKUs  > 0.05)   razones.push(`${(pctSKUs*100).toFixed(1)}% de SKUs con error (umbral: 5%)`)
+    }
     if (hayAGrande)        razones.push('Diferencia clase A > $500.000')
-    return {requiere: razones.length > 0, razones, pctValor, pctSKUs}
+    return {requiere: razones.length > 0, razones, pctValor, pctSKUs, chico}
   }
 
   // opts.detalles: líneas vigentes cuando el aviso de "sin contar" acaba de
@@ -31245,6 +31231,14 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
     // nadie aprueba su propio conteo (plan de inventarios, 10-12-2026)
     if (nuevoEstado === 'CERRADO' && inv.estado === 'EN_AUDITORIA' && !esAdminLog(cu)) {
       setMsg('⚠️ Este inventario está en auditoría: lo valida y cierra un director (administrador de Logística).'); return
+    }
+    // Excepciones (productos no inventariados): las valida el Director de
+    // Operaciones (administrador), con comentario, antes de cerrar.
+    if (nuevoEstado === 'CERRADO') {
+      const exc = resumenExcepciones(detalles, inv.toma)
+      if (exc.productos > 0 && !exc.validada) {
+        setMsg(`⚠️ Hay ${exc.productos} producto(s) no inventariado(s) por excepción. Un administrador debe validarlas con comentario antes de cerrar (bloque "Excepciones" en Conciliación).`); return
+      }
     }
     // General: la foto se cuadra con BSALE antes de contar (R4). Solo aplica si
     // el documento tiene planillas habilitadas (columna toma).
@@ -31331,7 +31325,11 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
         if (fallidas) throw new Error(`${fallidas} línea(s) no se pudieron conciliar. Reintenta: lo ya guardado no se pierde.`)
         // Actualizar estado local
         const porId = new Map(resolviendo.map(r => [r.id, r]))
-        setDetalles(dets.map(d => porId.has(d.id) ? { ...d, ...porId.get(d.id) } : d))
+        let conciliadas = dets.map(d => porId.has(d.id) ? { ...d, ...porId.get(d.id) } : d)
+        // Productos que aparecieron en el conteo y no tienen costo en la foto (sin
+        // stock en BSALE el reporte no trae costo): se valorizan con el último costo conocido.
+        try { conciliadas = (await completarCostos(inv, conciliadas)).lineas } catch { /* quedan sin costo: se pueden completar en Conciliación */ }
+        setDetalles(conciliadas)
         // ─────────────────────────────────────────────────────────────
       }
       if (nuevoEstado==='CERRADO') {
@@ -31884,8 +31882,8 @@ Stock fisico: ${d.stock_fisico} uds
                 {/* Instrucciones paso a paso */}
                 <div style={{marginBottom:14}}>
                   {[
-                    {n:'1',t:'En BSALE: Reportes → Stock por Sucursal → filtra tu sucursal → Exportar Excel'},
-                    {n:'2',t:'Sube ese archivo aqui abajo'},
+                    {n:'1',t:'En BSALE: Reportes → Reposición de stock → Sucursal = la bodega del inventario, Attr. Producto = Sin filtro, Solo vendido = No → Exportar Excel'},
+                    {n:'2',t:'Sube ese archivo aquí abajo, sin abrirlo ni modificarlo'},
                     {n:'3',t:'El sistema congelara el stock real de BSALE como base del inventario'},
                   ].map(s=>(
                     <div key={s.n} style={{display:'flex',gap:10,alignItems:'flex-start',marginBottom:8}}>
@@ -32091,7 +32089,7 @@ Stock fisico: ${d.stock_fisico} uds
                       )}
                     </div>
                   ))}
-                  {lista.length < 2 && puedeOp && (<>
+                  {puedeOp && (<>
                     {/* Filtro por sucursal — muestra trabajadores de la sucursal elegida */}
                     <div style={{display:'flex',gap:6,alignItems:'center',marginTop:lista.length>0?8:0,marginBottom:4}}>
                       <div style={{fontSize:10,color:'#767A83',fontWeight:600,flexShrink:0}}>Ver trabajadores de:</div>
@@ -32112,7 +32110,7 @@ Stock fisico: ${d.stock_fisico} uds
                         const t = trabajadores.find(x=>String(x.id)===e.target.value)
                         if(t&&!excluir.includes(t.nombre)) setLista(prev=>[...prev,{nombre:t.nombre}])
                       }}>
-                      <option value="">{lista.length===0?'Seleccionar contador...':'Agregar segundo contador...'}</option>
+                      <option value="">{lista.length===0?'Seleccionar contador (opcional)...':'Agregar otro contador...'}</option>
                       {trabajadores
                         .filter(t=>!excluir.includes(t.nombre))
                         .filter(t=>{
@@ -32248,144 +32246,10 @@ Stock fisico: ${d.stock_fisico} uds
       )}
 
       {/* TAB CONTEO */}
-      {vistaTab==='reconteo' && (() => {
-        // TAB RECONTEO — vista dedicada separada del tab Conteo
-        const pendRec = detalles.filter(d=>d.requiere_reconteo&&!d.reconteo_completado)
-        const listosRec = detalles.filter(d=>d.reconteo_completado)
-        return (
-          <div style={{marginTop:8}}>
-            <div style={{...css.card,background:'#B25E0910',border:'1.5px solid #B25E0940',padding:12,marginBottom:12}}>
-              <div style={{fontSize:13,fontWeight:700,color:'#B25E09',marginBottom:4}}>
-                🔁 Reconteo — {pendRec.length} pendiente(s)
-              </div>
-              <div style={{fontSize:12,color:'#6E6E73',lineHeight:1.5}}>
-                Ambos equipos deben recontar <strong>juntos</strong> y llegar a un único valor consensuado.
-                Si hay discrepancia en el reconteo, el jefe de bodega o supervisor debe ir físicamente con los equipos.
-              </div>
-            </div>
-            {/* Pendientes de reconteo */}
-            {pendRec.length>0&&(
-              <div style={{background:'#fff',borderRadius:14,overflow:'hidden',boxShadow:'0 1px 4px rgba(0,0,0,0.06)',marginBottom:12}}>
-                <div style={{padding:'10px 14px',borderBottom:'2px solid #B25E09',display:'flex',alignItems:'center',gap:8}}>
-                  <div style={{fontSize:13,fontWeight:700,color:'#B25E09'}}>⏳ Pendientes ({pendRec.length})</div>
-                </div>
-                <table style={{width:'100%',borderCollapse:'collapse'}}>
-                  <thead><tr>
-                    <th style={{padding:'8px 12px',fontSize:11,fontWeight:700,color:'#6E6E73',background:'#FAFBFC',borderBottom:'2px solid #E5E7EB',textAlign:'left'}}>Producto</th>
-                    <th style={{padding:'8px 12px',fontSize:11,fontWeight:700,color:'#175CD3',background:'#FAFBFC',borderBottom:'2px solid #E5E7EB',textAlign:'center'}}>Conteo A</th>
-                    <th style={{padding:'8px 12px',fontSize:11,fontWeight:700,color:'#6941C6',background:'#FAFBFC',borderBottom:'2px solid #E5E7EB',textAlign:'center'}}>Conteo B</th>
-                    <th style={{padding:'8px 12px',fontSize:11,fontWeight:700,color:'#175CD3',background:'#FAFBFC',borderBottom:'2px solid #E5E7EB',textAlign:'center'}}>Reconteo A</th>
-                    <th style={{padding:'8px 12px',fontSize:11,fontWeight:700,color:'#6941C6',background:'#FAFBFC',borderBottom:'2px solid #E5E7EB',textAlign:'center'}}>Reconteo B</th>
-                    <th style={{padding:'8px 12px',fontSize:11,fontWeight:700,color:'#B25E09',background:'#FAFBFC',borderBottom:'2px solid #E5E7EB',textAlign:'center'}}>Estado</th>
-                    <th style={{padding:'8px 12px',fontSize:11,fontWeight:700,color:'#6E6E73',background:'#FAFBFC',borderBottom:'2px solid #E5E7EB',textAlign:'center'}}>Acción</th>
-                  </tr></thead>
-                  <tbody>
-                    {pendRec.map((d,i)=>{
-                      const recVal = d._recEdit??''
-                      return(
-                        <tr key={d.id} style={{background:i%2===0?'#fff':'#FAFAFA'}}>
-                          <td style={{padding:'10px 12px',borderBottom:'1px solid #F4F5F7'}}>
-                            <div style={{fontWeight:500,fontSize:13,wordBreak:'break-word',lineHeight:1.4}}>{d.producto}</div>
-                            <div style={{fontSize:10,color:'#767A83'}}>{d.sku}</div>
-                          </td>
-                          <td style={{padding:'10px 12px',borderBottom:'1px solid #F4F5F7',textAlign:'center'}}>
-                            <span style={{fontWeight:700,color:'#175CD3'}}>{d.contador1_cantidad??'—'}</span>
-                            {d.contador1_nombre&&<div style={{fontSize:9,color:'#767A83'}}>{d.contador1_nombre}</div>}
-                          </td>
-                          <td style={{padding:'10px 12px',borderBottom:'1px solid #F4F5F7',textAlign:'center'}}>
-                            <span style={{fontWeight:700,color:'#6941C6'}}>{d.contador2_cantidad??'—'}</span>
-                            {d.contador2_nombre&&<div style={{fontSize:9,color:'#767A83'}}>{d.contador2_nombre}</div>}
-                          </td>
-                          <td style={{padding:'10px 12px',borderBottom:'1px solid #F4F5F7',textAlign:'center'}}>
-  <div style={{display:'flex',flexDirection:'column',gap:4,alignItems:'center'}}>
-                              <div style={{display:'flex',gap:6}}>
-                                <div style={{display:'flex',flexDirection:'column',alignItems:'center',gap:2}}>
-                                  <div style={{fontSize:9,color:'#175CD3',fontWeight:700}}>A</div>
-                                  <input type="number" min={0}
-                                    value={d._recA??''}
-                                    placeholder="—"
-                                    onChange={e=>setDetalles(prev=>prev.map(x=>x.id===d.id?{...x,_recA:parseInt(e.target.value)||0}:x))}
-                                    style={{width:64,padding:'4px 6px',border:'2px solid #175CD3',borderRadius:8,textAlign:'center',fontSize:13,fontWeight:700}}/>
-                                </div>
-                                <div style={{display:'flex',flexDirection:'column',alignItems:'center',gap:2}}>
-                                  <div style={{fontSize:9,color:'#6941C6',fontWeight:700}}>B</div>
-                                  <input type="number" min={0}
-                                    value={d._recB??''}
-                                    placeholder="—"
-                                    onChange={e=>setDetalles(prev=>prev.map(x=>x.id===d.id?{...x,_recB:parseInt(e.target.value)||0}:x))}
-                                    style={{width:64,padding:'4px 6px',border:'2px solid #6941C6',borderRadius:8,textAlign:'center',fontSize:13,fontWeight:700}}/>
-                                </div>
-                              </div>
-                              {d._recA!==undefined && d._recB!==undefined && d._recA===d._recB && (
-                                <div style={{fontSize:9,color:'#1E7A44',fontWeight:700}}>✓ Coinciden</div>
-                              )}
-                              {d._recA!==undefined && d._recB!==undefined && d._recA!==d._recB && (
-                                <div style={{fontSize:9,color:'#B42318',fontWeight:700}}>✗ No coinciden — volver a recontar</div>
-                              )}
-                            </div>
-                          </td>
-                          <td style={{padding:'10px 12px',borderBottom:'1px solid #F4F5F7',textAlign:'center'}}>
-                            <Bt v="amb" sm
-                              dis={d._recA===undefined||d._recB===undefined||d._recA!==d._recB}
-                              title={d._recA!==d._recB?'Los equipos deben ingresar el mismo valor':'Guardar reconteo consensuado'}
-                              onClick={async()=>{
-                                const val=d._recA
-                                const ts=new Date().toISOString()
-                                await supabase.from('log_inv_detalles').update({
-                                  stock_fisico:         val,
-                                  contador1_cantidad:   val,  // consensuado — ambos equipos
-                                  contador2_cantidad:   val,
-                                  reconteo_completado:  true,
-                                  requiere_reconteo:    false,
-                                  reconteo_cantidad:    val,
-                                  reconteo_by:          cu.nombre,
-                                  reconteo_at:          ts,
-                                }).eq('id',d.id)
-                                setDetalles(prev=>prev.map(x=>x.id===d.id?{...x,
-                                  stock_fisico:val,contador1_cantidad:val,contador2_cantidad:val,
-                                  reconteo_completado:true,requiere_reconteo:false,
-                                  reconteo_cantidad:val,reconteo_by:cu.nombre,_recEdit:undefined
-                                }:x))
-                                setMsg('✅ Reconteo guardado')
-                              }}>
-                              Guardar reconteo
-                            </Bt>
-                          </td>
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-            {/* Completados */}
-            {listosRec.length>0&&(
-              <div style={{...css.card,padding:'10px 14px'}}>
-                <div style={{fontSize:12,fontWeight:700,color:'#1E7A44',marginBottom:8}}>✅ Reconteos completados ({listosRec.length})</div>
-                {listosRec.map(d=>(
-                  <div key={d.id} style={{display:'flex',justifyContent:'space-between',alignItems:'center',padding:'4px 0',borderBottom:'1px solid #F4F5F7'}}>
-                    <div style={{fontSize:12,fontWeight:500,flex:1,wordBreak:'break-word'}}>{d.producto}</div>
-                    <div style={{fontSize:12,color:'#1E7A44',fontWeight:700,marginLeft:12}}>
-                      {d.reconteo_cantidad} uds
-                      {d.reconteo_by&&<span style={{fontSize:9,color:'#767A83',marginLeft:4}}>por {d.reconteo_by}</span>}
-                    </div>
-                    {/* Botón corregir reconteo — supervisor puede editar con motivo */}
-                    {puedeOp&&(
-                      <button onClick={()=>setDetalles(prev=>prev.map(x=>x.id===d.id?{...x,reconteo_completado:false,requiere_reconteo:true,_recEdit:d.reconteo_cantidad}:x))}
-                        style={{marginLeft:8,padding:'2px 8px',background:'#B25E0915',border:'1px solid #B25E0930',borderRadius:6,cursor:'pointer',fontSize:10,color:'#B25E09',fontWeight:600}}>
-                        ✏️ Corregir
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-            {pendRec.length===0&&listosRec.length===0&&(
-              <div style={css.empty}><div style={{fontSize:32}}>✅</div><div style={{marginTop:8}}>Sin productos pendientes de reconteo</div></div>
-            )}
-          </div>
-        )
-      })()}
+      {vistaTab==='reconteo' && (
+        <InvReconteo inv={inv} detalles={detalles} setDetalles={setDetalles} cu={cu} sucs={sucs}
+          puedeOp={puedeOp&&(inv.estado==='EN_CONTEO'||inv.estado==='CONCILIACION')}/>
+      )}
 
       {vistaTab==='conteo' && inv.estado==='EN_CONTEO' && puedeOp && (
         <div style={{display:'flex',gap:6,alignItems:'center',marginBottom:10}}>
@@ -32826,25 +32690,12 @@ Stock fisico: ${d.stock_fisico} uds
                                 {!d.contador1_nombre && !d.contador2_nombre && (
                                   <span style={{color:'#C9CDD4'}}>—</span>
                                 )}
-                                {/* Reconteo pendiente (no en un inventario anulado: es solo consulta) */}
+                                {/* El reconteo se ingresa solo en la pestaña Reconteo (una cantidad por línea) */}
                                 {d.requiere_reconteo && !d.reconteo_completado && inv.estado!=='ANULADO' && (
-                                  <div style={{marginTop:4}}>
-                                    <input type="number" min={0} max={99999}
-                                      placeholder="Reconteo"
-                                      value={d.reconteo_cantidad??''}
-                                      onChange={e=>{const v=Math.max(0,parseInt(e.target.value)||0);setDetalles(prev=>prev.map(x=>x.id===d.id?{...x,reconteo_cantidad:v}:x))}}
-                                      onBlur={()=>d.reconteo_cantidad!==undefined&&guardarReconteo(d)}
-                                      style={{width:68,padding:'3px 6px',border:'1.5px solid #B25E09',borderRadius:6,textAlign:'center',fontSize:12,fontWeight:600}}/>
-                                  </div>
+                                  <div style={{marginTop:4,fontSize:10,color:'#B25E09',fontWeight:600,cursor:'pointer'}} onClick={()=>setVistaTab('reconteo')}>🔁 En reconteo</div>
                                 )}
                                 {d.reconteo_completado && (
-                                  <div style={{marginTop:2,fontSize:10,color:'#1E7A44',fontWeight:600}}>✓ Reconteado: {d.reconteo_cantidad}</div>
-                                )}
-                                {d.requiere_reconteo&&!d.reconteo_completado&&d.reconteo_cantidad!==undefined&&inv.estado!=='ANULADO'&&(
-                                  <button onClick={()=>guardarReconteo(d)}
-                                    style={{marginTop:4,padding:'3px 8px',background:'#1E7A4415',border:'1px solid #1E7A4450',borderRadius:6,cursor:'pointer',fontSize:10,color:'#1E7A44',fontWeight:700,display:'block',width:'100%'}}>
-                                    Guardar reconteo
-                                  </button>
+                                  <div style={{marginTop:2,fontSize:10,color:'#1E7A44',fontWeight:600}}>✓ Recontado: {d.reconteo_cantidad}{d.reconteo_by?` · ${d.reconteo_by}`:''}</div>
                                 )}
                               </td>
 
@@ -32910,13 +32761,14 @@ Stock fisico: ${d.stock_fisico} uds
         const hayCriticas   = criticas.length>0
         const reconteosPend = detalles.filter(d=>d.requiere_reconteo&&!d.reconteo_completado).length
         const esAdmin       = cu?.rol==='admin'
-        const puedesCerrar  = (!hayCriticas || authOk || esAdmin) && reconteosPend===0
+        const puedesCerrar  = (!hayCriticas || authOk) && reconteosPend===0
         return (
           <div>
             {inv.estado==='CONCILIACION'&&(
-              <InvResumenCategorias inv={inv} detalles={detalles} cu={cu} sucs={sucs} puedeOp={puedeOp}
+              <InvResumenCategorias inv={inv} detalles={detalles} setDetalles={setDetalles} cu={cu} sucs={sucs} puedeOp={puedeOp}
                 catSel={catConc} onCat={setCatConc} onToma={alGuardarToma}/>
             )}
+            <InvExcepciones inv={inv} detalles={detalles} cu={cu} esAdmin={esAdminLog(cu)} onToma={alGuardarToma}/>
             {/* Buscador y filtro de diferencias */}
             <div style={{display:'flex',gap:8,marginBottom:12,flexWrap:'wrap',alignItems:'center'}}>
               <input style={{...css.input,width:200,padding:'6px 10px',fontSize:12}}
@@ -33102,21 +32954,43 @@ Stock fisico: ${d.stock_fisico} uds
 
             {/* OK — sin críticas o autorizado */}
             {hayCriticas&&esAdmin&&!authOk&&(
-              <div style={{...css.card,background:'#175CD310',border:'1.5px solid #175CD330',padding:10,marginBottom:8}}>
-                <div style={{fontSize:12,color:'#175CD3',fontWeight:600}}>
-                  ℹ️ {criticas.length} variación(es) crítica(s) — autorizado automáticamente como Admin
+              <div style={{...css.card,background:'#175CD310',border:'1.5px solid #175CD330',padding:12,marginBottom:8}}>
+                <div style={{fontSize:13,color:'#175CD3',fontWeight:700,marginBottom:4}}>
+                  {criticas.length} variación(es) crítica(s) por autorizar
                 </div>
+                <div style={{fontSize:12,color:'#3C3C3E',marginBottom:8}}>
+                  Como administrador las autorizas con una acción explícita y un comentario, que queda en el documento.
+                  {reconteosPend>0&&` Primero hay que completar los ${reconteosPend} reconteos pendientes: una línea recontada puede dejar de ser crítica.`}
+                </div>
+                <textarea style={{...css.input,minHeight:54,fontSize:12,marginBottom:8}} value={authComentario}
+                  placeholder="Comentario de la autorización (obligatorio, mínimo 15 caracteres)"
+                  onChange={e=>setAuthComentario(e.target.value)}/>
+                <Bt v="pri" sm dis={authLoading||reconteosPend>0||authComentario.trim().length<15}
+                  onClick={async()=>{
+                    setAuthLoading(true)
+                    const ahora = new Date().toISOString()
+                    const { error } = await supabase.from('log_inv_cabeceras').update({
+                      autorizado_por: cu.nombre, autorizado_correo: cu.correo||null, autorizado_at: ahora }).eq('id',inv.id)
+                    if (error) { setAuthError(error.message); setAuthLoading(false); return }
+                    try { alGuardarToma(await guardarToma(inv.id, t=>{ t.autorizacion = { por:cu.nombre, at:ahora, comentario:authComentario.trim(), criticas:criticas.length } })) } catch { /* queda en autorizado_por */ }
+                    setInv(prev=>({...prev,autorizado_por:cu.nombre,autorizado_at:ahora}))
+                    setAuthOk(true); setAuthLoading(false)
+                  }}>
+                  {authLoading?'...':`Autorizar las ${criticas.length} variaciones críticas`}
+                </Bt>
+                {authError&&<div style={{fontSize:12,color:'#B42318',marginTop:6,fontWeight:600}}>❌ {authError}</div>}
               </div>
             )}
-            {((!hayCriticas)||authOk||esAdmin)&&(
-              <div style={{...css.card,background:'#1E7A4410',border:'1.5px solid #1E7A4430',padding:12,marginBottom:12}}>
-                <div style={{fontSize:13,fontWeight:700,color:'#1E7A44',marginBottom:4}}>
+            {((!hayCriticas)||authOk)&&(
+              <div style={{...css.card,background:reconteosPend>0?'#B25E0910':'#1E7A4410',border:`1.5px solid ${reconteosPend>0?'#B25E0930':'#1E7A4430'}`,padding:12,marginBottom:12}}>
+                <div style={{fontSize:13,fontWeight:700,color:reconteosPend>0?'#B25E09':'#1E7A44',marginBottom:4}}>
                   {!hayCriticas?'✅ Sin variaciones críticas':'✅ Variaciones críticas autorizadas'}
                 </div>
                 <div style={{fontSize:12,color:'#3C3C3E'}}>
-                  {!hayCriticas
-                    ?'El inventario puede cerrarse directamente.'
-                    :`Autorizado por ${cu.nombre}. El inventario puede cerrarse.`}
+                  {hayCriticas&&`Autorizado por ${inv.autorizado_por||cu.nombre}${leerToma(inv.toma).autorizacion?.comentario?`: "${leerToma(inv.toma).autorizacion.comentario}"`:''}. `}
+                  {reconteosPend>0
+                    ?`Quedan ${reconteosPend} reconteo(s) pendiente(s): el inventario todavía no se puede cerrar.`
+                    :'El inventario puede cerrarse.'}
                 </div>
               </div>
             )}
@@ -33126,7 +33000,9 @@ Stock fisico: ${d.stock_fisico} uds
               <>
                 {/* Acciones masivas reconteo */}
             {(() => {
-              const sinReconteo = detalles.filter(d=>d.stock_fisico!==null&&!d.reconteo_completado&&!d.requiere_reconteo)
+              // Solo lo que está fuera de tolerancia. Antes marcaba toda línea con
+              // cantidad, también las que cuadran (ensayo 15-12: 687 marcadas con 322 diferencias).
+              const sinReconteo = pendientesDeMarcar(detalles)
               const pendReconteo = detalles.filter(d=>d.requiere_reconteo&&!d.reconteo_completado)
               const conCantidad  = pendReconteo.filter(d=>d.reconteo_cantidad!==undefined)
               return (sinReconteo.length>0 || pendReconteo.length>0) ? (
@@ -33135,15 +33011,15 @@ Stock fisico: ${d.stock_fisico} uds
                   <div style={{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center'}}>
                     {sinReconteo.length>0&&(
                       <Bt v="amb" sm
-                        title="Marca todos los ítems con diferencia para reconteo de una vez"
+                        title="Marca para reconteo las líneas cuya diferencia supera la tolerancia de su clase"
                         onClick={()=>marcarTodosParaReconteo(sinReconteo)}>
-                        Marcar todos para reconteo ({sinReconteo.length})
+                        Marcar para reconteo las {sinReconteo.length} fuera de tolerancia
                       </Bt>
                     )}
                     {pendReconteo.length>0&&(
                       <Bt v="gry" sm
-                        title="Ir al tab Conteo para ingresar las cantidades de reconteo"
-                        onClick={()=>{setVistaTab('conteo');setFiltroConteo('reconteo')}}>
+                        title="Los reconteos se ingresan en la pestaña Reconteo"
+                        onClick={()=>setVistaTab('reconteo')}>
                         Ir a ingresar reconteos ({pendReconteo.length} pendientes)
                       </Bt>
                     )}
@@ -33474,7 +33350,7 @@ Stock fisico: ${d.stock_fisico} uds
       {inv.estado==='CERRADO'&&(
         <div>
         {detalles.length>0&&!inv.es_historico&&(
-          <InvResumenCategorias inv={inv} detalles={detalles} cu={cu} sucs={sucs} puedeOp={puedeOp}
+          <InvResumenCategorias inv={inv} detalles={detalles} setDetalles={setDetalles} cu={cu} sucs={sucs} puedeOp={puedeOp}
             catSel={null} onCat={null} onToma={alGuardarToma}/>
         )}
         <InvAjusteRespaldo inv={inv} detalles={detalles} cu={cu} onRefresh={onRefresh} onActualizado={setInv}/>
