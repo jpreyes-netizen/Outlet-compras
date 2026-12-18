@@ -7,19 +7,42 @@
 // cuándo los subió. El Excel que se importa como histórico se guarda solo
 // (tipo excel_importado). Borra quien lo subió o un admin.
 //
+// Cierre documental (18-12-2026): el tipo dice qué respalda el archivo
+// (hojas de conteo, reconteo, Excel de stock, checklist, informe de cierre,
+// comprobante BSALE) y "contenido" agrega lo demás que trae un mismo PDF.
+// Con eso el panel de arriba mide lo que pidió el Director de Operaciones
+// (invCierre.js). SQL: supabase/sql/2026-12-18_logistica_inv_cierre_documental.sql
+//
 // Tabla:  log_inv_documentos (FK a log_inv_cabeceras, ON DELETE CASCADE)
 // Bucket: log-documentos-wms, carpeta inventarios/<id del inventario>/
 // ══════════════════════════════════════════════════════════════════════
 
 import React, { useState, useEffect, useRef } from 'react'
 import { supabase } from '../supabase'
+import { InvCierrePanel } from './InvCierre.jsx'
+import { CONTENIDOS, CLAVES_CONTENIDO, contenidoDe } from './invCierre.js'
 
 const D = {
   navy:'#16213E', ink:'#1C1C1E', slate:'#6E6E73', line:'#DADADF', lineSoft:'#ECECEF',
   rojo:'#B42318', verde:'#1E7A44', azul:'#175CD3', bgHead:'#F4F4F6',
 }
 export const TIPOS_DOC = {
-  planilla:'Planilla', excel_importado:'Excel importado', foto:'Foto', acta:'Acta', otro:'Otro',
+  ...CONTENIDOS,
+  foto:'Foto', acta:'Acta', otro:'Otro',
+  planilla:'Planilla', excel_importado:'Excel importado',   // anteriores al 18-12-2026
+}
+/** Tipos que se ofrecen al subir (los anteriores se siguen mostrando). */
+const TIPOS_SUBIDA = [...CLAVES_CONTENIDO, 'foto', 'acta', 'otro']
+/** Qué muestra la columna "Contiene". */
+const etiquetaDoc = d => { const c = [...contenidoDe(d)]; return c.length ? c.map(k => CONTENIDOS[k]).join(' + ') : (TIPOS_DOC[d.tipo] || d.tipo) }
+
+/** Guarda lo que contiene un documento. El tipo queda como el primer contenido marcado. */
+export async function guardarContenido({ doc, contenido = [], sb = supabase }) {
+  const sel = CLAVES_CONTENIDO.filter(k => contenido.includes(k))
+  const tipo = sel.includes(doc.tipo) ? doc.tipo : sel.length ? sel[0] : (CONTENIDOS[doc.tipo] ? 'otro' : doc.tipo)
+  const { data, error } = await sb.from('log_inv_documentos').update({ tipo, contenido: sel }).eq('id', doc.id).select('*')
+  if (error) throw error
+  return data?.[0] || { ...doc, tipo, contenido: sel }
 }
 const MAX_MB_DOC = 20
 const EXT_OK = ['pdf','jpg','jpeg','png','webp','heic','xlsx','xls','csv','doc','docx']
@@ -82,21 +105,30 @@ const th = { textAlign:'left', fontSize:10.5, fontWeight:700, color:D.slate, pad
   background:D.bgHead, borderBottom:`1px solid ${D.line}`, whiteSpace:'nowrap' }
 const td = { fontSize:12, color:D.ink, padding:'6px 9px', borderBottom:`1px solid ${D.lineSoft}`, verticalAlign:'top' }
 
-export default function InvDocumentos({ inv, cu }) {
+export default function InvDocumentos({ inv, cu, detalles = [] }) {
   const [docs, setDocs]       = useState(null)      // null = cargando
   const [tipo, setTipo]       = useState('auto')
   const [nota, setNota]       = useState('')
   const [aviso, setAviso]     = useState(null)      // {t:'ok'|'error'|'info', m}
   const [subiendo, setSubiendo] = useState(false)
+  const [editando, setEditando] = useState(null)   // { id, sel: [] }
   const inputRef = useRef(null)
   const esAdmin = cu?.rol === 'admin' && !cu?._simulado
+  const puedeEditar = d => esAdmin || (cu?.id && cu.id === d.subido_por)
 
   async function cargar() {
-    const { data, error } = await supabase.from('log_inv_documentos')
-      .select('id,tipo,nombre,path,url,peso_bytes,nota,subido_por,subido_nombre,subido_at')
+    const cols = 'id,tipo,nombre,path,url,peso_bytes,nota,subido_por,subido_nombre,subido_at'
+    let { data, error } = await supabase.from('log_inv_documentos').select(cols + ',contenido')
       .eq('inventario_id', inv.id).order('subido_at', { ascending:true })
+    if (error) ({ data, error } = await supabase.from('log_inv_documentos').select(cols)   // sin la columna nueva
+      .eq('inventario_id', inv.id).order('subido_at', { ascending:true }))
     if (error) { setAviso({ t:'error', m:error.message }); setDocs([]); return }
     setDocs(data || [])
+  }
+
+  async function guardarEdicion(d) {
+    try { await guardarContenido({ doc:d, contenido:editando.sel }); setEditando(null); setAviso({ t:'ok', m:'Contenido actualizado.' }); cargar() }
+    catch (e) { setAviso({ t:'error', m:`No se pudo guardar: ${e.message || e}` }) }
   }
   useEffect(() => { if (inv?.id) cargar() }, [inv?.id])
 
@@ -126,6 +158,7 @@ export default function InvDocumentos({ inv, cu }) {
 
   return (
     <div style={{ border:`1px solid ${D.line}`, borderRadius:3, background:'#fff', padding:'12px 14px', marginBottom:12 }}>
+      <InvCierrePanel inv={inv} detalles={detalles} docs={docs || []}/>
       <div style={{ display:'flex', alignItems:'baseline', gap:10, flexWrap:'wrap', marginBottom:8 }}>
         <span style={{ fontSize:13, fontWeight:700, color:D.ink }}>Documentos del inventario</span>
         {docs && <span style={{ fontSize:11.5, color:D.slate }}>{docs.length} archivo{docs.length === 1 ? '' : 's'}</span>}
@@ -136,9 +169,9 @@ export default function InvDocumentos({ inv, cu }) {
 
       {cu?.id && (
         <div style={{ display:'flex', gap:8, flexWrap:'wrap', alignItems:'center', marginBottom:8 }}>
-          <select value={tipo} onChange={e => setTipo(e.target.value)} style={inp(170)} disabled={subiendo}>
-            <option value="auto">Tipo según el archivo</option>
-            {Object.entries(TIPOS_DOC).filter(([k]) => k !== 'excel_importado').map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+          <select value={tipo} onChange={e => setTipo(e.target.value)} style={inp(250)} disabled={subiendo} title="Qué contiene el archivo: así cuenta en el cierre documental">
+            <option value="auto">¿Qué contiene el archivo?</option>
+            {TIPOS_SUBIDA.map(k => <option key={k} value={k}>{TIPOS_DOC[k]}</option>)}
           </select>
           <input style={inp(240)} placeholder="Nota (opcional), por ejemplo: planilla pareja 2" value={nota}
             onChange={e => setNota(e.target.value)} disabled={subiendo}/>
@@ -166,13 +199,37 @@ export default function InvDocumentos({ inv, cu }) {
         <div style={{ overflowX:'auto' }}>
           <table style={{ width:'100%', borderCollapse:'collapse' }}>
             <thead><tr>
-              <th style={th}>Tipo</th><th style={th}>Archivo</th><th style={th}>Nota</th>
+              <th style={th}>Contiene</th><th style={th}>Archivo</th><th style={th}>Nota</th>
               <th style={th}>Subido por</th><th style={th}>Fecha</th><th style={th}/>
             </tr></thead>
             <tbody>
               {docs.map(d => (
                 <tr key={d.id}>
-                  <td style={{ ...td, color:D.slate, whiteSpace:'nowrap' }}>{TIPOS_DOC[d.tipo] || d.tipo}</td>
+                  <td style={{ ...td, color:D.slate, minWidth:160 }}>
+                    {editando?.id === d.id ? (
+                      <div>
+                        {CLAVES_CONTENIDO.map(k => (
+                          <label key={k} style={{ display:'flex', alignItems:'center', gap:6, fontSize:11.5, color:D.ink, padding:'1px 0', cursor:'pointer' }}>
+                            <input type="checkbox" checked={editando.sel.includes(k)}
+                              onChange={e => setEditando(x => ({ ...x, sel: e.target.checked ? [...x.sel, k] : x.sel.filter(y => y !== k) }))}/>
+                            {CONTENIDOS[k]}
+                          </label>
+                        ))}
+                        <div style={{ display:'flex', gap:6, marginTop:4 }}>
+                          <button type="button" onClick={() => guardarEdicion(d)} style={{ ...btn('solid'), padding:'3px 9px' }}>Guardar</button>
+                          <button type="button" onClick={() => setEditando(null)} style={{ ...btn('ghost'), padding:'3px 9px' }}>Cancelar</button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        {etiquetaDoc(d)}
+                        {puedeEditar(d) && (
+                          <button type="button" onClick={() => setEditando({ id:d.id, sel:[...contenidoDe(d)] })} title="Marca todo lo que trae este archivo"
+                            style={{ ...btn('ghost'), padding:'0 4px', marginLeft:4, fontSize:10.5, color:D.azul }}>Contiene</button>
+                        )}
+                      </>
+                    )}
+                  </td>
                   <td style={td}>
                     <a href={d.url} target="_blank" rel="noreferrer" style={{ color:D.azul, fontWeight:600, textDecoration:'none' }}>{d.nombre}</a>
                     <span style={{ color:D.slate, fontSize:11, marginLeft:6 }}>{fmtPeso(d.peso_bytes)}</span>

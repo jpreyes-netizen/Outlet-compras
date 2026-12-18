@@ -23,6 +23,7 @@ import { traerTodas } from '../paginar'
 import { LOGO_B64 } from './logo_b64.js'
 import { enLotes } from './invTomaNativa.js'
 import { sincronizarStockBsale, leerFotoBsale } from './invFotoBsale.js'
+import { subirDocumento } from './InvDocumentos.jsx'
 import {
   FORMA_AB, FORMA_FINAL, leerToma, armarPlanillas, avancePlanillas, formaSugerida, ordenarPlanillas,
   categoriaDe, resumenFoto, cuadraFoto, resumenCategorias, lineasReconteo, ajusteBsale,
@@ -924,7 +925,7 @@ export function InvFotoControl({ inv, cu, detalles = [], esAdmin = false, onToma
       const raw = XLSX.utils.sheet_to_json(wb.Sheets[hoja], { header: 1, defval: null })
       const rep = leerReporteStockBsale(raw, codigoSucursal, inv.sucursal_codigo)
       if (rep.error) throw new Error(rep.error)
-      setArch({ nombre: file.name, ...rep }); setMsg('')
+      setArch({ nombre: file.name, file, ...rep }); setMsg('')
     } catch (e) { setArch(null); setMsg('❌ ' + e.message) }
     finally { setOcupado(false); if (archRef.current) archRef.current.value = '' }
   }
@@ -957,7 +958,11 @@ export function InvFotoControl({ inv, cu, detalles = [], esAdmin = false, onToma
           lineas: difsArchivo.map(d => ({ ...d, motivo: just[d.sku].trim() })) } } : {}),
       }
       onToma(await guardarToma(inv.id, t => { t.control = control }))
-      setMsg(conDiferencias ? `⚠️ Foto registrada con ${difsArchivo.length} diferencia(s) explicada(s), validada por ${cu.nombre}.` : '✅ Foto validada contra el reporte de BSALE, línea por línea.')
+      // El reporte usado queda como respaldo del inventario (cierre documental): nadie tiene que volver a subirlo
+      let guardado = false
+      if (arch?.file) { try { await subirDocumento({ inv, cu, file: arch.file, tipo: 'reporte_stock', nota: 'Guardado al validar la foto con BSALE' }); guardado = true } catch { /* no frena la validación */ } }
+      setMsg((conDiferencias ? `⚠️ Foto registrada con ${difsArchivo.length} diferencia(s) explicada(s), validada por ${cu.nombre}.` : '✅ Foto validada contra el reporte de BSALE, línea por línea.')
+        + (guardado ? ' El reporte quedó en Documentos del inventario.' : ''))
     } catch (e) { setMsg('❌ ' + e.message) }
     finally { setOcupado(false) }
   }
