@@ -5,7 +5,8 @@
 // Planillas firmadas, fotos, actas y cualquier respaldo del conteo que antes
 // iba a una carpeta de Drive. Se suben varios a la vez; quedan con quién y
 // cuándo los subió. El Excel que se importa como histórico se guarda solo
-// (tipo excel_importado). Borra quien lo subió o un admin.
+// (tipo excel_importado). Borra quien lo subió o un admin; en un inventario
+// cerrado, solo el Director de Operaciones.
 //
 // Tabla:  log_inv_documentos (FK a log_inv_cabeceras, ON DELETE CASCADE)
 // Bucket: log-documentos-wms, carpeta inventarios/<id del inventario>/
@@ -13,6 +14,7 @@
 
 import React, { useState, useEffect, useRef } from 'react'
 import { supabase } from '../supabase'
+import { useDirectorInv, puedeSobreCerrado, esCerradoInv } from './InvAnular.jsx'
 
 const D = {
   navy:'#16213E', ink:'#1C1C1E', slate:'#6E6E73', line:'#DADADF', lineSoft:'#ECECEF',
@@ -90,6 +92,9 @@ export default function InvDocumentos({ inv, cu }) {
   const [subiendo, setSubiendo] = useState(false)
   const inputRef = useRef(null)
   const esAdmin = cu?.rol === 'admin' && !cu?._simulado
+  // Cerrado, nada se borra: solo el Director de Operaciones (JP, 15-12-2026). Subir respaldos sigue abierto.
+  const dirId = useDirectorInv()
+  const puedeBorrar = d => esCerradoInv(inv) ? puedeSobreCerrado(cu, dirId) : (esAdmin || (cu?.id && cu.id === d.subido_por))
 
   async function cargar() {
     const { data, error } = await supabase.from('log_inv_documentos')
@@ -119,6 +124,7 @@ export default function InvDocumentos({ inv, cu }) {
   }
 
   async function borrar(doc) {
+    if (!puedeBorrar(doc)) { setAviso({ t:'error', m:'En un inventario cerrado solo el Director de Operaciones elimina documentos.' }); return }
     if (!window.confirm(`¿Eliminar "${doc.nombre}" de los documentos del inventario?`)) return
     try { await eliminarDocumento({ doc }); setAviso({ t:'ok', m:'Documento eliminado.' }); cargar() }
     catch (e) { setAviso({ t:'error', m:e.message || String(e) }) }
@@ -181,7 +187,7 @@ export default function InvDocumentos({ inv, cu }) {
                   <td style={{ ...td, whiteSpace:'nowrap' }}>{d.subido_nombre || '—'}</td>
                   <td style={{ ...td, color:D.slate, whiteSpace:'nowrap', fontVariantNumeric:'tabular-nums' }}>{fmtFH(d.subido_at)}</td>
                   <td style={{ ...td, textAlign:'right' }}>
-                    {(esAdmin || (cu?.id && cu.id === d.subido_por)) && (
+                    {puedeBorrar(d) && (
                       <button type="button" onClick={() => borrar(d)} style={{ ...btn('ghost'), padding:'2px 6px', color:D.rojo }}>Eliminar</button>
                     )}
                   </td>
