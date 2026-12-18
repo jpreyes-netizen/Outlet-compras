@@ -449,6 +449,18 @@ export function resumenExcepciones(lineas = [], toma = null) {
   }
 }
 
+/**
+ * Líneas que no pueden cerrar: sin cantidad final y sin excepción registrada.
+ * Solo en documentos con planillas (columna toma con datos); los documentos
+ * antiguos se cierran como antes. Una línea así quedaba fuera del ajuste sin
+ * aviso (INV-2026-LG-006, 16-12-2026: 12 líneas).
+ */
+export function lineasSinFinal(lineas = [], inv = null) {
+  if (!inv?.toma) return []
+  const t = leerToma(inv.toma)
+  return (lineas || []).filter(d => d && num(d.stock_fisico) === null && !t.excepciones[d.id])
+}
+
 /** Unidades y valor que quedan como faltante al confirmar líneas en 0 (se muestra antes de confirmar). */
 export const faltanteAlConfirmar = (lineas = []) => ({
   lineas: lineas.length,

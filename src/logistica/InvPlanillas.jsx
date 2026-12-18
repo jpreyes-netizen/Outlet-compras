@@ -27,7 +27,7 @@ import {
   FORMA_AB, FORMA_FINAL, leerToma, armarPlanillas, avancePlanillas, formaSugerida, ordenarPlanillas,
   categoriaDe, resumenFoto, cuadraFoto, resumenCategorias, lineasReconteo, ajusteBsale,
   leerReporteStockBsale, compararFotoConReporte, costoDe, fueraDeTolerancia,
-  CAUSAS_EXCEPCION, resumenExcepciones, faltanteAlConfirmar,
+  CAUSAS_EXCEPCION, resumenExcepciones, faltanteAlConfirmar, lineasSinFinal,
 } from './invPlanillas.js'
 import { armarPlanillaPdf, nombrePlanillaPdf } from './invPlanillaPdf.js'
 
@@ -1319,8 +1319,13 @@ export function InvReconteo({ inv, detalles = [], setDetalles, cu, sucs = [], pu
   const [ocupado, setOcupado] = useState(false)
   const [verHechas, setVerHechas] = useState(false)
   const refs = useRef({})
-  const pend = planillas.map(p => ({ cat: p.cat, lineas: p.lineas.filter(d => d.requiere_reconteo && !d.reconteo_completado) })).filter(p => p.lineas.length)
-  const hechas = planillas.flatMap(p => p.lineas.filter(d => d.reconteo_completado).map(d => ({ ...d, cat: p.cat })))
+  // Pendiente: marcada y no recontada. En conciliación, además, toda línea sin cantidad
+  // final ni excepción (por ejemplo, una "recontada" que quedó vacía): no puede cerrar.
+  const enConciliacion = inv?.estado === 'CONCILIACION' || inv?.estado === 'EN_AUDITORIA'
+  const sinFinalIds = new Set(enConciliacion ? lineasSinFinal(planillas.flatMap(p => p.lineas), inv).map(d => d.id) : [])
+  const esPend = d => (d.requiere_reconteo && !d.reconteo_completado) || sinFinalIds.has(d.id)
+  const pend = planillas.map(p => ({ cat: p.cat, lineas: p.lineas.filter(esPend) })).filter(p => p.lineas.length)
+  const hechas = planillas.flatMap(p => p.lineas.filter(d => d.reconteo_completado && !esPend(d)).map(d => ({ ...d, cat: p.cat })))
   const nPend = pend.reduce((s, p) => s + p.lineas.length, 0)
   const orden = pend.flatMap(p => p.lineas)
   const sucNombre = sucs.find(s => s.codigo === inv.sucursal_codigo)?.nombre || inv.sucursal_codigo

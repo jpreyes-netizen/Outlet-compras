@@ -125,7 +125,7 @@ import { siguienteFolioInv, clasesABCBodega, metodoConteo, parseChecklistDef, ch
 import { verificarBloqueoMovimiento } from './invBloqueo.js'
 import InvDigitacion, { InvImprimirPlanillas, InvFotoControl, InvResumenCategorias, InvReconteo, InvExcepciones, guardarToma, completarCostos } from './InvPlanillas.jsx'
 import { leerToma, resolverDocumento, categoriaDe, lineasDesdeFoto, FORMA_AB, FORMA_FINAL, filaEncabezados, leerReporteStockBsale,
-  pendientesDeMarcar, seInventaria, CATEGORIAS_EXCLUIDAS, resumenExcepciones } from './invPlanillas.js'
+  pendientesDeMarcar, seInventaria, CATEGORIAS_EXCLUIDAS, resumenExcepciones, lineasSinFinal } from './invPlanillas.js'
 import { traerTodas } from '../paginar'
 import VincularOCPanel from './VincularRecepcionOC.jsx'
 // ── Librerías pesadas — lazy load bajo demanda ────────────────────────────
@@ -31240,6 +31240,18 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh}) {
         setMsg(`⚠️ Hay ${exc.productos} producto(s) no inventariado(s) por excepción. Un administrador debe validarlas con comentario antes de cerrar (bloque "Excepciones" en Conciliación).`); return
       }
     }
+    // Cierre (18-12-2026): toda línea queda con cantidad final o como excepción.
+    // Se revisa con lo guardado en la base, no con esta pantalla.
+    if (nuevoEstado === 'CERRADO' && inv.toma) {
+      let frescos
+      try { frescos = await leerDetallesInv(inv.id) } catch (e) { setMsg(`❌ No se pudieron leer los conteos guardados: ${e.message}`); return }
+      setDetalles(frescos)
+      const sinFinal = lineasSinFinal(frescos, inv)
+      if (sinFinal.length) {
+        setMsg(`⚠️ No se puede cerrar: ${sinFinal.length} línea(s) sin cantidad final (${sinFinal.slice(0,3).map(d=>d.sku).join(', ')}${sinFinal.length>3?'…':''}). Ingresa su cantidad en la pestaña Reconteo o regístralas como excepción.`)
+        return
+      }
+    }
     // General: la foto se cuadra con BSALE antes de contar (R4). Solo aplica si
     // el documento tiene planillas habilitadas (columna toma).
     if (nuevoEstado === 'EN_CONTEO' && inv.tipo_inventario === 'GENERAL' && Object.prototype.hasOwnProperty.call(inv,'toma')) {
@@ -31558,59 +31570,10 @@ Stock fisico: ${d.stock_fisico} uds
     ))
   }
 
-  // Guardar todos los reconteos pendientes de una vez (bulk)
-  const guardarTodosReconteos = async () => {
-    const pendientes = detalles.filter(d=>d.requiere_reconteo&&!d.reconteo_completado&&d.reconteo_cantidad!==undefined)
-    if(!pendientes.length){setMsg('⚠️ Sin reconteos con cantidad ingresada');return}
-    setGuardando(true);setMsg('Guardando reconteos...')
-    try{
-      const ts = new Date().toISOString()
-      await Promise.all(pendientes.map(d=>
-        supabase.from('log_inv_detalles').update({
-          contador2_cantidad:  d.reconteo_cantidad,
-          contador2_nombre:    cu.nombre,
-          contador2_at:        ts,
-          requiere_reconteo:   false,
-          reconteo_completado: true,
-          stock_fisico:        d.reconteo_cantidad,
-          fecha_ultimo_conteo: ts,
-        }).eq('id',d.id)
-      ))
-      setDetalles(prev=>prev.map(d=>
-        pendientes.find(x=>x.id===d.id)
-          ? {...d,contador2_cantidad:d.reconteo_cantidad,reconteo_completado:true,requiere_reconteo:false,stock_fisico:d.reconteo_cantidad}
-          : d
-      ))
-      setMsg(`✅ ${pendientes.length} reconteos guardados`)
-    }catch(e){setMsg(`❌ ${e.message}`)}
-    finally{setGuardando(false)}
-  }
-
-  // Guardar reconteo de un item
-  const guardarReconteo = async (det) => {
-    // Reconteo = valor consensuado por AMBOS equipos juntos
-    // Regla: si hay discrepancia en el reconteo el jefe debe estar presentes
-    // El valor se guarda en ambos contadores para trazabilidad completa
-    const val = det.reconteo_cantidad
-    const ts  = new Date().toISOString()
-    await supabase.from('log_inv_detalles').update({
-      stock_fisico:         val,    // valor oficial definitivo — ÚNICO campo que se actualiza
-      // PRESERVAR contador1/2 originales para auditoría y KPIs de rendimiento
-      // (Gemini #1: sobrescribir borra evidencia del doble ciego)
-      reconteo_cantidad:    val,    // consenso del reconteo guardado aquí
-      contador1_at:         ts,
-      contador2_at:         ts,
-      reconteo_by:          cu.nombre,
-      reconteo_at:          ts,
-      requiere_reconteo:    false,
-      reconteo_completado:  true,
-      fecha_ultimo_conteo:  ts,
-    }).eq('id', det.id)
-    setDetalles(prev => prev.map(d => d.id===det.id
-      ? {...d, stock_fisico:val, contador1_cantidad:val, contador2_cantidad:val,
-               reconteo_completado:true, requiere_reconteo:false, reconteo_by:cu.nombre}
-      : d))
-  }
+  // (18-12-2026) Se quitaron "Guardar reconteos" (masivo) y el guardado de reconteo
+  // antiguo: guardaban como recontada una línea sin cantidad y la dejaban sin cantidad
+  // final. El cierre la sacaba del ajuste sin aviso (INV-2026-LG-006 perdió 12 líneas e
+  // INV-2026-CD-MP-020 una). El reconteo se ingresa solo en la pestaña Reconteo.
 
   // Sincronizar cola pendiente → Supabase
   const sincronizarCola = async () => {
@@ -31811,7 +31774,7 @@ Stock fisico: ${d.stock_fisico} uds
           {[
             {k:'checklist',    l:'📋 Checklist'},
             {k:'conteo',       l:'🔢 Conteo'},
-            {k:'reconteo',     l:'🔁 Reconteo', badge: detalles.filter(d=>d.requiere_reconteo&&!d.reconteo_completado).length||null},
+            {k:'reconteo',     l:'🔁 Reconteo', badge: (detalles.filter(d=>d.requiere_reconteo&&!d.reconteo_completado).length + ((inv.estado==='CONCILIACION'||inv.estado==='EN_AUDITORIA') ? lineasSinFinal(detalles, inv).filter(d=>!(d.requiere_reconteo&&!d.reconteo_completado)).length : 0))||null},
             // Conciliación solo visible mientras NO está cerrado — en CERRADO la info está en el panel de cierre
             // (ni anulado: ahí no se concilia)
             ...(inv.estado!=='CERRADO'&&inv.estado!=='ANULADO' ? [{k:'conciliacion', l:'🔍 Conciliación'}] : []),
@@ -32760,8 +32723,9 @@ Stock fisico: ${d.stock_fisico} uds
         const criticas   = contados.filter(d => esCriticaABC(d))
         const hayCriticas   = criticas.length>0
         const reconteosPend = detalles.filter(d=>d.requiere_reconteo&&!d.reconteo_completado).length
+        const sinFinal      = lineasSinFinal(detalles, inv)
         const esAdmin       = cu?.rol==='admin'
-        const puedesCerrar  = (!hayCriticas || authOk) && reconteosPend===0
+        const puedesCerrar  = (!hayCriticas || authOk) && reconteosPend===0 && sinFinal.length===0
         return (
           <div>
             {inv.estado==='CONCILIACION'&&(
@@ -32990,6 +32954,8 @@ Stock fisico: ${d.stock_fisico} uds
                   {hayCriticas&&`Autorizado por ${inv.autorizado_por||cu.nombre}${leerToma(inv.toma).autorizacion?.comentario?`: "${leerToma(inv.toma).autorizacion.comentario}"`:''}. `}
                   {reconteosPend>0
                     ?`Quedan ${reconteosPend} reconteo(s) pendiente(s): el inventario todavía no se puede cerrar.`
+                    :sinFinal.length>0
+                    ?`Hay ${sinFinal.length} línea(s) sin cantidad final: el inventario todavía no se puede cerrar.`
                     :'El inventario puede cerrarse.'}
                 </div>
               </div>
@@ -33004,7 +32970,6 @@ Stock fisico: ${d.stock_fisico} uds
               // cantidad, también las que cuadran (ensayo 15-12: 687 marcadas con 322 diferencias).
               const sinReconteo = pendientesDeMarcar(detalles)
               const pendReconteo = detalles.filter(d=>d.requiere_reconteo&&!d.reconteo_completado)
-              const conCantidad  = pendReconteo.filter(d=>d.reconteo_cantidad!==undefined)
               return (sinReconteo.length>0 || pendReconteo.length>0) ? (
                 <div style={{...css.card,padding:12,marginBottom:8,background:'#B25E0908',border:'1.5px solid #B25E0930'}}>
                   <div style={{fontSize:12,fontWeight:700,color:'#B25E09',marginBottom:8}}>🔁 Gestión de reconteos</div>
@@ -33023,16 +32988,9 @@ Stock fisico: ${d.stock_fisico} uds
                         Ir a ingresar reconteos ({pendReconteo.length} pendientes)
                       </Bt>
                     )}
-                    {conCantidad.length>0&&(
-                      <Bt v="suc" sm
-                        title="Guardar todos los reconteos ingresados de una vez"
-                        onClick={guardarTodosReconteos} dis={guardando}>
-                        {guardando?'Guardando...':`Guardar reconteos (${conCantidad.length})`}
-                      </Bt>
-                    )}
                   </div>
                   {pendReconteo.length>0&&<div style={{fontSize:10,color:'#767A83',marginTop:6}}>
-                    {'Flujo: 1. Marca los items | 2. Ve a Conteo e ingresa cantidades | 3. Vuelve aqui y guarda todos'}
+{'Las cantidades se ingresan en la pestaña Reconteo: cada una se guarda al escribirla y queda con quién recontó.'}
                   </div>}
                 </div>
               ) : null
@@ -33091,12 +33049,6 @@ Stock fisico: ${d.stock_fisico} uds
                                   {d.reconteo_completado
                                     ? <div style={{display:'flex',alignItems:'center',gap:4}}>
                                         <Bd c='#1E7A44'>Listo ✓</Bd>
-                                        {puedeOp&&<button
-                                          title="Editar este reconteo"
-                                          onClick={()=>setDetalles(prev=>prev.map(x=>x.id===d.id?{...x,reconteo_completado:false,requiere_reconteo:true}:x))}
-                                          style={{padding:'2px 6px',background:'#767A8315',border:'1px solid #E5E7EB',borderRadius:6,cursor:'pointer',fontSize:9,color:'#6E6E73'}}>
-                                          ✏️
-                                        </button>}
                                       </div>
                                     : d.requiere_reconteo
                                       ? <Bd c='#B25E09'>Pendiente</Bd>
@@ -33129,7 +33081,17 @@ Stock fisico: ${d.stock_fisico} uds
                   ⚠️ {reconteosPend} SKU(s) con reconteo pendiente. Completa los reconteos antes de cerrar.
                 </div>
                 <div style={{fontSize:11,color:'#767A83',marginTop:4}}>
-                  Ve al tab Conteo y filtra por "Reconteo" para ver los pendientes.
+                  Las cantidades se ingresan en la pestaña Reconteo.
+                </div>
+              </div>
+            )}
+            {sinFinal.length>0&&(
+              <div style={{...css.card,background:'#FCF3F1',border:'1.5px solid #B4231830',padding:10,marginBottom:8}}>
+                <div style={{fontSize:12,color:'#B42318',fontWeight:700}}>
+                  ⚠️ {sinFinal.length} línea(s) sin cantidad final: {sinFinal.slice(0,3).map(d=>d.sku).join(', ')}{sinFinal.length>3?'…':''}
+                </div>
+                <div style={{fontSize:11,color:'#767A83',marginTop:4}}>
+                  Ninguna línea queda fuera del ajuste sin decirlo: ingresa su cantidad en la pestaña Reconteo o regístrala como excepción (no inventariado).
                 </div>
               </div>
             )}
@@ -33140,6 +33102,7 @@ Stock fisico: ${d.stock_fisico} uds
                 dis={guardando||bloqueado||!puedesCerrar}>
                 {guardando?'Cerrando...':
                  reconteosPend>0?`🔒 ${reconteosPend} reconteo(s) pendiente(s)`:
+                 sinFinal.length>0?`🔒 ${sinFinal.length} línea(s) sin cantidad final`:
                  !puedesCerrar?`🔒 Autoriza las ${criticas.length} variaciones criticas para cerrar`:
                  '✅ Cerrar inventario'}
               </Bt>
