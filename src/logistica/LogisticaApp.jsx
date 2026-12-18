@@ -121,6 +121,7 @@ import { enLotes, aplicarFotoEnVivo } from './invTomaNativa.js'
 import { sincronizarStockBsale, leerFotoBsale } from './invFotoBsale.js'
 import InvAnular, { anularInventario, restaurarInventario, esAdminLog, tieneRespaldoBsale } from './InvAnular.jsx'
 import InvDocumentos, { subirDocumento } from './InvDocumentos.jsx'
+import { useCierreDocumental, InvCierreResumen } from './InvCierre.jsx'
 import { siguienteFolioInv, clasesABCBodega, metodoConteo, parseChecklistDef, checklistDelInventario, checklistAplicable, conDefinicion, CLAVE_CHECKLIST_PRE, CD_CODIGO, origenSolicitud, destinoSolicitud, categoriasDeItems } from './invTomaNativa.js'
 import { verificarBloqueoMovimiento } from './invBloqueo.js'
 import InvDigitacion, { InvImprimirPlanillas, InvFotoControl, InvResumenCategorias, InvReconteo, InvExcepciones, guardarToma, completarCostos } from './InvPlanillas.jsx'
@@ -28602,6 +28603,8 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
     return null
   }
   const atencion = inventarios.filter(i=>atencionDe(i))
+  // Cierre documental de los inventarios cerrados (instrucción del Director de Operaciones, 17-12-2026)
+  const cierreDoc = useCierreDocumental(inventarios)
 
   // ── Filtros ──
   // Los anulados no se listan salvo que se pidan con el filtro de estado ANULADO
@@ -28779,7 +28782,15 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
             value={difNeta===null?'—':ivFmtCLP(difNeta)}
             c={difNeta===null?IV.slate:difNeta<0?IV.rojo:difNeta>0?IV.ambar:IV.ink}
             sub="valorizada, inv. cerrados"/>
+          {!cierreDoc.cargando && cierreDoc.evals.length>0 && (
+            <IvKpi label="Cierre documental"
+              value={cierreDoc.resumen.total.pctCumplimiento===null?'—':`${cierreDoc.resumen.total.pctCumplimiento}%`}
+              c={cierreDoc.resumen.total.pctCumplimiento===null?IV.slate:cierreDoc.resumen.total.pctCumplimiento>=100?IV.verde:cierreDoc.resumen.total.pctCumplimiento>=80?IV.ambar:IV.rojo}
+              sub={`${cierreDoc.resumen.total.A_TIEMPO} de ${cierreDoc.resumen.total.exigibles} a tiempo · respaldos e informe`}/>
+          )}
         </div>
+
+        <InvCierreResumen datos={cierreDoc} onAbrir={id=>{ const i=inventarios.find(x=>x.id===id); if(i){ setSelInv(i); setVista('detalle') } }}/>
 
         {/* Excepciones */}
         {atencion.length>0 && (
@@ -33317,7 +33328,7 @@ Stock fisico: ${d.stock_fisico} uds
             catSel={null} onCat={null} onToma={alGuardarToma}/>
         )}
         <InvAjusteRespaldo inv={inv} detalles={detalles} cu={cu} onRefresh={onRefresh} onActualizado={setInv}/>
-        <InvDocumentos inv={inv} cu={cu}/>
+        <InvDocumentos inv={inv} cu={cu} detalles={detalles}/>
         <div style={{...css.card,background:'#1E7A4415',border:'1.5px solid #1E7A4440',textAlign:'center',padding:24,marginBottom:12}}>
           <div style={{fontSize:36}}>🔒</div>
           <div style={{...css.t2,color:'#1E7A44',marginTop:8}}>Inventario cerrado</div>
