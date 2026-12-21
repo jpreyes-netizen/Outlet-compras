@@ -112,29 +112,37 @@ function necesita(hoja, sub) {
 }
 const VACIO = { salud: {}, cfg: CONFIG_DEFECTO }
 
-export function InventarioApp({ cu, setAppActual }) {
+/* Modo espejo (21-12-2026): otra app (Comercial) muestra estas mismas pantallas, con los mismos datos.
+   · embebido: sin cabecera propia de aplicación; el menú queda como barra interna.
+   · scopeFijo: sucursal que ve el usuario (null = toda la red). Lo decide la app anfitriona según su perfil.
+   · rentabilidad: además del rol que exige el módulo, la app anfitriona puede restringirlo (sólo su director).
+   · marca: nombre que muestra la barra interna. */
+export function InventarioApp({ cu, setAppActual, embebido = false, scopeFijo, rentabilidad = true, marca = 'Inventario' }) {
   const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' ? window.innerWidth < 900 : false)
-  const verRent = puedeVerRent(cu)
-  const [hoja, setHoja] = useState(() => { try { const h = localStorage.getItem('inv_hoja'); return HOJAS.has(h) && (h !== 'rent' || puedeVerRent(cu)) ? h : 'resumen' } catch { return 'resumen' } })
-  const [subs, setSubs] = useState(() => { try { return JSON.parse(localStorage.getItem('inv_subs') || '{}') || {} } catch { return {} } })
+  const verRent = puedeVerRent(cu) && rentabilidad
+  const K = embebido ? 'inv_emb_' : 'inv_'   // el espejo recuerda su propia pantalla, sin pisar la de Inventario
+  const hojaOk = h => HOJAS.has(h) && (h !== 'rent' || verRent) && !(embebido && scopeFijo && (h === 'sistema' || h === 'comprar'))
+  const [hoja, setHoja] = useState(() => { try { const h = localStorage.getItem(K + 'hoja'); return hojaOk(h) ? h : 'resumen' } catch { return 'resumen' } })
+  const [subs, setSubs] = useState(() => { try { return JSON.parse(localStorage.getItem(K + 'subs') || '{}') || {} } catch { return {} } })
   const [consulta, setConsulta] = useState(null)        // { dataset, filtros, titulo, origen:{hoja, sub} }
   const [skuAbierto, setSkuAbierto] = useState(null)
   const [rentVersion, setRentVersion] = useState(0)     // sube cuando se gestiona una alerta de rentabilidad desde la ficha
-  const [scope, setScope] = useState(null)
+  const [scopeRol, setScope] = useState(null)
   const [rolApp, setRolApp] = useState(null)
+  const scope = embebido && scopeFijo !== undefined ? (scopeFijo || null) : scopeRol
   const [datos, setDatos] = useState({})
   const [err, setErr] = useState('')
   const pedidos = useRef(new Set())
   const d = k => datos[k] ?? VACIO[k] ?? []
 
   const sub = subs[hoja] ?? SUB_DEFECTO[hoja]
-  const puedeComprar = !ROLES_SIN_COMPRA.includes(rolApp || '')
+  const puedeComprar = !ROLES_SIN_COMPRA.includes(rolApp || '') && !(embebido && scope)   // una jefatura de tienda no decide compras
 
   useEffect(() => {
     const r = () => setIsMobile(window.innerWidth < 900)
     window.addEventListener('resize', r); return () => window.removeEventListener('resize', r)
   }, [])
-  useEffect(() => { try { localStorage.setItem('inv_hoja', hoja); localStorage.setItem('inv_subs', JSON.stringify(subs)) } catch { /* sin storage */ } }, [hoja, subs])
+  useEffect(() => { try { localStorage.setItem(K + 'hoja', hoja); localStorage.setItem(K + 'subs', JSON.stringify(subs)) } catch { /* sin storage */ } }, [hoja, subs, K])
 
   /* Rol y alcance (inventario → finanzas → compras) */
   useEffect(() => {
@@ -180,7 +188,9 @@ export function InventarioApp({ cu, setAppActual }) {
   const recargarAlertas = () => cargar(['base', 'capital'], true)
   const recargarConfig = () => cargar(['cfg', 'base', 'capital', 'capRes', 'posiciones', 'pareto'], true)
 
-  const menu = menuVisible(MENU.map(m => ({ ...m, grupos: m.grupos.map(g => ({ ...g, items: g.items.map(i => i.compra ? { ...i, si: () => puedeComprar } : i) })) })),
+  const menu = menuVisible(MENU.filter(m => !(embebido && scope && m.k === 'config'))   // las reglas las administra Inventario, no la tienda
+                             .map(m => ({ ...m, grupos: m.grupos.map(g => ({ ...g, items: g.items.map(i =>
+                               i.compra ? { ...i, si: () => puedeComprar } : i.hoja === 'rent' ? { ...i, si: () => verRent } : i) })) })),
                            cu, () => true)
   const capital = d('capital'), cfg = d('cfg'), salud = d('salud')
   const capitalVisible = scope ? capital.filter(c => c.sucursal_id === scope) : capital
@@ -221,13 +231,18 @@ export function InventarioApp({ cu, setAppActual }) {
   )
   const propsMenu = {
     menu, hoja, sub, onIr: ir, usuario: cu, rolNombre: scope ? `Alcance: ${nombreSuc(scope)}` : (rolApp || 'Usuario'),
-    rolColor: NAVY, marca: 'Inventario', ayuda: AYUDA, badges: { 'capital|alertas': nAlertas }, contexto,
+    rolColor: NAVY, marca, embebido, ayuda: AYUDA, badges: { 'capital|alertas': nAlertas }, contexto,
     onApps: () => { try { localStorage.removeItem('outlet_app_actual') } catch { /* */ } setAppActual?.(null) }, onSalir: cerrarSesion,
   }
 
   return (
-    <div style={{ fontFamily: "-apple-system,BlinkMacSystemFont,'SF Pro Display',system-ui,sans-serif", background: FONDO, minHeight: '100vh', fontSize: 14 }}>
-      <style>{`
+    <div className={embebido ? 'inv-emb' : undefined} style={{ fontFamily: "-apple-system,BlinkMacSystemFont,'SF Pro Display',system-ui,sans-serif", background: FONDO, minHeight: embebido ? 0 : '100vh', fontSize: 14, borderRadius: embebido ? 10 : 0, border: embebido ? `1px solid ${BORDE}` : 'none' }}>
+      <style>{embebido ? `
+        :where(.inv-emb) *{box-sizing:border-box;margin:0;padding:0}
+        .inv-emb input:focus,.inv-emb select:focus,.inv-emb textarea:focus{border-color:${NAVY}!important;box-shadow:0 0 0 3px rgba(22,33,62,0.08)}
+        :where(.inv-emb) table{font-size:13px}
+        ${ESTILOS_INV}
+      ` : `
         *{box-sizing:border-box;margin:0;padding:0}
         body{background:${FONDO};overflow-x:hidden}
         input:focus,select:focus,textarea:focus{border-color:${NAVY}!important;box-shadow:0 0 0 3px rgba(22,33,62,0.08)}
@@ -240,7 +255,7 @@ export function InventarioApp({ cu, setAppActual }) {
       `}</style>
       {isMobile ? <MenuMovil {...propsMenu} /> : <MenuSuperior {...propsMenu} />}
 
-      <main style={{ padding: isMobile ? '10px 10px 40px' : '14px 22px 40px', maxWidth: 1920, margin: '0 auto' }}>
+      <main style={{ padding: embebido ? (isMobile ? '10px 8px 20px' : '14px 16px 24px') : isMobile ? '10px 10px 40px' : '14px 22px 40px', maxWidth: 1920, margin: '0 auto' }}>
         {err && <ErrorBox>No se pudo cargar: {err} <Enlace onClick={() => cargar([...SIEMPRE, ...necesita(hoja, sub)], true)}>Reintentar</Enlace></ErrorBox>}
         {!err && !listo && <Cargando>Cargando…</Cargando>}
 
@@ -259,7 +274,7 @@ export function InventarioApp({ cu, setAppActual }) {
               setFiltros={f => setConsulta(c => ({ ...(c?.dataset === sub ? c : { dataset: sub, origen: null }), filtros: f, titulo: c?.dataset === sub ? c.titulo : undefined }))}
               onVolver={origen ? () => ir(consulta.origen.hoja, consulta.origen.sub) : null} origenNombre={origen?.it?.l} />
           )}
-          {hoja === 'sistema' && <InvSistema sub={sub} usuario={usuario} onConfigCambiada={recargarConfig} salud={salud} />}
+          {hoja === 'sistema' && !(embebido && scope) && <InvSistema sub={sub} usuario={usuario} onConfigCambiada={recargarConfig} salud={salud} />}
           {hoja === 'glosario' && <InvGlosario cfg={cfg} />}
           {hoja === 'rent' && verRent && <InvRentabilidad sub={sub} cu={cu} onProducto={setSkuAbierto} ir={ir} version={rentVersion} />}
         </>}

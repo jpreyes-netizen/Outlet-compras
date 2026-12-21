@@ -60,7 +60,7 @@ const esActivo = (it, hoja, sub) => it.hoja === hoja && (it.sub ? it.sub === sub
 const reduce = () => typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
 
 /* ─────────────────────────── ESCRITORIO ─────────────────────────── */
-export function MenuSuperior({ menu, hoja, sub, onIr, usuario, rolNombre, rolColor, onApps, onSalir, marca = 'ERP', ayuda = [], badges = {}, contexto = null }) {
+export function MenuSuperior({ menu, hoja, sub, onIr, usuario, rolNombre, rolColor, onApps, onSalir, marca = 'ERP', ayuda = [], badges = {}, contexto = null, embebido = false }) {
   const [abierto, setAbierto] = useState(null)       // k del módulo con panel abierto
   const [buscar, setBuscar] = useState(false)
   const [userMenu, setUserMenu] = useState(false)
@@ -98,7 +98,9 @@ export function MenuSuperior({ menu, hoja, sub, onIr, usuario, rolNombre, rolCol
   }
 
   return (
-    <div ref={barra} style={{ position: 'sticky', top: 0, zIndex: 60, background: NAVY, paddingTop: 'env(safe-area-inset-top, 0px)' }}>
+    <div ref={barra} style={embebido
+      ? { position: 'relative', zIndex: buscar ? 90 : 15, background: NAVY, borderRadius: '10px 10px 0 0' }   /* dentro de otra app: no se pega arriba ni tapa su cabecera */
+      : { position: 'sticky', top: 0, zIndex: 60, background: NAVY, paddingTop: 'env(safe-area-inset-top, 0px)' }}>
       <style>{`
         .fm-mod:focus-visible,.fm-it:focus-visible,.fm-btn:focus-visible{outline:2px solid #9DB4FF;outline-offset:2px}
         .fm-it:hover,.fm-it:focus{background:${TINTE}}
@@ -109,10 +111,14 @@ export function MenuSuperior({ menu, hoja, sub, onIr, usuario, rolNombre, rolCol
         @media (max-width:1060px){.fm-brand-sub,.fm-ira-txt{display:none}}
       `}</style>
       {/* Barra de módulos */}
-      <nav aria-label={`Módulos de ${marca}`} style={{ background: NAVY, height: 48, display: 'flex', alignItems: 'stretch', padding: '0 14px', gap: 2 }}>
+      <nav aria-label={`Módulos de ${marca}`} style={{ background: NAVY, height: 48, display: 'flex', alignItems: 'stretch', padding: '0 14px', gap: 2, borderRadius: embebido ? '10px 10px 0 0' : 0 }}>
         <div style={{ display: 'flex', alignItems: 'center', paddingRight: 14, marginRight: 6, borderRight: '1px solid rgba(255,255,255,0.12)' }}>
-          <span style={{ color: '#fff', fontWeight: 800, fontSize: 14, letterSpacing: '-0.02em', whiteSpace: 'nowrap' }}>Outlet de Puertas</span>
-          <span className="fm-brand-sub" style={{ color: 'rgba(255,255,255,0.55)', fontWeight: 500, fontSize: 13, marginLeft: 6 }}>{marca}</span>
+          {embebido
+            ? <span style={{ color: '#fff', fontWeight: 800, fontSize: 14, letterSpacing: '-0.02em', whiteSpace: 'nowrap' }}>{marca}</span>
+            : <>
+              <span style={{ color: '#fff', fontWeight: 800, fontSize: 14, letterSpacing: '-0.02em', whiteSpace: 'nowrap' }}>Outlet de Puertas</span>
+              <span className="fm-brand-sub" style={{ color: 'rgba(255,255,255,0.55)', fontWeight: 500, fontSize: 13, marginLeft: 6 }}>{marca}</span>
+            </>}
         </div>
         {menu.map(m => {
           const esMod = activo?.m?.k === m.k
@@ -169,7 +175,11 @@ export function MenuSuperior({ menu, hoja, sub, onIr, usuario, rolNombre, rolCol
           <span className="fm-ira-txt" style={{ flex: 1, textAlign: 'left' }}>Ir a…</span>
           <kbd className="fm-kbd" style={{ fontSize: 10, opacity: 0.7, fontFamily: 'inherit' }}>Ctrl K</kbd>
         </button>
-        <div style={{ position: 'relative', display: 'flex', marginLeft: 6 }}>
+        {embebido && ayuda.map(a => (
+          <button key={a.l} className="fm-btn" onClick={() => ir(a)}
+            style={{ alignSelf: 'center', marginLeft: 6, background: 'transparent', border: '1px solid rgba(255,255,255,0.14)', borderRadius: 8, color: 'rgba(255,255,255,0.85)', fontSize: 12, padding: '6px 10px', cursor: 'pointer', whiteSpace: 'nowrap' }}>{a.l}</button>
+        ))}
+        {!embebido && <div style={{ position: 'relative', display: 'flex', marginLeft: 6 }}>
           <button className="fm-btn" onClick={() => setUserMenu(v => !v)} aria-haspopup="true" aria-expanded={userMenu}
             style={{ alignSelf: 'center', background: 'transparent', border: 'none', color: '#fff', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8, padding: '4px 6px' }}>
             <span style={{ width: 28, height: 28, borderRadius: 28, background: 'rgba(255,255,255,0.14)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, fontWeight: 700 }}>
@@ -187,7 +197,7 @@ export function MenuSuperior({ menu, hoja, sub, onIr, usuario, rolNombre, rolCol
               <button role="menuitem" className="fm-it" onClick={onSalir} style={{ ...itemPlano, color: '#B42318' }}>Cerrar sesión</button>
             </div>
           )}
-        </div>
+        </div>}
       </nav>
       {/* Ruta de navegación */}
       <div style={{ background: '#fff', borderBottom: `1px solid ${BORDE}`, padding: '8px 22px', display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, color: SLATE, minHeight: 36 }}>
@@ -263,7 +273,7 @@ function IrA({ menu, ayuda = [], onIr, onCerrar }) {
 }
 
 /* ─────────────────────────── MÓVIL: cajón con acordeón ─────────────────────────── */
-export function MenuMovil({ menu, hoja, sub, onIr, usuario, rolNombre, onApps, onSalir, marca = 'ERP', ayuda = [], badges = {}, contexto = null }) {
+export function MenuMovil({ menu, hoja, sub, onIr, usuario, rolNombre, onApps, onSalir, marca = 'ERP', ayuda = [], badges = {}, contexto = null, embebido = false }) {
   const [abierto, setAbierto] = useState(false)
   const [mod, setMod] = useState(null)
   const [buscar, setBuscar] = useState(false)
@@ -272,8 +282,9 @@ export function MenuMovil({ menu, hoja, sub, onIr, usuario, rolNombre, onApps, o
   useEffect(() => { if (abierto) setMod(activo?.m?.k ?? null) }, [abierto]) // eslint-disable-line react-hooks/exhaustive-deps
   const ir = useCallback(it => { setAbierto(false); onIr(it.hoja, it.sub) }, [onIr])
   return (
-    <div style={{ position: 'sticky', top: 0, zIndex: 60, background: NAVY, paddingTop: 'env(safe-area-inset-top, 0px)' }}>
-      <div style={{ background: NAVY, display: 'flex', alignItems: 'center', gap: 8, padding: '6px max(10px, env(safe-area-inset-right, 0px)) 6px max(10px, env(safe-area-inset-left, 0px))', minHeight: 56 }}>
+    <div style={embebido ? { position: 'relative', zIndex: abierto || buscar ? 90 : 15, background: NAVY, borderRadius: '10px 10px 0 0' }
+                         : { position: 'sticky', top: 0, zIndex: 60, background: NAVY, paddingTop: 'env(safe-area-inset-top, 0px)' }}>
+      <div style={{ background: NAVY, borderRadius: embebido ? '10px 10px 0 0' : 0, display: 'flex', alignItems: 'center', gap: 8, padding: '6px max(10px, env(safe-area-inset-right, 0px)) 6px max(10px, env(safe-area-inset-left, 0px))', minHeight: 56 }}>
         <button onClick={() => setAbierto(true)} aria-label="Abrir menú" className="fm-btn"
           style={{ position: 'relative', width: 44, height: 44, borderRadius: 10, touchAction: 'manipulation', border: 'none', background: 'rgba(255,255,255,0.12)', color: '#fff', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
           {totalBadges > 0 && <span style={{ position: 'absolute', top: -4, right: -6 }}><Pill n={totalBadges} /></span>}
@@ -283,7 +294,7 @@ export function MenuMovil({ menu, hoja, sub, onIr, usuario, rolNombre, onApps, o
           <div style={{ color: 'rgba(255,255,255,0.6)', fontSize: 11 }}>{activo ? `${activo.m.l} › ${activo.g.l}` : marca}</div>
           <div style={{ color: '#fff', fontSize: 15, fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{activo?.it?.l ?? marca}</div>
         </div>
-        {onApps && <button onClick={onApps} aria-label="Cambiar de aplicación" className="fm-btn"
+        {onApps && !embebido && <button onClick={onApps} aria-label="Cambiar de aplicación" className="fm-btn"
           style={{ width: 44, height: 44, borderRadius: 10, border: 'none', background: 'rgba(255,255,255,0.12)', color: '#fff', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', touchAction: 'manipulation' }}>
           <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><rect x="1" y="1" width="6.5" height="6.5" rx="1.6" fill="#fff" /><rect x="10.5" y="1" width="6.5" height="6.5" rx="1.6" fill="#fff" /><rect x="1" y="10.5" width="6.5" height="6.5" rx="1.6" fill="#fff" /><rect x="10.5" y="10.5" width="6.5" height="6.5" rx="1.6" fill="#fff" /></svg>
         </button>}
@@ -301,7 +312,7 @@ export function MenuMovil({ menu, hoja, sub, onIr, usuario, rolNombre, onApps, o
               <div style={{ fontWeight: 800, fontSize: 15 }}>Outlet de Puertas <span style={{ fontWeight: 500, opacity: 0.6 }}>{marca}</span></div>
               <div style={{ fontSize: 12.5, marginTop: 6 }}>{usuario?.nombre}</div>
               <div style={{ fontSize: 11.5, opacity: 0.65 }}>{rolNombre}</div>
-              {onApps && <button onClick={() => { setAbierto(false); onApps() }} style={{ marginTop: 10, minHeight: 44, width: '100%', borderRadius: 8, border: '1px solid rgba(255,255,255,0.35)', background: 'rgba(255,255,255,0.1)', color: '#fff', fontSize: 14, fontWeight: 700, cursor: 'pointer', touchAction: 'manipulation' }}>Cambiar de aplicación</button>}
+              {onApps && !embebido && <button onClick={() => { setAbierto(false); onApps() }} style={{ marginTop: 10, minHeight: 44, width: '100%', borderRadius: 8, border: '1px solid rgba(255,255,255,0.35)', background: 'rgba(255,255,255,0.1)', color: '#fff', fontSize: 14, fontWeight: 700, cursor: 'pointer', touchAction: 'manipulation' }}>Cambiar de aplicación</button>}
             </div>
             <div style={{ flex: 1, padding: 8 }}>
               {menu.map(m => (
@@ -325,8 +336,8 @@ export function MenuMovil({ menu, hoja, sub, onIr, usuario, rolNombre, onApps, o
             </div>
             <div style={{ padding: '12px 12px calc(12px + env(safe-area-inset-bottom, 0px))', borderTop: `1px solid ${BORDE}`, display: 'flex', flexDirection: 'column', gap: 4 }}>
               {ayuda.map(a => <button key={a.l} onClick={() => ir(a)} style={{ ...itemPlano, fontSize: 14 }}>{a.l}</button>)}
-              <button onClick={() => { setAbierto(false); onApps() }} style={{ ...itemPlano, fontSize: 14, minHeight: 44 }}>Cambiar de aplicación</button>
-              <button onClick={onSalir} style={{ ...itemPlano, fontSize: 14, minHeight: 44, color: '#B42318' }}>Cerrar sesión</button>
+              {!embebido && <button onClick={() => { setAbierto(false); onApps() }} style={{ ...itemPlano, fontSize: 14, minHeight: 44 }}>Cambiar de aplicación</button>}
+              {!embebido && <button onClick={onSalir} style={{ ...itemPlano, fontSize: 14, minHeight: 44, color: '#B42318' }}>Cerrar sesión</button>}
             </div>
           </div>
         </div>
