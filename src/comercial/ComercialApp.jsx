@@ -4,6 +4,7 @@ import { jsPDF } from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import * as XLSX from 'xlsx'
 import { TabValidaciones } from './TabValidaciones'
+import { TabStock } from './TabStock'
 import { TabDescuentos, SheetPedirDescuento, useDescPendientes, esCotDeMiTienda } from './TabDescuentos'
 import { deepLink } from '../core/deeplink'
 import { PmoGestion, PmoResumenHoy } from '../proyectos/ProyectosApp'
@@ -257,6 +258,8 @@ export function ComercialApp({ cu, setAppActual }) {
       .then(({ data }) => setDelegs(data || []), () => {})
   }, [])
   const perfilNav = resolverPerfil(cu, vendedores, esGerente)
+  // Stock de la tienda (espejo de Inventario) y reporte de quiebres: jefaturas de tienda y gerencia comercial
+  const verStock = ['jefe', 'gerente'].includes(perfilNav.rol)
   const nDesc = useDescPendientes({ cu, perfil: perfilNav })   // descuentos que esperan una acción tuya
   const normD = t => (t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim()
   const miDelegacion = useMemo(() => {
@@ -273,7 +276,8 @@ export function ComercialApp({ cu, setAppActual }) {
   useEffect(() => {
     if (perfilNav.rol === 'vendedor' && ['dashboard', 'reportes', 'incidencias', 'vambe'].includes(tab)) setTab('midia')
     if (perfilNav.rol === 'vendedor' && tab === 'bitacora' && !miDelegacion) setTab('midia')
-  }, [perfilNav.verTodo, tab])
+    if (tab === 'stock' && !loadingBase && !verStock) setTab('midia')
+  }, [perfilNav.verTodo, perfilNav.rol, tab, loadingBase])
   const TABS = [
     { k: 'midia', l: 'Mi Día', ic: '☀️' },
     { k: 'gestion', l: 'Gestión', ic: '🎯' },
@@ -281,6 +285,7 @@ export function ComercialApp({ cu, setAppActual }) {
     { k: 'metas', l: 'Metas de venta', ic: '🎯' },
     { k: 'cotizaciones', l: 'Cotizaciones', ic: '📋' },
     { k: 'descuentos', l: 'Descuentos', ic: '🏷️', n: nDesc },
+    ...(verStock ? [{ k: 'stock', l: 'Stock', ic: '📦' }] : []),
     { k: 'despachos', l: 'Despachos', ic: '🚚' },
     { k: 'validaciones', l: 'Validar pagos', ic: '🔐' },
     { k: 'vendedores', l: 'Vendedores', ic: '👤' },
@@ -357,7 +362,7 @@ export function ComercialApp({ cu, setAppActual }) {
       </div>
 
       {/* ═══ CONTENIDO ═══ */}
-      <div style={{ padding: isMobile ? '12px 12px 40px' : '18px 28px 48px', maxWidth: ['vambe', 'midia', 'dashboard', 'metas', 'cotizaciones', 'descuentos'].includes(tab) ? 'none' : 1280, margin: '0 auto' }} className={['vambe', 'midia', 'dashboard', 'metas', 'cotizaciones', 'descuentos'].includes(tab) ? 'com-amplio' : undefined}>
+      <div style={{ padding: isMobile ? '12px 12px 40px' : '18px 28px 48px', maxWidth: ['vambe', 'midia', 'dashboard', 'metas', 'cotizaciones', 'descuentos', 'stock'].includes(tab) ? 'none' : 1280, margin: '0 auto' }} className={['vambe', 'midia', 'dashboard', 'metas', 'cotizaciones', 'descuentos', 'stock'].includes(tab) ? 'com-amplio' : undefined}>
             <AyudaGlobal />
             <ControlTablas />
             <GuiaPestana tab={tab} rol={perfilNav.rol} vista={cotVista} />
@@ -376,6 +381,7 @@ export function ComercialApp({ cu, setAppActual }) {
             {tab === 'metas' && <TabMetas {...{ sucursales, vendedores, feriados, metas, cu, esGerente, anio, setAnio, mes, setMes, isMobile }} />}
             {tab === 'cotizaciones' && <TabCotizaciones {...{ sucursales, vendedores, sucSel, setSucSel, seg, setSeg, cu, esGerente, isMobile, vista: cotVista, setVista: setCotVista, irDescuentos: () => setTab('descuentos') }} />}
             {tab === 'descuentos' && <TabDescuentos {...{ cu, perfil: perfilNav, sucursales, isMobile, abrirNumero: dlSol, onAbierto: () => setDlSol(null) }} />}
+            {tab === 'stock' && verStock && <TabStock {...{ cu, perfil: perfilNav, sucursales, esGerente, isMobile }} />}
             {tab === 'despachos' && <TabDespachos {...{ sucursales, vendedores, sucSel, setSucSel, cu, esGerente, isMobile }} />}
             {tab === 'validaciones' && <TabValidaciones {...{ sucursales, sucSel, setSucSel, cu, esGerente, isMobile }} />}
             {tab === 'vendedores' && <TabVendedores {...{ sucursales, vendedores, seg, cu, esGerente, anio, setAnio, mes, setMes, isMobile }} />}
@@ -4709,6 +4715,9 @@ const GUIAS = {
       'Apruebas hasta tu tabla y hasta 10% por precio de la competencia; sobre eso, deriva al gerente comercial.',
       '"Verificar N°" es para la caja: confirma que un descuento fuera de tabla está aprobado y vigente.',
       '"Reportes": solicitudes del mes, resultado, competencia y tiempos de respuesta.'] },
+  stock: { t: 'Stock · rendimiento del inventario y quiebres',
+    jefe: ['"Análisis de stock" muestra las mismas pantallas de la app Inventario, sólo con tu sucursal: qué se mueve, qué está lento o detenido, cobertura y qué reponer. Todo lo que tiene › abre el detalle.',
+      '"Quiebres de stock": registra cada vez que un cliente pidió algo que no había. El sistema te dice si hay en el CD u otra tienda, y el reporte llega a Abastecimiento junto al cálculo de compra del producto.'] },
   despachos: { t: 'Despachos · pedidos por entregar',
     vendedor: ['Pedidos de tus clientes que están por despacharse o retirarse, con el estado del picking en bodega.'],
     jefe: ['Pedidos de la tienda por despachar o retirar. Revisa los atrasados y coordina con bodega.'] },
@@ -7981,6 +7990,7 @@ function SheetCierre({ suc, vendedores, cu, hoyAp, hoyCi, onClose, onSaved, exig
           ))}
         </div>
         {ck.quiebres === 'si' && <input className="com-inp" style={{ width: '100%', marginBottom: 6 }} placeholder="Detalle de quiebres (productos)…" value={ck.quiebres_det || ''} onChange={e => setCk(c => ({ ...c, quiebres_det: e.target.value }))} />}
+        {ck.quiebres === 'si' && <div style={{ fontSize: 11.5, color: '#8b88a8', margin: '-2px 0 6px' }}>Para que llegue a Abastecimiento con producto y unidades, regístralo también en la pestaña <b>Stock › Quiebres de stock</b>.</div>}
         {ck.reposicion === 'si' && <input className="com-inp" style={{ width: '100%', marginBottom: 6 }} placeholder="Detalle de reposición requerida…" value={ck.reposicion_det || ''} onChange={e => setCk(c => ({ ...c, reposicion_det: e.target.value }))} />}
         {ck.alertas_ops === 'si' && <input className="com-inp" style={{ width: '100%', marginBottom: 6 }} placeholder="Detalle de alertas operacionales…" value={ck.alertas_ops_det || ''} onChange={e => setCk(c => ({ ...c, alertas_ops_det: e.target.value }))} />}
         {ck.recep_merc === 'si' && <input className="com-inp" style={{ width: '100%', marginBottom: 6 }} placeholder="Detalle recepción de mercadería…" value={ck.recep_det || ''} onChange={e => setCk(c => ({ ...c, recep_det: e.target.value }))} />}

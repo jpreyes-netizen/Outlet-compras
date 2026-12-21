@@ -19,6 +19,7 @@ import{ProcesosApp}from'./procesos/ProcesosApp'
 import{ComprasOpApp}from'./compras_op/ComprasOpApp'
 import{OCFacturasLibro}from'./OCFacturasLibro'
 import{CostosRealesTab}from'./CostosRealesTab'
+import{QuiebresAbast,useQuiebresPendientes,useQuiebresSku,SENAL_COLOR}from'./QuiebresAbast'
 import{MenuSuperior,MenuMovil,menuVisible}from'./components/MenuErp'
 import{DataGrid}from'./finanzas/conciliacion/DataGrid'
 import{ResponsiveContainer as RcResp,LineChart as RcLineChart,Line as RcLine,BarChart as RcBarChart,Bar as RcBar,XAxis as RcX,YAxis as RcY,CartesianGrid as RcGrid,Tooltip as RcTip,ReferenceLine as RcRef,ComposedChart as RcComposed}from'recharts'
@@ -350,7 +351,7 @@ function LoginScreen({onLogin,users,cargarUsuarios}){
 /* 17-oct-2026: menú homologado con el ecosistema (MenuErp), agrupado por cómo se trabaja */
 const MENU_CMP=[
   {k:"planificacion",l:"Planificación",grupos:[
-    {l:"Decidir",items:[{l:"Monitor",hoja:"monitor"},{l:"Reposición",hoja:"repo"},{l:"Plan de compras",hoja:"plan"}]},
+    {l:"Decidir",items:[{l:"Monitor",hoja:"monitor"},{l:"Reposición",hoja:"repo"},{l:"Quiebres de stock",hoja:"quiebres"},{l:"Plan de compras",hoja:"plan"}]},
     {l:"Proyectar",items:[{l:"Cobertura",hoja:"cobertura"},{l:"Forecast",hoja:"forecast"}]},
     {l:"Proveedores",items:[{l:"Rendimiento de proveedores",hoja:"proveedores"}]}]},
   {k:"ordenes",l:"Órdenes",grupos:[
@@ -696,6 +697,7 @@ export default function App(){
   const prodsPlan=(fuenteRepo==="v2"&&prodsV2App.length)?prodsV2App:prodsWithTransit
 
   const pend=ocs.filter(o=>estadoVis(o)?.startsWith("Pend.")).length
+  const nQuiebres=useQuiebresPendientes(!!cu) // 21-dic-2026: reportes de quiebre de las tiendas sin tomar
 
   if(bootErr)return<div style={{minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",background:"#F4F5F7",padding:20}}><div style={{textAlign:"center",maxWidth:480,background:"#fff",borderRadius:16,padding:28,border:"2px solid #B42318"}}><div style={{fontSize:26,marginBottom:8}}>⚠️</div><div style={{fontSize:18,fontWeight:700,color:"#1C1C1E"}}>No se pudo iniciar la aplicación</div><div style={{fontSize:12,color:"#3A3A3C",marginTop:10,lineHeight:1.5,textAlign:"left",background:"#FFF5F5",borderRadius:8,padding:12}}>{bootErr}</div><button onClick={()=>{setBootErr("");setLoading(true);loadUsers()}} style={{marginTop:16,padding:"10px 24px",borderRadius:10,border:"none",background:"#1D4E89",color:"#fff",fontSize:14,fontWeight:700,cursor:"pointer"}}>🔄 Reintentar</button><div style={{fontSize:11,color:"#6E6E73",marginTop:10}}>Si persiste: revisa la pestaña Network (F12) buscando el request a "usuarios", y en Netlify usa "Clear cache and deploy site".</div></div></div>
   if(loading)return<div style={{minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",background:"#F4F5F7"}}><div style={{textAlign:"center"}}><div style={{fontSize:26,marginBottom:8}}>📦</div><div style={{fontSize:18,fontWeight:700,color:"#1C1C1E"}}>Outlet de Puertas</div><div style={{fontSize:13,color:"#6E6E73",marginTop:4}}>Conectando...</div></div></div>
@@ -723,7 +725,7 @@ export default function App(){
   const rd=rl(cu)
   const menuCmp=menuVisible(MENU_CMP.map(m=>({...m,grupos:m.grupos.map(g=>({...g,items:g.items.map(i=>i.hoja==="nueva"?{...i,si:()=>h("crear_oc")}:i.hoja==="finanzas"?{...i,si:()=>h("ver_fin")||cu.rol==="admin"}:i.hoja==="config"?{...i,si:()=>h("config")||cu.rol==="admin"}:i)}))})),cu,()=>true)
   const salirCmp=async()=>{try{await signOut()}catch(e){}localStorage.removeItem("erp_cu_id");setCu(null)}
-  const propsMenuCmp={menu:menuCmp,hoja:tab,sub:null,onIr:(hj)=>setTab(hj),usuario:cu,rolNombre:rd.l,rolColor:"#16213E",marca:"Abastecimiento",ayuda:[{l:"Flujograma del proceso",hoja:"flujograma"}],badges:{"ordenes|":pend},
+  const propsMenuCmp={menu:menuCmp,hoja:tab,sub:null,onIr:(hj)=>setTab(hj),usuario:cu,rolNombre:rd.l,rolColor:"#16213E",marca:"Abastecimiento",ayuda:[{l:"Flujograma del proceso",hoja:"flujograma"}],badges:{"ordenes|":pend,"quiebres|":nQuiebres},
     contexto:<span style={{display:"inline-flex",alignItems:"center",gap:10,fontSize:11.5,color:"#6E6E73",flexWrap:"wrap"}}>{v2Pendiente&&<span title="Hay cambios en Política de compra posteriores al último cálculo; el sistema recalcula solo en 1 a 2 minutos" style={{color:"#B25E09",fontWeight:700}}>⟳ Aplicando cambios de parámetros…</span>}{v2App.length?<span style={{display:"inline-flex",alignItems:"center",gap:6}}>Cálculo de reposición al <b style={{color:"#1C1C1E"}}>{(()=>{const d=new Date(v2App[0]?.calculado_at);return isNaN(d)?String(v2App[0]?.calculado_at||"").slice(0,10):d.toLocaleString("es-CL",{timeZone:"America/Santiago",day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit",hour12:false})+" h"})()}</b><button title="Recargar el cálculo de reposición" onClick={()=>recargarV2("Cálculo recargado")} style={{border:"1px solid #D1D5DB",background:"#fff",borderRadius:5,padding:"0 6px",height:20,minHeight:0,lineHeight:"18px",cursor:"pointer",fontSize:12,color:"#16213E"}}>↻</button>{v2Aviso&&<span style={{color:"#1E7A44",fontWeight:700}}>{v2Aviso}</span>}</span>:null}<a href="/Manual_ERP_Compras_v1.pdf" target="_blank" rel="noopener" style={{color:"#16213E",fontWeight:600,textDecoration:"none"}}>Manual</a></span>,
     onApps:()=>{setAppActual(null);try{localStorage.removeItem("outlet_app_actual")}catch(e){}},onSalir:salirCmp}
 
@@ -757,6 +759,7 @@ export default function App(){
     {tab==="cobertura"&&<CoberturaView prods={prodsPlan} ocs={ocs} config={config} params={params} paramsABCD={paramsABCD}/>}
     {tab==="llegadas"&&<LlegadasView ocs={ocs} provs={provs} setDet={setDet} config={config} updOC={updOC} sucursales={sucursales} addFirma={addFirma}/>}
     {tab==="proveedores"&&<ProveedoresRendimientoView ocs={ocs} setDet={setDet} cu={cu} addFirma={addFirma}/>}
+    {tab==="quiebres"&&<QuiebresAbast cu={cu} irRepo={sku=>{try{localStorage.setItem("erp_repo_q",JSON.stringify(sku))}catch(e){}setTab("repo")}}/>}
     {tab==="plan"&&<PlanComprasView setCart={setCart} setTab={setTab} cart={cart}/>}
     {tab==="transito"&&<TransitoView ocs={ocs} provs={provs} config={config} setDet={setDet}/>}
     {tab==="finanzas"&&<FinanzasView ocs={ocs} provs={provs} pagos={pagos} setPagos={setPagos} config={config} cu={cu} h={h}/>}
@@ -1493,6 +1496,7 @@ function RepoView({prods,prodsSuc=[],cart,setCart,go,config,params,paramsABCD,su
   useEffect(()=>{if(fuenteRepo==="v2"&&fsuc!=="T")setFsuc("T")},[fuenteRepo,fsuc]) // 19-oct-2026: la distribución a sucursales es de Logística
   const[v2RowsLocal,setV2Rows]=useState([]);const v2Rows=(v2App&&v2App.length)?v2App:v2RowsLocal
   const[v2Info,setV2Info]=useState(null)
+  const qbSku=useQuiebresSku(fuenteRepo==="v2") // 21-dic-2026: quiebres medidos y reportados por producto (Comercial › Stock)
   useEffect(()=>{if(fuenteRepo!=="v2"||v2Rows.length)return;(async()=>{const{data,error}=await fetchAll(supabase.from('cmp_reposicion_v2').select('*').order('sku'));if(error){alert("No se pudo cargar el cálculo v2: "+error.message);return}setV2Rows(data||[]);setV2Info({n:(data||[]).length,fecha:(data||[])[0]?.calculado_at||null})})()},[fuenteRepo])
   const[v2Suc,setV2Suc]=useState([]);const[v2SucSello,setV2SucSello]=useState(null)
   const v2Sello=v2Rows[0]?.calculado_at||null
@@ -1670,6 +1674,10 @@ function RepoView({prods,prodsSuc=[],cart,setCart,go,config,params,paramsABCD,su
       {key:"urgencia",label:"Urgencia",width:130,value:r=>r._v2?.urgencia||"",render:r=>{const u=r._v2?.urgencia;if(!u)return <span style={{color:"#D1D1D6"}}>—</span>;const c=u==="Pedir hoy"?"#B42318":u==="Pedir esta semana"?"#B25E09":u==="Pedir este mes"?"#1D4E89":"#6E6E73";return <span style={{fontSize:11,fontWeight:700,color:c}}>{u}</span>}},
       {key:"fecha_pedido",label:"Fecha de pedido",width:104,value:r=>r._v2?.fecha_pedido||"",render:r=>r._v2?.fecha_pedido||"—"},
       {key:"fecha_quiebre",label:"Fecha de quiebre",width:104,value:r=>r._v2?.fecha_quiebre||"",render:r=>r._v2?.fecha_quiebre||"—"},
+      {key:"qb_veces",label:"Veces en quiebre de empresa (120 d)",width:124,align:"right",value:r=>Number(qbSku[r.sku]?.veces_quiebre_empresa)||0,render:r=>{const x=qbSku[r.sku];if(!x||!Number(x.veces_quiebre_empresa))return <span style={{color:"#D1D1D6"}}>—</span>;return <span title={`${x.dias_sin_stock} días sin stock en toda la empresa${x.en_quiebre?` · en quiebre desde ${x.quiebre_desde}`:""}`} style={{fontWeight:700,color:x.en_quiebre?"#B42318":"#B25E09"}}>{x.veces_quiebre_empresa}{x.en_quiebre?" ●":""}</span>}},
+      {key:"qb_rep",label:"Reportes de tiendas (120 d)",width:112,align:"right",value:r=>Number(qbSku[r.sku]?.reportes)||0,render:r=>{const x=qbSku[r.sku];if(!x||!Number(x.reportes))return <span style={{color:"#D1D1D6"}}>—</span>;return <span title={`${x.rep_empresa} de empresa · ${fN(x.unid_no_atendidas)} unidades pedidas sin stock · venta perdida ${fmt(x.monto_perdido)}`} style={{fontWeight:700,color:"#B42318"}}>{x.reportes}</span>}},
+      {key:"qb_unid",label:"Unidades pedidas sin stock (reportes)",width:124,align:"right",value:r=>Number(qbSku[r.sku]?.unid_no_atendidas)||0,render:r=>Number(qbSku[r.sku]?.unid_no_atendidas)?fN(qbSku[r.sku].unid_no_atendidas):<span style={{color:"#D1D1D6"}}>—</span>},
+      {key:"qb_senal",label:"Señal de quiebre",width:250,value:r=>qbSku[r.sku]?.senal||"",render:r=>qbSku[r.sku]?.senal?<span style={{fontSize:11.5,fontWeight:700,color:SENAL_COLOR(qbSku[r.sku].senal)}}>{qbSku[r.sku].senal}</span>:<span style={{color:"#D1D1D6"}}>—</span>},
       {key:"proveedor",label:"Proveedor",width:170,value:r=>r._v2?.proveedor_nombre||"",render:r=>r._v2?.proveedor_nombre||<span style={{fontSize:11,fontWeight:700,color:"#B42318",background:"#FEF3F2",borderRadius:5,padding:"1px 7px"}}>Sin proveedor</span>},
       {key:"lead_time",label:"Lead time proveedor (días)",width:112,align:"right",value:r=>Number(r.dias_fabricacion)||0,render:r=>r.dias_fabricacion?fN(r.dias_fabricacion):"—"},
       {key:"fuente_lt",label:"Origen del lead time",width:230,value:r=>r._v2?.lead_time_fuente||"",render:r=><span style={{fontSize:12,color:"#6B7280"}}>{r._v2?.lead_time_fuente||"—"}</span>},
