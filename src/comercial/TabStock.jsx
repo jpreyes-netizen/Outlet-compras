@@ -31,7 +31,8 @@ const norm = t => (t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u03
 
 export const TIPO_QUIEBRE = {
   empresa:      { l: 'Quiebre de empresa', corto: 'Empresa', c: '#B42318', bg: '#FEF3F2', d: 'No hay stock suficiente en ninguna bodega de la empresa. Es el que alimenta la compra.' },
-  sucursal:     { l: 'Falta en la tienda', corto: 'Tienda', c: '#B25E09', bg: '#FFFAEB', d: 'La tienda no tiene, pero hay en el CD o en otra tienda. Se resuelve con un traslado, no con una compra.' },
+  sucursal:     { l: 'Falta en la tienda', corto: 'Tienda', c: '#B25E09', bg: '#FFFAEB', d: 'La tienda no tiene, pero hay en el CD o a otra tienda le sobra. Se resuelve con un traslado, no con una compra.',
+                  d2: 'La tienda no tiene y la otra tienda necesita su stock para su propia venta. No se resuelve con traslado: Abastecimiento lo considera en la compra.' },
   discrepancia: { l: 'El sistema muestra stock', corto: 'Revisar inventario', c: '#5B2C6F', bg: '#F6F0FA', d: 'El sistema dice que la tienda tiene stock suficiente. Si no está en sala o bodega, hay una diferencia de inventario que revisar.' },
 }
 export const RESULTADO = {
@@ -265,7 +266,8 @@ function Quiebres({ cu, perfil, sucursales, esGerente, isMobile, scope, nombreSu
 function mensajeResultado(r) {
   if (!r) return 'Reporte registrado.'
   if (r.tipo_quiebre === 'empresa') return `Registrado como quiebre de empresa: no hay stock suficiente en ninguna bodega${+r.transito > 0 ? ` (vienen ${fN(r.transito)} en camino${r.proxima_llegada ? ', llegada estimada ' + fFechaA(r.proxima_llegada) : ''})` : ''}. Abastecimiento ya lo tiene.`
-  if (r.tipo_quiebre === 'sucursal') return `Registrado. Ojo: hay stock en la red (CD ${fN(r.stock_cd)} · otras tiendas ${fN(r.stock_otras)}). Pide el traslado a Logística.`
+  if (r.tipo_quiebre === 'sucursal' && r.traslado_posible === false) return `Registrado. Otra tienda tiene ${fN(r.stock_otras)}, pero lo necesita para su propia venta: no conviene trasladarlo. Abastecimiento lo considera en la compra${+r.transito > 0 ? ` (vienen ${fN(r.transito)} en camino${r.proxima_llegada ? ', llegada estimada ' + fFechaA(r.proxima_llegada) : ''})` : ''}.`
+  if (r.tipo_quiebre === 'sucursal') return `Registrado. Ojo: hay stock para traslado (CD ${fN(r.stock_cd)} · otras tiendas ${fN(r.stock_otras)}). Pide el traslado a Logística.`
   return `Registrado para revisión de inventario: el sistema muestra ${fN(r.stock_tienda)} en tu tienda.`
 }
 
@@ -391,7 +393,7 @@ function ReportarQuiebre({ esGerente, scope, tiendas, permitidas, nombreSuc, isM
                   <Chip c="#fff" bg={t.c}>{t.l}</Chip>
                   <span style={{ fontSize: 11.5, color: '#555' }}>Foto de stock del {fFecha(ev.stock_foto)}</span>
                 </div>
-                <div style={{ fontSize: 12.5, color: '#333', margin: '6px 0' }}>{t.d}</div>
+                <div style={{ fontSize: 12.5, color: '#333', margin: '6px 0' }}>{ev.tipo_quiebre === 'sucursal' && ev.traslado_posible === false ? t.d2 : t.d}</div>
                 <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 12.5 }}>
                   <span>{nombreSuc(suc)}: <b>{fN(ev.stock_tienda)}</b></span>
                   <span>CD Maipú: <b>{fN(ev.stock_cd)}</b></span>
