@@ -3,6 +3,7 @@
 --   create table com_quiebres_reporte_bak as select * from com_quiebres_reporte;
 --   create table com_quiebres_reporte_sku_bak as select * from com_quiebres_reporte_sku;
 select cron.unschedule('cmp-quiebre-empresa-diario');
+drop view if exists public.v_com_arribos;
 drop view if exists public.v_cmp_quiebres_sku;
 drop view if exists public.v_com_quiebre_catalogo;
 drop function if exists public.fn_cmp_quiebre_empresa_refrescar();

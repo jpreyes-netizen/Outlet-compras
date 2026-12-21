@@ -5,6 +5,7 @@
 --   · cmp_quiebre_empresa        : quiebres de EMPRESA medidos con la foto diaria de stock (todas las bodegas en 0)
 --   · v_cmp_quiebres_sku         : insumo por producto para Abastecimiento (reportado + medido + estado del algoritmo)
 --   · v_com_quiebre_catalogo     : productos y kits que se pueden reportar
+--   · v_com_arribos              : compras en camino por producto para Comercial (cantidad y fecha estimada)
 -- Todo es aditivo: no modifica fn_cmp_reposicion_v2 ni ninguna tabla existente.
 -- Rollback: 2026-12-21_quiebres_stock_comercial_rollback.sql
 -- ════════════════════════════════════════════════════════════════════
@@ -158,7 +159,11 @@ begin
     'stock_tienda', (select min(floor((e->>'tienda')::numeric / (e->>'cantidad')::numeric)) from jsonb_array_elements(v_lin) e),
     'stock_cd',     (select min(floor((e->>'cd')::numeric     / (e->>'cantidad')::numeric)) from jsonb_array_elements(v_lin) e),
     'stock_otras',  (select min(floor((e->>'otras')::numeric  / (e->>'cantidad')::numeric)) from jsonb_array_elements(v_lin) e),
-    'transito', floor(coalesce(v_tr, 0)), 'precio_ref', round(v_precio), 'monto_ref', round(v_precio * v_u), 'lineas', v_lin);
+    'transito', floor(coalesce(v_tr, 0)), 'precio_ref', round(v_precio), 'monto_ref', round(v_precio * v_u), 'lineas', v_lin,
+    -- fecha estimada de la compra en camino más próxima (del producto, o de los componentes del kit que faltan)
+    'proxima_llegada', (select min(d.fecha_estimada) from public.v_cmp_transito_detalle d
+                         where d.pendiente > 0 and d.fecha_estimada >= (now() at time zone 'America/Santiago')::date
+                           and upper(trim(d.sku)) in (select e->>'sku' from jsonb_array_elements(v_lin) e where not v_kit or e->>'tipo' <> 'ok')));
 end $fn$;
 
 -- ── Reportar un quiebre (jefe de tienda en su sucursal; gerencia comercial en cualquiera) ──
@@ -348,13 +353,35 @@ select coalesce(rep.sku, q.sku) sku, v.producto, v.tipo_producto, v.clasif_abcd,
   full join public.cmp_quiebre_empresa q on q.sku = rep.sku
   left join public.cmp_reposicion_v2 v on v.sku = coalesce(rep.sku, q.sku);
 
+-- ── Arribos para el área comercial: qué viene en camino, cuánto y para cuándo (sin costos ni proveedor) ──
+--   La fecha es la estimada de llegada al destino de la OC (normalmente el CD Maipú); a la tienda llega después, con la reposición.
+create or replace view public.v_com_arribos with (security_invoker = on) as
+with t as (
+  select upper(trim(d.sku)) sku, d.oc_id, d.tipo_oc, d.estado, d.destino, d.fecha_estimada, d.pendiente
+    from public.v_cmp_transito_detalle d where d.sku is not null and d.pendiente > 0),
+a as (
+  select sku, sum(pendiente) en_camino, count(distinct oc_id) n_oc,
+         min(fecha_estimada) filter (where fecha_estimada >= (now() at time zone 'America/Santiago')::date) proxima_llegada,
+         min(fecha_estimada) primera_fecha,
+         jsonb_agg(jsonb_build_object('oc', oc_id, 'tipo', tipo_oc, 'estado', estado, 'destino', destino, 'fecha', fecha_estimada, 'pendiente', pendiente)
+                   order by fecha_estimada nulls last, oc_id) ocs
+    from t group by sku)
+select r.sku, r.producto, r.tipo_producto, r.clasif_abcd, r.estado estado_algoritmo, r.stock stock_empresa, r.stock_tienda,
+       r.demanda_dia, r.dias_cobertura, coalesce(a.en_camino, 0) en_camino, coalesce(a.n_oc, 0) n_oc,
+       a.proxima_llegada, a.primera_fecha, a.ocs, coalesce(q.en_quiebre, false) en_quiebre, q.desde quiebre_desde
+  from public.cmp_reposicion_v2 r
+  left join a on a.sku = r.sku
+  left join public.cmp_quiebre_empresa q on q.sku = r.sku
+ where r.estado not in ('Servicio', 'Kit por definir') and r.producto is not null
+   and (a.sku is not null or coalesce(r.unid_12m, 0) > 0 or coalesce(r.stock, 0) > 0);
+
 revoke all on function public.fn_com_precio_ref(text), public.fn_com_quiebre_eval(text, text, numeric),
   public.fn_com_quiebre_reportar(text, text, numeric, text, text, date), public.fn_com_quiebre_anular(bigint, text),
   public.fn_cmp_quiebre_gestionar(bigint[], text, text), public.fn_cmp_quiebre_empresa_refrescar() from public, anon;
 grant execute on function public.fn_com_precio_ref(text), public.fn_com_quiebre_eval(text, text, numeric),
   public.fn_com_quiebre_reportar(text, text, numeric, text, text, date), public.fn_com_quiebre_anular(bigint, text),
   public.fn_cmp_quiebre_gestionar(bigint[], text, text) to authenticated;
-grant select on public.v_com_quiebre_catalogo, public.v_cmp_quiebres_sku to authenticated;
+grant select on public.v_com_quiebre_catalogo, public.v_cmp_quiebres_sku, public.v_com_arribos to authenticated;
 
 select public.fn_cmp_quiebre_empresa_refrescar();
 -- Refresco diario 02:10 Chile, después de la foto de stock (04:30 UTC) y del resumen de disponibilidad (05:00 UTC)

@@ -14,6 +14,8 @@ import { InventarioApp } from '../inventario/InventarioApp'
        otras tiendas, compra en tránsito) y clasifica el quiebre. El reporte
        llega a Abastecimiento (Decidir › Quiebres reportados) y se muestra
        junto al cálculo de reposición de cada producto.
+   3 · Llegadas: qué compras vienen en camino, cuántas unidades y la fecha
+       estimada de llegada, para responderle al cliente. Sin costos.
    SQL: supabase/sql/2026-12-21_quiebres_stock_comercial.sql
    ════════════════════════════════════════════════════════════════════ */
 
@@ -22,6 +24,8 @@ const fmt = n => '$' + Math.round(n || 0).toLocaleString('es-CL')
 const fN = n => new Intl.NumberFormat('es-CL').format(Math.round(n || 0))
 const hoyCL = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Santiago' })
 const fFecha = d => { if (!d) return '—'; const p = String(d).slice(0, 10).split('-'); return p.length === 3 ? `${p[2]}/${p[1]}` : d }
+const fFechaA = d => { if (!d) return '—'; const p = String(d).slice(0, 10).split('-'); return p.length === 3 ? `${p[2]}/${p[1]}/${p[0]}` : d }
+const diasHasta = d => Math.round((new Date(String(d).slice(0, 10) + 'T12:00:00') - new Date(hoyCL() + 'T12:00:00')) / 864e5)
 const diasAtras = n => { const d = new Date(hoyCL() + 'T12:00:00'); d.setDate(d.getDate() - n); return d.toLocaleDateString('en-CA') }
 const norm = t => (t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
 
@@ -74,6 +78,7 @@ export function TabStock({ cu, perfil, sucursales = [], esGerente, isMobile }) {
   const tabs = [
     { k: 'analisis', l: 'Análisis de stock', d: esGerente ? 'Toda la red' : nombreSuc(scope) },
     { k: 'quiebres', l: 'Quiebres de stock', d: 'Reportar y seguir' },
+    { k: 'llegadas', l: 'Llegadas', d: 'Compras en camino y fecha' },
   ]
   return (
     <div>
@@ -86,7 +91,7 @@ export function TabStock({ cu, perfil, sucursales = [], esGerente, isMobile }) {
           </button>
         ))}
         <span style={{ fontSize: 11.5, color: GRIS, marginLeft: 'auto' }}>
-          {vista === 'analisis' ? 'Son las mismas pantallas y datos de la app Inventario.' : 'Cada reporte llega a Abastecimiento junto al cálculo de reposición del producto.'}
+          {vista === 'analisis' ? 'Son las mismas pantallas y datos de la app Inventario.' : vista === 'llegadas' ? 'Fechas estimadas que registra Abastecimiento en cada orden de compra.' : 'Cada reporte llega a Abastecimiento junto al cálculo de reposición del producto.'}
         </span>
       </div>
       {vista === 'analisis' && (
@@ -94,6 +99,7 @@ export function TabStock({ cu, perfil, sucursales = [], esGerente, isMobile }) {
                        marca={esGerente ? 'Stock de la red' : `Stock · ${nombreSuc(scope)}`} />
       )}
       {vista === 'quiebres' && <Quiebres {...{ cu, perfil, sucursales, esGerente, isMobile, scope, nombreSuc }} />}
+      {vista === 'llegadas' && <Llegadas {...{ esGerente, isMobile, scope, nombreSuc }} />}
     </div>
   )
 }
@@ -258,7 +264,7 @@ function Quiebres({ cu, perfil, sucursales, esGerente, isMobile, scope, nombreSu
 
 function mensajeResultado(r) {
   if (!r) return 'Reporte registrado.'
-  if (r.tipo_quiebre === 'empresa') return `Registrado como quiebre de empresa: no hay stock suficiente en ninguna bodega${+r.transito > 0 ? ` (vienen ${fN(r.transito)} en camino)` : ''}. Abastecimiento ya lo tiene.`
+  if (r.tipo_quiebre === 'empresa') return `Registrado como quiebre de empresa: no hay stock suficiente en ninguna bodega${+r.transito > 0 ? ` (vienen ${fN(r.transito)} en camino${r.proxima_llegada ? ', llegada estimada ' + fFechaA(r.proxima_llegada) : ''})` : ''}. Abastecimiento ya lo tiene.`
   if (r.tipo_quiebre === 'sucursal') return `Registrado. Ojo: hay stock en la red (CD ${fN(r.stock_cd)} · otras tiendas ${fN(r.stock_otras)}). Pide el traslado a Logística.`
   return `Registrado para revisión de inventario: el sistema muestra ${fN(r.stock_tienda)} en tu tienda.`
 }
@@ -390,7 +396,7 @@ function ReportarQuiebre({ esGerente, scope, tiendas, permitidas, nombreSuc, isM
                   <span>{nombreSuc(suc)}: <b>{fN(ev.stock_tienda)}</b></span>
                   <span>CD Maipú: <b>{fN(ev.stock_cd)}</b></span>
                   <span>Otras tiendas: <b>{fN(ev.stock_otras)}</b></span>
-                  <span>Compra en camino: <b>{fN(ev.transito)}</b></span>
+                  <span>Compra en camino: <b>{fN(ev.transito)}</b>{ev.proxima_llegada ? <> · llega aprox. <b>{fFechaA(ev.proxima_llegada)}</b></> : +ev.transito > 0 ? ' · fecha por confirmar' : ''}</span>
                   {ev.precio_ref ? <span>Valor: <b>{fmt(ev.monto_ref)}</b> neto</span> : null}
                 </div>
                 {ev.es_kit && (
@@ -432,6 +438,147 @@ function ReportarQuiebre({ esGerente, scope, tiendas, permitidas, nombreSuc, isM
             </button>
           </div>
         </div>
+      </div>
+    </div>
+  )
+}
+
+/* ─────────────────────────── Llegadas: compras en camino ─────────────────────────── */
+const TIENDAS_STOCK = [['suc-lg', 'La Granja'], ['suc-la', 'Los Ángeles'], ['suc-maipu', 'Maipú']]
+const FILTROS_LLEG = [
+  { k: 'camino', l: 'Con compra en camino' },
+  { k: 'quiebre_con', l: 'En quiebre · ya viene' },
+  { k: 'quiebre_sin', l: 'En quiebre · sin compra' },
+  { k: 'todos', l: 'Todos los productos' },
+]
+
+export function Llegadas({ esGerente, isMobile, scope, nombreSuc }) {
+  const [filas, setFilas] = useState([])
+  const [cargando, setCargando] = useState(true)
+  const [err, setErr] = useState('')
+  const [q, setQ] = useState('')
+  const [fil, setFil] = useState('camino')
+  const [soloFalta, setSoloFalta] = useState(false)
+  const [abierta, setAbierta] = useState(null)
+
+  useEffect(() => {
+    let vivo = true
+    traerTodo(() => supabase.from('v_com_arribos').select('*').order('sku'))
+      .then(d => { if (vivo) { setFilas(d); setCargando(false) } }, e => { if (vivo) { setErr(String(e?.message || e)); setCargando(false) } })
+    return () => { vivo = false }
+  }, [])
+
+  const st = (r, sid) => Math.max(0, Number(r.stock_tienda?.[sid]) || 0)
+  const k = useMemo(() => {
+    const camino = filas.filter(r => +r.en_camino > 0)
+    return {
+      camino: camino.length,
+      pronto: camino.filter(r => r.proxima_llegada && diasHasta(r.proxima_llegada) <= 15).length,
+      vencida: camino.filter(r => !r.proxima_llegada).length,
+      qCon: filas.filter(r => r.en_quiebre && +r.en_camino > 0).length,
+      qSin: filas.filter(r => r.en_quiebre && !(+r.en_camino > 0)).length,
+    }
+  }, [filas])
+
+  const vis = useMemo(() => {
+    const t = norm(q).trim().split(/\s+/).filter(Boolean)
+    let out = filas.filter(r => fil === 'camino' ? +r.en_camino > 0 : fil === 'quiebre_con' ? r.en_quiebre && +r.en_camino > 0
+      : fil === 'quiebre_sin' ? r.en_quiebre && !(+r.en_camino > 0) : true)
+    if (t.length) { out = filas.filter(r => { const h = norm(r.sku + ' ' + r.producto); return t.every(x => h.includes(x)) }) }   // la búsqueda mira todo el catálogo
+    if (soloFalta && scope) out = out.filter(r => st(r, scope) <= 0)
+    const orden = r => r.proxima_llegada ? diasHasta(r.proxima_llegada) : +r.en_camino > 0 ? 5000 : 9000
+    return [...out].sort((a, b) => (b.en_quiebre - a.en_quiebre) || (orden(a) - orden(b)) || String(a.producto).localeCompare(String(b.producto)))
+  }, [filas, q, fil, soloFalta, scope])
+  const lista = vis.slice(0, 300)
+
+  const Llega = ({ r }) => {
+    if (!(+r.en_camino > 0)) return <span style={{ color: r.en_quiebre ? '#B42318' : GRIS, fontWeight: r.en_quiebre ? 700 : 400 }}>Sin compra en camino</span>
+    if (r.proxima_llegada) {
+      const d = diasHasta(r.proxima_llegada)
+      return <span><b style={{ color: NAVY }}>{fFechaA(r.proxima_llegada)}</b> <span style={{ color: d <= 15 ? '#047857' : GRIS, fontSize: 11.5 }}>{d === 0 ? 'hoy' : d === 1 ? 'mañana' : `en ${d} días`}</span></span>
+    }
+    return <Chip c="#B25E09" bg="#FFFAEB" title="La fecha estimada de la orden ya pasó y la mercadería no se ha recibido completa. Abastecimiento debe actualizarla.">Fecha vencida ({fFecha(r.primera_fecha)}) · por confirmar</Chip>
+  }
+  const Kpi = ({ l, v, sub, c = NAVY, onClick }) => (
+    <div onClick={onClick} style={{ background: '#fff', border: `1px solid ${BORDE}`, borderRadius: 10, padding: '10px 14px', minWidth: 150, flex: 1, cursor: onClick ? 'pointer' : 'default' }}>
+      <div style={{ fontSize: 10.5, textTransform: 'uppercase', letterSpacing: '.04em', color: GRIS, fontWeight: 700 }}>{l}</div>
+      <div style={{ fontSize: 22, fontWeight: 800, color: c, letterSpacing: '-0.02em' }}>{v}</div>
+      {sub && <div style={{ fontSize: 11.5, color: GRIS }}>{sub}</div>}
+    </div>
+  )
+  const cols = 6 + (scope ? 1 : TIENDAS_STOCK.length)
+
+  return (
+    <div>
+      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 12 }}>
+        <Kpi l="Productos con compra en camino" v={fN(k.camino)} onClick={() => { setFil('camino'); setQ('') }} />
+        <Kpi l="Llegan en 15 días o menos" v={fN(k.pronto)} c="#047857" sub="Según la fecha de la orden" />
+        <Kpi l="En quiebre · ya viene compra" v={fN(k.qCon)} c="#1D4E89" sub="Sin stock en la empresa, con orden en curso" onClick={() => { setFil('quiebre_con'); setQ('') }} />
+        <Kpi l="En quiebre · sin compra" v={fN(k.qSin)} c="#B42318" sub="No hay orden en camino" onClick={() => { setFil('quiebre_sin'); setQ('') }} />
+        <Kpi l="Fecha vencida" v={fN(k.vencida)} c="#B25E09" sub="Orden atrasada: fecha por confirmar" />
+      </div>
+
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 10 }}>
+        <input className="com-inp" style={{ width: isMobile ? '100%' : 320 }} placeholder="Buscar producto o código en todo el catálogo…" value={q} onChange={e => setQ(e.target.value)} />
+        {FILTROS_LLEG.map(f => (
+          <button key={f.k} onClick={() => { setFil(f.k); setQ('') }} style={{ border: `1px solid ${fil === f.k && !q ? NAVY : BORDE}`, background: fil === f.k && !q ? NAVY : '#fff', color: fil === f.k && !q ? '#fff' : NAVY, borderRadius: 8, padding: '7px 12px', fontSize: 12.5, fontWeight: 700, cursor: 'pointer' }}>{f.l}</button>
+        ))}
+        {scope && <label style={{ fontSize: 12.5, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+          <input type="checkbox" checked={soloFalta} onChange={e => setSoloFalta(e.target.checked)} /> Sólo lo que no tengo en {nombreSuc(scope)}
+        </label>}
+      </div>
+      {err && <div style={{ padding: 12, background: '#FEF2F2', color: '#B91C1C', borderRadius: 9, fontSize: 13, marginBottom: 10 }}>No se pudo cargar: {err}</div>}
+
+      <div style={{ background: '#fff', border: `1px solid ${BORDE}`, borderRadius: 10, overflow: 'auto' }}>
+        <table className="com" data-orden-propio="1">
+          <thead><tr>
+            <th>Producto</th>
+            {scope ? <th style={{ textAlign: 'right' }}>Stock {nombreSuc(scope)}</th> : TIENDAS_STOCK.map(([id, n]) => <th key={id} style={{ textAlign: 'right' }}>{n}</th>)}
+            <th style={{ textAlign: 'right' }}>CD Maipú</th><th style={{ textAlign: 'right' }}>Toda la empresa</th>
+            <th style={{ textAlign: 'right' }}>En camino</th><th>Llegada estimada</th><th>Órdenes</th>
+          </tr></thead>
+          <tbody>
+            {cargando && <tr><td colSpan={cols} style={{ textAlign: 'center', padding: 30, color: GRIS }}>Cargando…</td></tr>}
+            {!cargando && lista.length === 0 && <tr><td colSpan={cols} style={{ textAlign: 'center', padding: 30, color: GRIS }}>Sin productos para este filtro.</td></tr>}
+            {!cargando && lista.map(r => {
+              const ocs = Array.isArray(r.ocs) ? r.ocs : []
+              const ab = abierta === r.sku
+              const cel = n => <td style={{ textAlign: 'right', color: n > 0 ? '#1c1c1e' : '#B42318', fontWeight: n > 0 ? 400 : 700 }}>{fN(n)}</td>
+              return [
+                <tr key={r.sku} className={ocs.length ? 'click' : undefined} onClick={() => ocs.length && setAbierta(ab ? null : r.sku)}>
+                  <td style={{ maxWidth: 380 }}>
+                    <div style={{ fontWeight: 600 }}>{r.producto}{r.en_quiebre && <span style={{ marginLeft: 8 }}><Chip c="#B42318" bg="#FEF3F2" title={`Sin stock en ninguna bodega desde el ${fFecha(r.quiebre_desde)}`}>En quiebre</Chip></span>}</div>
+                    <div style={{ fontSize: 11, color: GRIS }}>{r.sku} · {r.tipo_producto}</div>
+                  </td>
+                  {scope ? cel(st(r, scope)) : TIENDAS_STOCK.map(([id]) => <td key={id} style={{ textAlign: 'right', color: st(r, id) > 0 ? '#1c1c1e' : '#c7c6d6' }}>{fN(st(r, id))}</td>)}
+                  {cel(st(r, 'suc-mp'))}
+                  {cel(Math.max(0, +r.stock_empresa || 0))}
+                  <td style={{ textAlign: 'right', fontWeight: 700, color: +r.en_camino > 0 ? '#1D4E89' : '#c7c6d6' }}>{+r.en_camino > 0 ? fN(r.en_camino) : '—'}</td>
+                  <td style={{ whiteSpace: 'nowrap' }}><Llega r={r} /></td>
+                  <td style={{ fontSize: 11.5, color: C1, fontWeight: 700, whiteSpace: 'nowrap' }}>{ocs.length ? `${r.n_oc} orden${r.n_oc === 1 ? '' : 'es'} ${ab ? '▴' : '▾'}` : ''}</td>
+                </tr>,
+                ab && <tr key={r.sku + '_d'}><td colSpan={cols} style={{ background: '#faf9ff', padding: '8px 14px' }}>
+                  {ocs.map((o, i) => {
+                    const d = o.fecha ? diasHasta(o.fecha) : null
+                    return <div key={i} style={{ display: 'flex', gap: 14, fontSize: 12.5, padding: '3px 0', flexWrap: 'wrap' }}>
+                      <b style={{ minWidth: 130 }}>{o.oc}</b>
+                      <span style={{ minWidth: 90 }}>{o.tipo}</span>
+                      <span style={{ minWidth: 150 }}>Etapa: {o.estado}</span>
+                      <span style={{ minWidth: 110 }}><b>{fN(o.pendiente)}</b> u por llegar</span>
+                      <span style={{ minWidth: 130 }}>Destino: {o.destino || '—'}</span>
+                      <span style={{ color: d != null && d < 0 ? '#B25E09' : '#1c1c1e' }}>{o.fecha ? `${fFechaA(o.fecha)}${d < 0 ? ` · venció hace ${-d} días` : ''}` : 'Sin fecha'}</span>
+                    </div>
+                  })}
+                </td></tr>,
+              ]
+            })}
+          </tbody>
+        </table>
+      </div>
+      <div style={{ fontSize: 12, color: GRIS, marginTop: 8, lineHeight: 1.5 }}>
+        {vis.length > lista.length && <>Se muestran 300 de {fN(vis.length)}; usa el buscador para acotar. </>}
+        La fecha es la <b>estimada de llegada al destino de la orden</b> (normalmente el CD Maipú); a la tienda llega después, con la reposición de Logística.
+        “Fecha vencida” significa que la orden está atrasada y Abastecimiento aún no actualiza la fecha: no la comprometas con el cliente.
       </div>
     </div>
   )
