@@ -173,7 +173,7 @@ export function QuiebresAbast({cu,irRepo}){
         emptyText="Sin quiebres medidos ni reportados en la ventana." onRowClick={irRepo?r=>irRepo(r.sku):undefined}/>
       <div style={{fontSize:12,color:SLATE,marginTop:8,lineHeight:1.5}}>
         <b>Cómo leerlo.</b> “Veces en quiebre de empresa” cuenta cada vez que el stock disponible sumado de todas las bodegas llegó a 0 según la foto diaria. Los reportes de tiendas sobre un kit se reparten en los componentes que faltaban.
-        Un reporte “sólo tienda” no es insumo de compra: había stock en la red y se resuelve con traslado. “Revisar inventario” indica que el sistema mostraba stock en la tienda.
+        Un reporte “sólo tienda” se resuelve con traslado si el CD tiene stock o si a otra tienda le sobra de verdad (“Redistribuir”). Si la otra tienda lo necesita para su propia venta, la falta cuenta para la compra. “Revisar inventario” indica que el sistema mostraba stock en la tienda.
       </div>
     </>}
 
