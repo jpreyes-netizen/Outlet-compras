@@ -16,6 +16,8 @@ import { supabase } from '../supabase'
      com-descuentos): lista = total de la línea + su descuento.
    · Perfiles: ejecutivo (vendedor), jefe de tienda y gerente comercial. El
      coordinador se trata como ejecutivo o como jefe según Configuración.
+   · Una solicitud puede llevar varias categorías (22-dic-2026): cada una con su
+     cantidad, su tramo y su %. El detalle va en "categorias"; el resto es el total.
    ═══════════════════════════════════════════════════════════════════════════ */
 
 const C1 = '#5856D6'
@@ -56,7 +58,17 @@ const MOTIVO_D = { tabla_jefatura: 'Tabla de jefatura', competencia: 'Precio de 
 const ABIERTAS = ['pendiente_jefe', 'pendiente_gerente', 'aprobada', 'vencida']
 // Una aprobada cuya vigencia ya pasó se muestra vencida aunque el cron (cada 10 min) aún no la marque
 const estadoEf = s => (s?.estado === 'aprobada' && s.vence_at && new Date(s.vence_at) < new Date()) ? 'vencida' : s?.estado
-const montoDesc = s => Number(s.precio_lista || 0) * Number((s.pct_aprobado ?? s.pct_pedido) || 0) / 100
+// Desglose por categoría. Las solicitudes anteriores al 22-12-2026 traen una sola, en las columnas de la solicitud
+export const catsDe = s => (Array.isArray(s?.categorias) && s.categorias.length) ? s.categorias : [{
+  categoria: s.categoria, unidad: s.unidad, cantidad: s.cantidad, cantidad_bsale: s.cantidad_bsale, precio_lista: s.precio_lista,
+  pct_tabla_solicitante: s.pct_tabla_solicitante, pct_tabla_jefe: s.pct_tabla_jefe, pct_pedido: s.pct_pedido, pct_aprobado: s.pct_aprobado }]
+const descCat = (c, pct) => Number(c.precio_lista || 0) * Number(pct || 0) / 100
+const montoDesc = s => catsDe(s).reduce((a, c) => a + descCat(c, c.pct_aprobado ?? c.pct_pedido), 0)
+const conAprob = s => s.pct_aprobado !== null && s.pct_aprobado !== undefined
+const cantCat = c => `${fNum(c.cantidad)} ${c.unidad || ''}`.trim()
+// Dentro de la tabla de quien pide: lo aplica igual, no depende de la autorización
+const enSuTabla = c => Number(c.pct_pedido) <= Number(c.pct_tabla_solicitante)
+const autorizado = c => Number(c.pct_aprobado) > 0 ? `${fPct(c.pct_aprobado)} en ${c.categoria} (${cantCat(c)})` : `${c.categoria}: no autorizada, solo su tabla (${fPct(c.pct_tabla_solicitante)})`
 
 const ChipD = ({ estado }) => {
   const e = EST_D[estado] || { l: estado, c: '#8b88a8', bg: '#f2f2f7', ic: '' }
@@ -193,6 +205,12 @@ export function sugerirCategoria(tipo, producto) {
   return null
 }
 
+// Producto sin categoría en la tabla (perfil de siding, espuma…): entra con la elegida que más se le parece
+const catParecida = (l, elegidas) => {
+  const t = norm(`${l.tipo} ${l.producto}`)
+  return elegidas.find(c => norm(c).split(' ').some(p => p.length > 3 && t.includes(p.replace(/s$/, '')))) || elegidas[0] || ''
+}
+
 /* ─── Contador para la pestaña: lo que espera una acción tuya ─── */
 export function useDescPendientes({ cu, perfil }) {
   const [n, setN] = useState(0)
@@ -233,12 +251,10 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
   const [lineas, setLineas] = useState(null)
   const [errLineas, setErrLineas] = useState('')
   const [manual, setManual] = useState(false)
-  const [sel, setSel] = useState(() => new Set())
-  const [categoria, setCategoria] = useState('')
-  const [cantTxt, setCantTxt] = useState('')
-  const [cantEditada, setCantEditada] = useState(false)
-  const [listaManual, setListaManual] = useState('')
-  const [pctTxt, setPctTxt] = useState('')
+  const [elegidas, setElegidas] = useState([])   // categorías de la solicitud
+  const [asig, setAsig] = useState({})           // producto marcado (detalle_id) → categoría con que entra ('' = falta elegirla)
+  const [porCat, setPorCat] = useState({})       // lo escrito a mano en cada categoría: cant, lista (sin Bsale) y pct
+  const [pctTxt, setPctTxt] = useState('')       // % para todas; porCat[c].pct lo cambia en una
   const [motivo, setMotivo] = useState('tabla_jefatura')
   const [comp, setComp] = useState({ empresa: '', rut: '', fecha: hoyCL(), archivo: null, productos: '', precio: '', despacho: null, instalacion: null, plazo: '' })
   const setC = (k, v) => setComp(p => ({ ...p, [k]: v }))
@@ -279,48 +295,98 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
     return () => { vivo = false }
   }, [cot.id])
 
-  const elegirCategoria = c => {
-    setCategoria(c); setCantEditada(false); setCantTxt('')
-    if (lineas && !manual) setSel(new Set(lineas.filter(l => l.sugerida === c && !l.segunda && Number(l.total_lista) > 0).map(l => l.detalle_id)))
+  // Categorías que trae la cotización, la de mayor monto primero
+  const apta = l => !l.segunda && Number(l.total_lista) > 0
+  const catTabla = l => catsAct.some(c => c.categoria === l.sugerida) ? l.sugerida : ''
+  const enCot = useMemo(() => {
+    const m = {}
+    ;(lineas || []).forEach(l => { const c = apta(l) && catTabla(l); if (c) m[c] = (m[c] || 0) + Number(l.total_lista) })
+    return Object.entries(m).map(([c, lista]) => ({ c, lista })).sort((x, y) => y.lista - x.lista)
+    // eslint-disable-next-line
+  }, [lineas, catsAct])
+
+  const mod = (c, v) => setPorCat(p => ({ ...p, [c]: { ...p[c], ...v } }))
+  // Al agregar una categoría se marcan solos sus productos, y los que esperaban categoría
+  const agregarCat = cs => {
+    const nuevas = [].concat(cs).filter(c => c && !elegidas.includes(c))
+    if (!nuevas.length) return
+    const n = { ...asig }
+    ;(lineas || []).forEach(l => {
+      if (n[l.detalle_id] === '') n[l.detalle_id] = catParecida(l, nuevas)
+      else if (n[l.detalle_id] === undefined && apta(l) && nuevas.includes(l.sugerida)) n[l.detalle_id] = l.sugerida
+    })
+    setAsig(n); setElegidas([...elegidas, ...nuevas])
   }
-  // Categoría inicial: la de mayor monto entre las sugeridas
+  const quitarCat = c => {
+    setElegidas(elegidas.filter(x => x !== c))
+    setAsig(Object.fromEntries(Object.entries(asig).filter(([, v]) => v !== c)))
+    setPorCat(p => { const r = { ...p }; delete r[c]; return r })
+  }
+  // Marca un producto con su categoría, la cambia o lo desmarca (c = undefined). Una categoría sin productos sale de la solicitud
+  const marcar = (l, c) => {
+    const antes = asig[l.detalle_id], n = { ...asig }
+    if (c === undefined) delete n[l.detalle_id]; else n[l.detalle_id] = c
+    const sale = antes && !Object.values(n).includes(antes)
+    setAsig(n)
+    setElegidas([...elegidas.filter(x => !(sale && x === antes)), ...(c && !elegidas.includes(c) ? [c] : [])])
+    setPorCat(p => {   // cambió lo marcado: la cantidad vuelve a salir de Bsale
+      const r = { ...p }
+      ;[antes, c].forEach(x => { if (x && r[x]) r[x] = { ...r[x], cantEditada: false } })
+      if (sale) delete r[antes]
+      return r
+    })
+  }
+  const alternar = l => {
+    if (asig[l.detalle_id] !== undefined) { marcar(l); return }
+    const espera = elegidas.find(c => !Object.values(asig).includes(c))   // elegida a mano y aún sin productos
+    marcar(l, espera || catTabla(l) || catParecida(l, elegidas))
+  }
+  const pctParaTodas = v => { setPctTxt(v); setPorCat(p => Object.fromEntries(Object.entries(p).map(([c, x]) => [c, { ...x, pct: undefined }]))) }
+  // Parte con la categoría de mayor monto; las demás se agregan con un clic
   useEffect(() => {
-    if (!lineas || !catsAct.length || categoria) return
-    const acc = {}
-    lineas.forEach(l => { if (l.sugerida && !l.segunda && Number(l.total_lista) > 0 && catsAct.some(c => c.categoria === l.sugerida)) acc[l.sugerida] = (acc[l.sugerida] || 0) + Number(l.total_lista) })
-    const mejor = Object.entries(acc).sort((a, b) => b[1] - a[1])[0]
-    if (mejor) elegirCategoria(mejor[0])
+    if (lineas && catsAct.length && !elegidas.length && enCot[0]) agregarCat(enCot[0].c)
     // eslint-disable-next-line
   }, [lineas, catsAct.length])
-  const toggle = id => { setSel(s => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n }); setCantEditada(false) }
 
-  const cat = catsAct.find(c => c.categoria === categoria) || null
-  const selLs = (lineas || []).filter(l => sel.has(l.detalle_id))
-  const qtyBsale = selLs.reduce((s, l) => s + Number(l.cantidad || 0), 0)
-  const factor = cat && cat.factor_bsale !== null && cat.factor_bsale !== undefined ? Number(cat.factor_bsale) : null
-  const cantSug = !manual && factor ? Math.round((qtyBsale / factor) * 100) / 100 : null
-  const cantidad = (cantEditada || cantSug === null) ? numIn(cantTxt) : cantSug
-  const listaBsale = selLs.reduce((s, l) => s + Number(l.total_lista || 0), 0)
-  const precioLista = manual ? montoIn(listaManual) : listaBsale
-  const descActual = selLs.reduce((s, l) => s + Number(l.descuento_total || 0), 0)
-  const pctActual = listaBsale > 0 ? Math.round((descActual / listaBsale) * 10000) / 100 : 0
-  const pct = numIn(pctTxt)
-  const tr = cat ? tramoDe(tramos, cat.categoria, cantidad) : null
-  const pctMia = perfilD === 'jefe' ? Number(tr?.pct_jefe || 0) : Number(tr?.pct_ejecutivo || 0)
+  // Una fila por categoría: su cantidad, su tramo de la tabla, su precio de lista y su %
+  const filas = elegidas.map(nombre => {
+    const cat = catsAct.find(c => c.categoria === nombre) || { unidad: '' }
+    const x = porCat[nombre] || {}
+    const ls = (lineas || []).filter(l => asig[l.detalle_id] === nombre)
+    const suma = k => ls.reduce((t, l) => t + Number(l[k] || 0), 0)
+    const factor = cat.factor_bsale !== null && cat.factor_bsale !== undefined ? Number(cat.factor_bsale) : null
+    const qtyBsale = suma('cantidad')
+    const cantSug = !manual && factor ? Math.round((qtyBsale / factor) * 100) / 100 : null
+    const cantidad = (x.cantEditada || cantSug === null) ? numIn(x.cant) : cantSug
+    const lista = manual ? montoIn(x.lista) : suma('total_lista')
+    const tr = tramoDe(tramos, nombre, cantidad)
+    const pctJefe = Number(tr?.pct_jefe || 0)
+    const tabla = perfilD === 'jefe' ? pctJefe : Number(tr?.pct_ejecutivo || 0)
+    const pctEsc = x.pct ?? pctTxt
+    const pct = numIn(pctEsc)
+    return { nombre, cat, x, ls, factor, qtyBsale, cantSug, cantidad, lista, tr, pctJefe, tabla, pctEsc, pct, desc: lista * pct / 100, descActual: suma('descuento_total'),
+      enTabla: pct > 0 && cantidad > 0 && pct <= tabla, ajenas: ls.filter(l => l.sugerida !== nombre) }
+  })
+  const varias = filas.length > 1
+  const total = k => filas.reduce((t, f) => t + f[k], 0)
+  const precioLista = total('lista'), descPedido = total('desc')
+  const pct = precioLista > 0 ? Math.round((descPedido / precioLista) * 10000) / 100 : 0
+  const pctParejo = filas.every(f => f.pctEsc === filas[0].pctEsc)
+  const sinCat = (lineas || []).filter(l => asig[l.detalle_id] === '')
   const topeJ = Number(prm?.tope_comp_jefe ?? 10)
   const topeG = Number(prm?.tope_comp_gerente ?? 20)
   const diasComp = Number(prm?.dias_cot_competencia ?? 15)
   const compPrecio = montoIn(comp.precio)
   const pctComp = motivo === 'competencia' && compPrecio > 0 && precioLista > 0 ? Math.round((1 - compPrecio / precioLista) * 10000) / 100 : null
-  const haySegunda = selLs.some(l => l.segunda)
-  const otraCat = cat ? selLs.filter(l => l.sugerida !== cat.categoria) : []
 
+  // La resuelve quien pueda autorizar todas las que pasan la tabla de quien pide
   let destino = null, bloqueo = ''
-  if (pct > 0 && cat && cantidad > 0) {
-    if (pct <= pctMia) bloqueo = `Está dentro de tu tabla (${fPct(pctMia)} para ${fNum(cantidad)} ${cat.unidad}): aplícalo directo en Bsale, sin solicitud.`
-    else if (motivo === 'competencia' && pct > topeG) bloqueo = perfilD === 'jefe' ? `Por precio de la competencia se autoriza hasta ${fPct(topeG)}.` : 'Ese % pasa lo que se autoriza por precio de la competencia: pide uno menor.'   // el ejecutivo no necesita conocer los topes
-    else if (motivo === 'competencia') destino = perfilD === 'ejecutivo' && pct <= topeJ ? 'jefe' : 'gerente'
-    else destino = perfilD === 'ejecutivo' && pct <= Number(tr?.pct_jefe || 0) ? 'jefe' : 'gerente'
+  if (filas.length && filas.every(f => f.pct > 0 && f.cantidad > 0)) {
+    const fuera = filas.filter(f => !f.enTabla)
+    if (!fuera.length) bloqueo = varias ? 'Todo lo que pides está dentro de tu tabla: aplícalo directo en Bsale, sin solicitud.'
+      : `Está dentro de tu tabla (${fPct(filas[0].tabla)} para ${fNum(filas[0].cantidad)} ${filas[0].cat.unidad}): aplícalo directo en Bsale, sin solicitud.`
+    else if (motivo === 'competencia' && fuera.some(f => f.pct > topeG)) bloqueo = perfilD === 'jefe' ? `Por precio de la competencia se autoriza hasta ${fPct(topeG)}.` : 'Ese % pasa lo que se autoriza por precio de la competencia: pide uno menor.'   // el ejecutivo no necesita conocer los topes
+    else destino = perfilD === 'ejecutivo' && fuera.every(f => f.pct <= (motivo === 'competencia' ? topeJ : f.pctJefe)) ? 'jefe' : 'gerente'
   }
   const slaTxt = m => (Number(m) % 60 === 0 ? `${Number(m) / 60} ${Number(m) === 60 ? 'hora' : 'horas'}` : `${m} minutos`)
   const destinoTxt = destino === 'jefe' ? `Jefe de tienda · plazo de respuesta ${slaTxt(prm?.sla_jefe_min ?? 30)}` : destino === 'gerente' ? `Gerente comercial · plazo de respuesta ${slaTxt(prm?.sla_gerente_min ?? 60)}` : ''
@@ -328,12 +394,16 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
   const validar = () => {
     if (!perfilD) return 'Tu usuario no está vinculado a un vendedor de Bsale. Pide a gerencia comercial que active tu ficha.'
     if (perfilD === 'gerente') return 'El gerente comercial aplica el descuento directo en Bsale: no necesita pedir autorización.'
-    if (!cat) return 'Elige la categoría de la tabla.'
-    if (!manual && !selLs.length) return 'Marca los productos de la cotización que entran en la solicitud.'
-    if (haySegunda) return 'Los productos de segunda selección o descontinuados no tienen descuento: desmárcalos.'
-    if (!(cantidad > 0)) return `Ingresa la cantidad en ${cat.unidad}.`
-    if (!(precioLista > 0)) return 'Falta el precio de lista con IVA.'
-    if (!(pct > 0)) return 'Ingresa el % de descuento que pides.'
+    if ((lineas || []).some(l => l.segunda && asig[l.detalle_id] !== undefined)) return 'Los productos de segunda selección o descontinuados no tienen descuento: desmárcalos.'
+    if (sinCat.length) return `Elige la categoría de ${sinCat.map(l => l.producto).slice(0, 2).join(' y ')}${sinCat.length > 2 ? ` y ${sinCat.length - 2} más` : ''}, en la lista de productos.`
+    if (!filas.length) return 'Elige al menos una categoría de la tabla.'
+    for (const f of filas) {
+      const de = varias ? ` de ${f.nombre}` : ''
+      if (!manual && !f.ls.length) return varias ? `Marca los productos de ${f.nombre} o quítala de la solicitud.` : 'Marca los productos de la cotización que entran en la solicitud.'
+      if (!(f.cantidad > 0)) return `Ingresa la cantidad${de} en ${f.cat.unidad}.`
+      if (!(f.lista > 0)) return `Falta el precio de lista con IVA${de}.`
+      if (!(f.pct > 0)) return varias ? `Ingresa el % de descuento en ${f.nombre}.` : 'Ingresa el % de descuento que pides.'
+    }
     if (bloqueo) return bloqueo
     if (motivo === 'competencia') {
       if (!limpiaEmpresa(comp.empresa)) return 'Escribe el nombre de la empresa de la competencia.'
@@ -366,11 +436,12 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
         const { error: eUp } = await supabase.storage.from('com-descuentos').upload(path, f, { contentType: f.type || undefined, upsert: false })
         if (eUp) throw new Error('No se pudo subir el archivo: ' + eUp.message)
       }
+      const orden = [...filas].sort((x, y) => y.lista - x.lista)
       const p = {
-        cot_id: cot.id, categoria, cantidad, precio_lista: precioLista, precio_fuente: manual ? 'manual' : 'bsale',
-        pct_actual_cot: manual ? null : pctActual, pct_pedido: pct, motivo, comentario: comentario.trim() || null,
-        lineas: selLs.map(l => ({ sku: l.sku, producto: l.producto, variante: l.variante, tipo: l.tipo, sugerida: l.sugerida || null, cantidad: l.cantidad,
-          precio_lista_unit: l.precio_lista_unit, total_lista: l.total_lista, descuento_pct: l.descuento_pct, total: l.total })),
+        cot_id: cot.id, precio_fuente: manual ? 'manual' : 'bsale', motivo, comentario: comentario.trim() || null,
+        categorias: orden.map(f => ({ categoria: f.nombre, cantidad: f.cantidad, precio_lista: f.lista, pct_pedido: f.pct })),
+        lineas: orden.flatMap(f => f.ls.map(l => ({ categoria: f.nombre, sku: l.sku, producto: l.producto, variante: l.variante, tipo: l.tipo, sugerida: l.sugerida || null, cantidad: l.cantidad,
+          precio_lista_unit: l.precio_lista_unit, total_lista: l.total_lista, descuento_pct: l.descuento_pct, total: l.total }))),
       }
       if (motivo === 'competencia') Object.assign(p, {
         comp_empresa: limpiaEmpresa(comp.empresa), comp_rut: comp.rut.trim() || null,
@@ -395,7 +466,7 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
         <div style={{ fontSize: 34 }}>📨</div>
         <div style={{ fontSize: 18, fontWeight: 800, marginTop: 4 }}>Solicitud {sd(creada.numero)} enviada</div>
         <div style={{ fontSize: 13, color: '#5a5a6e', marginTop: 6 }}>
-          {fPct(creada.pct_pedido)} en {creada.categoria} · cotización #{creada.cot_numero}
+          {catsDe(creada).map(c => `${fPct(c.pct_pedido)} en ${c.categoria}`).join(' + ')} · cotización #{creada.cot_numero}
         </div>
         <div style={{ margin: '14px 0', display: 'inline-block' }}><ChipD estado={creada.estado} /></div>
         <Aviso tono="info">
@@ -428,23 +499,30 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
       {lineas === null ? <div style={{ fontSize: 12.5, color: '#8b88a8', padding: '10px 0' }}>Trayendo la cotización desde Bsale…</div>
         : manual ? (
           <Aviso tono="warn">
-            No se pudo leer la cotización en Bsale{errLineas ? ` (${errLineas})` : ''}. Ingresa la cantidad y el precio de lista con IVA a mano: la solicitud quedará marcada como "precio ingresado a mano" para quien la apruebe.
+            No se pudo leer la cotización en Bsale{errLineas ? ` (${errLineas})` : ''}. Elige las categorías e ingresa la cantidad y el precio de lista con IVA a mano: la solicitud quedará marcada como "precio ingresado a mano" para quien la apruebe.
           </Aviso>
         ) : (
           <div style={{ border: '1px solid #eceaf6', borderRadius: 10, overflow: 'auto', maxHeight: 230, marginBottom: 10 }}>
             <table className="com" data-orden-propio="1">
-              <thead><tr><th style={{ width: 28 }}></th><th>Producto</th><th>Sugerida</th><th style={{ textAlign: 'right' }}>Cant.</th><th style={{ textAlign: 'right' }}>Lista c/IVA</th><th style={{ textAlign: 'right' }}>Desc. en Bsale</th></tr></thead>
+              <thead><tr><th style={{ width: 28 }}></th><th>Producto</th><th>Categoría</th><th style={{ textAlign: 'right' }}>Cant.</th><th style={{ textAlign: 'right' }}>Lista c/IVA</th><th style={{ textAlign: 'right' }}>Desc. en Bsale</th></tr></thead>
               <tbody>
                 {lineas.map(l => {
                   const sinPrecio = !(Number(l.total_lista) > 0)
+                  const con = asig[l.detalle_id], marcado = con !== undefined
                   return (
-                    <tr key={l.detalle_id} className={sinPrecio ? undefined : 'click'} onClick={() => !sinPrecio && toggle(l.detalle_id)} style={{ opacity: sinPrecio ? 0.5 : 1, background: sel.has(l.detalle_id) ? '#5856D610' : undefined }}>
-                      <td><input type="checkbox" checked={sel.has(l.detalle_id)} disabled={sinPrecio} onChange={() => toggle(l.detalle_id)} onClick={e => e.stopPropagation()} /></td>
+                    <tr key={l.detalle_id} className={sinPrecio ? undefined : 'click'} onClick={() => !sinPrecio && alternar(l)} style={{ opacity: sinPrecio ? 0.5 : 1, background: marcado ? '#5856D610' : undefined }}>
+                      <td><input type="checkbox" checked={marcado} disabled={sinPrecio} onChange={() => alternar(l)} onClick={e => e.stopPropagation()} /></td>
                       <td style={{ maxWidth: 300 }}>
                         <div style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{l.producto}{l.variante && !/^\d+$/.test(l.variante) ? ` · ${l.variante}` : ''}</div>
                         <div style={{ fontSize: 10.5, color: l.segunda ? '#B91C1C' : '#8b88a8' }}>{l.sku}{l.tipo ? ` · ${l.tipo}` : ''}{l.segunda ? ' · 2da selección / descontinuado: sin descuento' : ''}{sinPrecio ? ' · sin precio (promoción)' : ''}</div>
                       </td>
-                      <td style={{ fontSize: 11, color: '#5a5a6e' }}>{l.sugerida || '—'}</td>
+                      <td style={{ fontSize: 11, color: '#5a5a6e' }}>{!marcado ? (l.sugerida || '—') : (
+                        <select value={con} onChange={e => marcar(l, e.target.value)} onClick={e => e.stopPropagation()} aria-label={`Categoría de ${l.producto}`} title="Categoría con que entra en la solicitud"
+                          style={{ maxWidth: 190, padding: '3px 4px', borderRadius: 6, border: con ? '1px solid #dcd9f2' : '1px solid #B25E09', background: '#fff', color: con ? C2 : '#B25E09', fontSize: 11.5, fontWeight: 700, cursor: 'pointer' }}>
+                          {!con && <option value="">Elige la categoría…</option>}
+                          {catsAct.map(c => <option key={c.categoria} value={c.categoria}>{c.categoria}</option>)}
+                        </select>
+                      )}</td>
                       <td style={{ textAlign: 'right' }}>{fNum(l.cantidad)}</td>
                       <td style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{fmt(l.total_lista)}</td>
                       <td style={{ textAlign: 'right', color: Number(l.descuento_pct) > 0 ? '#B25E09' : '#c9c7dd' }}>{Number(l.descuento_pct) > 0 ? fPct(l.descuento_pct) : '—'}</td>
@@ -456,38 +534,74 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
           </div>
         )}
 
-      {/* 2 · Categoría, cantidad y precio */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(200px,1fr))', gap: '0 12px' }}>
-        <Campo l="Categoría (tabla de descuentos)">
-          <select className="com-inp" value={categoria} onChange={e => elegirCategoria(e.target.value)}>
-            <option value="">Elige…</option>
-            {catsAct.map(c => <option key={c.categoria} value={c.categoria}>{c.categoria}</option>)}
-          </select>
-        </Campo>
-        <Campo l={`Cantidad${cat ? ` (${cat.unidad})` : ''}`}
-          ayuda={cat && !manual && factor && factor !== 1 ? `${fNum(qtyBsale)} unidades en Bsale ÷ ${fNum(factor)} = ${fNum(cantSug)} ${cat.unidad}` : (cat && !manual && factor === null ? 'Bsale vende por unidad: ingresa la cantidad en cajas.' : null)}>
-          <input className="com-inp" inputMode="decimal" value={(cantEditada || cantSug === null) ? cantTxt : String(cantSug)}
-            onChange={e => { setCantEditada(true); setCantTxt(e.target.value) }} placeholder={cat ? cat.unidad : ''} />
-        </Campo>
-        <Campo l="Precio de lista con IVA" ayuda={manual ? 'Ingresado a mano' : (pctActual > 0 ? `La cotización ya trae ${fPct(pctActual)} de descuento en estas líneas` : 'Desde la cotización en Bsale')}>
-          {manual
-            ? <input className="com-inp" inputMode="numeric" value={listaManual} onChange={e => setListaManual(e.target.value)} placeholder="$" />
-            : <div className="com-inp" style={{ background: '#f7f7fb', fontWeight: 800 }}>{fmt(precioLista)}</div>}
-        </Campo>
+      {/* 2 · Categorías: una o varias, cada una con su cantidad y su tramo */}
+      <div style={{ fontSize: 12, fontWeight: 800, color: '#3a3a3c', margin: '6px 0 6px' }}>2 · Categorías <span style={{ fontWeight: 500, color: '#8b88a8' }}>· elige una o varias; cada una usa su propio tramo de la tabla</span></div>
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 8 }}>
+        {[...enCot, ...elegidas.filter(c => !enCot.some(x => x.c === c)).map(c => ({ c }))].map(({ c, lista }) => {
+          const on = elegidas.includes(c)
+          return (
+            <button key={c} type="button" role="checkbox" aria-checked={on} onClick={() => on ? quitarCat(c) : agregarCat(c)}
+              style={{ padding: '7px 11px', borderRadius: 8, fontSize: 12.5, fontWeight: 700, cursor: 'pointer', border: on ? `2px solid ${C1}` : '1px dashed #c9c7dd', background: on ? '#5856D612' : '#fff', color: on ? C2 : '#5a5a6e' }}>
+              {on ? '✓' : '＋'} {c}{lista ? <span style={{ fontWeight: 500 }}> · {fmt(lista)}</span> : null}
+            </button>
+          )
+        })}
+        {enCot.length > 1 && enCot.some(x => !elegidas.includes(x.c)) && (
+          <button type="button" onClick={() => agregarCat(enCot.map(x => x.c))} style={{ padding: '7px 11px', borderRadius: 8, fontSize: 12.5, fontWeight: 800, cursor: 'pointer', border: 'none', background: '#eceaf6', color: C2 }}>Todas ({enCot.length})</button>
+        )}
+        <select className="com-inp" aria-label="Agregar otra categoría" value="" onChange={e => agregarCat(e.target.value)} style={{ width: 148, padding: '7px 8px', fontSize: 12.5, color: '#5a5a6e' }}>
+          <option value="">{enCot.length || elegidas.length ? 'Otra categoría…' : 'Elige la categoría…'}</option>
+          {catsAct.filter(c => !elegidas.includes(c.categoria) && !enCot.some(x => x.c === c.categoria)).map(c => <option key={c.categoria} value={c.categoria}>{c.categoria}</option>)}
+        </select>
       </div>
-      {cat?.nota && <Aviso tono="info">{cat.nota}</Aviso>}
-      {otraCat.length > 0 && <Aviso tono="warn">{otraCat.length === 1 ? 'Un producto marcado no parece' : `${otraCat.length} productos marcados no parecen`} de {cat.categoria} ({otraCat.slice(0, 2).map(l => l.producto).join(', ')}{otraCat.length > 2 ? '…' : ''}). El tramo se calcula con la cantidad de una sola categoría: quien aprueba verá esta advertencia.</Aviso>}
-      {cat && cantSug !== null && cantEditada && cantidad > 0 && Math.abs(cantidad - cantSug) > 0.01 && <Aviso tono="warn">Cambiaste la cantidad: la cotización trae {fNum(cantSug)} {cat.unidad} y pides con {fNum(cantidad)}. Quien aprueba verá las dos.</Aviso>}
-      {cat && cantidad > 0 && (
-        <div style={{ fontSize: 12.5, color: '#16213E', background: '#f3f6ff', border: '1px solid #dfe4fb', borderRadius: 9, padding: '7px 11px', marginBottom: 10 }}>
-          Tu tabla para {fNum(cantidad)} {cat.unidad}: <b>{fPct(pctMia)}</b>{tr ? ` (tramo ${tramoTxt(tr)})` : ' (bajo el primer tramo)'}. Hasta ahí lo aplicas tú en Bsale.
+      {filas.length > 0 && (
+        <div style={{ border: '1px solid #eceaf6', borderRadius: 10, overflow: 'auto', marginBottom: 10 }}>
+          <table className="com" data-orden-propio="1">
+            <thead><tr><th>Categoría</th><th>Cantidad</th><th style={{ textAlign: 'right' }}>Lista c/IVA</th><th style={{ textAlign: 'right' }}>Tu tabla</th><th style={{ textAlign: 'right' }}>% pedido</th><th style={{ textAlign: 'right' }}>Descuento</th></tr></thead>
+            <tbody>
+              {filas.map(f => {
+                const chico = { fontSize: 10.5, color: '#8b88a8', fontWeight: 500 }
+                const pctCot = f.lista > 0 && !manual ? Math.round((f.descActual / f.lista) * 10000) / 100 : 0
+                return (
+                  <tr key={f.nombre}>
+                    <td style={{ fontWeight: 800 }}>{f.nombre}{f.cat.nota && <div style={chico}>{f.cat.nota}</div>}
+                      {!manual && !f.ls.length && <div style={{ ...chico, color: '#B25E09', fontWeight: 700 }}>Marca sus productos en la lista</div>}</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      <input className="com-inp" inputMode="decimal" aria-label={`Cantidad de ${f.nombre}`} value={(f.x.cantEditada || f.cantSug === null) ? (f.x.cant ?? '') : String(f.cantSug)}
+                        onChange={e => mod(f.nombre, { cant: e.target.value, cantEditada: true })} style={{ width: 78, padding: '6px 8px' }} /> {f.cat.unidad}
+                      {!manual && f.factor && f.factor !== 1 && <div style={chico}>{fNum(f.qtyBsale)} en Bsale ÷ {fNum(f.factor)} = {fNum(f.cantSug)}</div>}
+                      {!manual && f.factor === null && <div style={chico}>Bsale vende por unidad: ingrésala en {f.cat.unidad}</div>}
+                    </td>
+                    <td style={{ textAlign: 'right', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
+                      {manual ? <input className="com-inp" inputMode="numeric" aria-label={`Precio de lista de ${f.nombre}`} value={f.x.lista ?? ''} onChange={e => mod(f.nombre, { lista: e.target.value })} placeholder="$" style={{ width: 120, padding: '6px 8px', textAlign: 'right' }} /> : fmt(f.lista)}
+                      {pctCot > 0 && <div style={chico}>ya trae {fPct(pctCot)} de descuento</div>}
+                    </td>
+                    <td style={{ textAlign: 'right' }}>{f.cantidad > 0 ? <><b>{fPct(f.tabla)}</b><div style={{ ...chico, whiteSpace: 'nowrap' }}>{f.tr ? tramoTxt(f.tr) : 'bajo el primer tramo'}</div></> : '—'}</td>
+                    <td style={{ textAlign: 'right', fontWeight: 800 }}>
+                      {varias ? <input className="com-inp" inputMode="decimal" aria-label={`% pedido en ${f.nombre}`} value={f.pctEsc} onChange={e => mod(f.nombre, { pct: e.target.value })} placeholder="%" style={{ width: 66, padding: '6px 8px', textAlign: 'right', fontWeight: 800 }} /> : f.pct > 0 ? fPct(f.pct) : '—'}
+                      {varias && f.enTabla && <div style={{ ...chico, color: '#1D7A3E', whiteSpace: 'nowrap' }}>dentro de tu tabla</div>}
+                    </td>
+                    <td style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{f.desc > 0 ? fmt(f.desc) : '—'}</td>
+                  </tr>
+                )
+              })}
+              {varias && (
+                <tr style={{ background: '#faf9ff', fontWeight: 800 }}>
+                  <td colSpan={2}>Total de la solicitud</td><td style={{ textAlign: 'right' }}>{fmt(precioLista)}</td><td></td>
+                  <td style={{ textAlign: 'right' }}>{pct > 0 ? fPct(pct) : '—'}</td><td style={{ textAlign: 'right' }}>{descPedido > 0 ? fmt(descPedido) : '—'}</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
         </div>
       )}
+      {filas.filter(f => f.ajenas.length > 0).map(f => <Aviso key={f.nombre} tono="warn">{f.ajenas.length === 1 ? 'Un producto marcado no parece' : `${f.ajenas.length} productos marcados no parecen`} de {f.nombre} ({f.ajenas.slice(0, 2).map(l => l.producto).join(', ')}{f.ajenas.length > 2 ? '…' : ''}). Si {f.ajenas.length === 1 ? 'va' : 'van'} en otra categoría, cámbiala en la lista de productos: de eso depende el tramo, y quien aprueba verá esta advertencia.</Aviso>)}
+      {filas.filter(f => f.cantSug !== null && f.x.cantEditada && f.cantidad > 0 && Math.abs(f.cantidad - f.cantSug) > 0.01).map(f => <Aviso key={f.nombre} tono="warn">Cambiaste la cantidad{varias ? ` de ${f.nombre}` : ''}: la cotización trae {fNum(f.cantSug)} {f.cat.unidad} y pides con {fNum(f.cantidad)}. Quien aprueba verá las dos.</Aviso>)}
 
       {/* 3 · Descuento y motivo */}
       <div style={{ display: 'grid', gridTemplateColumns: 'minmax(150px,200px) 1fr', gap: '0 12px', alignItems: 'start' }}>
-        <Campo l="% de descuento pedido">
-          <input className="com-inp" inputMode="decimal" value={pctTxt} onChange={e => setPctTxt(e.target.value)} placeholder="Ej: 8" style={{ fontWeight: 800, fontSize: 15 }} />
+        <Campo l={varias ? '% de descuento para todas' : '% de descuento pedido'} ayuda={varias ? 'O uno por uno, en la tabla.' : null}>
+          <input className="com-inp" inputMode="decimal" value={pctParejo ? (filas[0]?.pctEsc ?? pctTxt) : ''} onChange={e => pctParaTodas(e.target.value)} placeholder={pctParejo ? 'Ej: 8' : 'Distintos'} style={{ fontWeight: 800, fontSize: 15 }} />
         </Campo>
         <Campo l="Motivo">
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -538,10 +652,10 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
       </Campo>
 
       {/* Resumen y destino */}
-      {cat && pct > 0 && precioLista > 0 && (
+      {descPedido > 0 && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(140px,1fr))', gap: 8, marginBottom: 10 }}>
-          <Kpi l="Descuento pedido" v={fmt(precioLista * pct / 100)} sub={fPct(pct)} />
-          <Kpi l="Precio final c/IVA" v={fmt(precioLista * (1 - pct / 100))} c="#1D7A3E" />
+          <Kpi l="Descuento pedido" v={fmt(descPedido)} sub={varias ? `${fPct(pct)} de ${fmt(precioLista)}` : fPct(pct)} />
+          <Kpi l="Precio final c/IVA" v={fmt(precioLista - descPedido)} c="#1D7A3E" />
           <Kpi l="Va a" v={bloqueo ? '—' : destino === 'jefe' ? 'Jefe de tienda' : destino === 'gerente' ? 'Gerente' : '—'} c={destino === 'gerente' ? '#9A3412' : C2} sub={bloqueo ? null : destinoTxt.split('·')[1]} />
         </div>
       )}
@@ -571,14 +685,23 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
   const esJefeSuc = perfilD === 'jefe' && s.sucursal_id === sucDelJefe(perfil)
   const mia = s.solicitante_id === cu?.id
   const puedeDecidir = !mia && ((s.estado === 'pendiente_jefe' && (esGer || esJefeSuc)) || (s.estado === 'pendiente_gerente' && esGer))
-  const cap = esGer ? (s.motivo === 'competencia' ? Number(prm?.tope_comp_gerente ?? 20) : Number(s.pct_pedido))
-    : (s.motivo === 'competencia' ? Number(prm?.tope_comp_jefe ?? 10) : Number(s.pct_tabla_jefe))
-  const maxAprob = Math.min(Number(s.pct_pedido), cap)
+  const cats = catsDe(s), varias = cats.length > 1
+  // Se resuelve cada categoría que pasa la tabla de quien pide, hasta el tope de quien mira
+  const porResolver = varias ? cats.filter(c => !enSuTabla(c)) : cats
+  const topeDe = c => esGer ? (s.motivo === 'competencia' ? Number(prm?.tope_comp_gerente ?? 20) : Number(c.pct_pedido))
+    : (s.motivo === 'competencia' ? Number(prm?.tope_comp_jefe ?? 10) : Number(c.pct_tabla_jefe))
+  const maxDe = c => Math.min(Number(c.pct_pedido), topeDe(c))
+  const sirve = c => maxDe(c) > (varias ? Number(c.pct_tabla_solicitante) : 0)
+  const puedeAprobar = porResolver.some(sirve)
+  const sobreTope = porResolver.filter(c => Number(c.pct_pedido) > topeDe(c))
   const puedeCerrar = (s.estado === 'aprobada' || s.estado === 'vencida') && (mia || esGer || esJefeSuc)
   const [ev, setEv] = useState([])
   const [costos, setCostos] = useState(null)
   const [accion, setAccion] = useState(null)
-  const [pctAp, setPctAp] = useState(maxAprob > 0 ? String(maxAprob) : '')
+  const [pctAp, setPctAp] = useState(() => Object.fromEntries(porResolver.map(c => [c.categoria, sirve(c) ? String(maxDe(c)) : varias ? '0' : ''])))
+  const setAp = (c, v) => setPctAp(p => ({ ...p, [c.categoria]: v }))
+  const descAprob = cats.reduce((a, c) => a + descCat(c, porResolver.includes(c) ? numIn(pctAp[c.categoria]) : c.pct_pedido), 0)
+  const pctAprob = Number(s.precio_lista) > 0 ? (descAprob / Number(s.precio_lista)) * 100 : 0
   const [coment, setComent] = useState('')
   const [resCierre, setResCierre] = useState('vendida')
   const [docTipo, setDocTipo] = useState('boleta')
@@ -586,6 +709,8 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
   const [guardando, setGuardando] = useState(false)
   const [err, setErr] = useState('')
   const [copiado, setCopiado] = useState(false)
+  const panel = useRef(null)
+  useEffect(() => { if (accion) panel.current?.scrollIntoView({ block: 'end' }) }, [accion])   // con varias categorías el botón quedaba bajo el borde
 
   useEffect(() => {
     supabase.from('com_desc_eventos').select('*').eq('solicitud_id', s.id).order('created_at')
@@ -599,17 +724,23 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
     supabase.from('v_inv_costo_sku').select('sku,costo_unit').in('sku', skus)
       .then(({ data }) => { const m = {}; (data || []).forEach(x => { m[x.sku] = Number(x.costo_unit || 0) }); setCostos(m) }, () => setCostos({}))
   }, [s.id, esGer])
-  const costoTot = (s.lineas || []).reduce((a, l) => a + (costos?.[l.sku] || 0) * Number(l.cantidad || 0), 0)
+  const lineasDe = c => varias ? (s.lineas || []).filter(l => l.categoria === c.categoria) : (s.lineas || [])
+  const costoDe = ls => ls.reduce((a, l) => a + (costos?.[l.sku] || 0) * Number(l.cantidad || 0), 0)
+  const costoTot = costoDe(s.lineas || [])
   const lineasSinCosto = (s.lineas || []).filter(l => !(costos?.[l.sku] > 0)).length
-  const netoLista = Number(s.precio_lista || 0) / 1.19
-  const margen = d => (netoLista > 0 && costoTot > 0) ? (1 - costoTot / (netoLista * (1 - Number(d || 0) / 100))) * 100 : null
+  const margenDe = (lista, desc, costo) => { const neto = (Number(lista || 0) - desc) / 1.19; return neto > 0 && costo > 0 ? (1 - costo / neto) * 100 : null }
+  const margen = campo => margenDe(s.precio_lista, campo ? cats.reduce((a, c) => a + descCat(c, c[campo]), 0) : 0, costoTot)
   const colMargen = m => m === null ? '#8b88a8' : m < 0 ? '#B91C1C' : m < 15 ? '#B25E09' : '#1D7A3E'
 
   const ejecutar = async () => {
     setErr(''); setGuardando(true)
     try {
       let r
-      if (accion === 'aprobar') r = await supabase.rpc('com_desc_decidir', { p_id: s.id, p_accion: 'aprobar', p_pct: numIn(pctAp), p_comentario: coment.trim() || null })
+      if (accion === 'aprobar' && varias) {
+        const falta = porResolver.find(c => String(pctAp[c.categoria] ?? '').trim() === '')
+        if (falta) throw new Error(`Escribe el % a aprobar en ${falta.categoria} (0 si no lo autorizas).`)
+        r = await supabase.rpc('com_desc_decidir', { p_id: s.id, p_accion: 'aprobar', p_pct: null, p_comentario: coment.trim() || null, p_categorias: porResolver.map(c => ({ categoria: c.categoria, pct: numIn(pctAp[c.categoria]) })) })
+      } else if (accion === 'aprobar') r = await supabase.rpc('com_desc_decidir', { p_id: s.id, p_accion: 'aprobar', p_pct: numIn(pctAp[s.categoria]), p_comentario: coment.trim() || null })
       else if (accion === 'rechazar') r = await supabase.rpc('com_desc_decidir', { p_id: s.id, p_accion: 'rechazar', p_pct: null, p_comentario: coment })
       else if (accion === 'derivar') r = await supabase.rpc('com_desc_decidir', { p_id: s.id, p_accion: 'derivar', p_pct: null, p_comentario: coment.trim() || null })
       else if (accion === 'cerrar') r = await supabase.rpc('com_desc_cerrar', { p_id: s.id, p_resultado: resCierre, p_doc_tipo: resCierre === 'vendida' ? docTipo : null, p_doc_numero: resCierre === 'vendida' ? docNum : null, p_comentario: coment.trim() || null })
@@ -625,7 +756,7 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
     if (error || !data?.signedUrl) { setErr('No se pudo abrir el archivo: ' + (error?.message || 'sin enlace')); return }
     window.open(data.signedUrl, '_blank', 'noopener')
   }
-  const textoCaja = `AUTORIZACIÓN DE DESCUENTO ${sd(s.numero)}\n${fPct(s.pct_aprobado)} en ${s.categoria} (${fNum(s.cantidad)} ${s.unidad || ''})\nCotización #${s.cot_numero} · ${s.cliente_nombre || ''}\nAprobó: ${s.decidido_por_nombre || '—'} · vale hasta ${fechaHora(s.vence_at)}`
+  const textoCaja = `AUTORIZACIÓN DE DESCUENTO ${sd(s.numero)}\n${cats.map(autorizado).join('\n')}\nCotización #${s.cot_numero} · ${s.cliente_nombre || ''}\nAprobó: ${s.decidido_por_nombre || '—'} · vale hasta ${fechaHora(s.vence_at)}`
   const copiar = async () => { try { await navigator.clipboard.writeText(textoCaja); setCopiado(true); setTimeout(() => setCopiado(false), 1800) } catch (e) { /* sin portapapeles */ } }
 
   const fila = (l, v) => (
@@ -635,12 +766,16 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
   )
   // Lo que puede mover la solicitud a un tramo o a un tope que no le corresponde
   const alertas = []
-  if (s.cantidad_bsale !== null && s.cantidad_bsale !== undefined && Math.abs(Number(s.cantidad_bsale) - Number(s.cantidad)) > 0.01)
-    alertas.push(`La cantidad se cambió a mano: la cotización trae ${fNum(s.cantidad_bsale)} ${s.unidad || ''} y la solicitud usa ${fNum(s.cantidad)} (de eso depende el tramo de la tabla).`)
-  const ajenas = (s.lineas || []).filter(l => l.sugerida !== undefined && l.sugerida !== s.categoria)
-  if (ajenas.length) alertas.push(`${ajenas.length === 1 ? 'Un producto incluido no parece' : `${ajenas.length} productos incluidos no parecen`} de ${s.categoria}: ${ajenas.slice(0, 3).map(l => l.producto).join(', ')}${ajenas.length > 3 ? '…' : ''}.`)
+  cats.forEach(c => {
+    if (c.cantidad_bsale !== null && c.cantidad_bsale !== undefined && Math.abs(Number(c.cantidad_bsale) - Number(c.cantidad)) > 0.01)
+      alertas.push(`La cantidad${varias ? ` de ${c.categoria}` : ''} se cambió a mano: la cotización trae ${fNum(c.cantidad_bsale)} ${c.unidad || ''} y la solicitud usa ${fNum(c.cantidad)} (de eso depende el tramo de la tabla).`)
+    const ajenas = lineasDe(c).filter(l => l.sugerida !== undefined && l.sugerida !== c.categoria)
+    if (ajenas.length) alertas.push(`${ajenas.length === 1 ? 'Un producto incluido no parece' : `${ajenas.length} productos incluidos no parecen`} de ${c.categoria}: ${ajenas.slice(0, 3).map(l => l.producto).join(', ')}${ajenas.length > 3 ? '…' : ''}.`)
+  })
   if (s.motivo === 'competencia' && Number(s.pct_pedido) > Number(s.pct_competencia))
     alertas.push(`Pide ${fPct(s.pct_pedido)} y la competencia está ${fPct(s.pct_competencia)} más barata: con ${fPct(s.pct_competencia)} ya se iguala su precio.`)
+  const verTablaJefe = (perfilD === 'jefe' || esGer) && s.solicitante_perfil === 'ejecutivo'
+  const aprobada = conAprob(s)
   const esperaMin = s.estado === 'pendiente_jefe' ? minDesde(s.created_at) : s.estado === 'pendiente_gerente' ? minDesde(s.derivada_at || s.created_at) : null
   const sla = s.estado === 'pendiente_jefe' ? Number(prm?.sla_jefe_min ?? 30) : Number(prm?.sla_gerente_min ?? 60)
 
@@ -662,8 +797,9 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
           <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
             <div>
               <div style={{ fontSize: 11, fontWeight: 800, color: '#1D7A3E', letterSpacing: '.06em' }}>AUTORIZADO · {sd(s.numero)}</div>
-              <div style={{ fontSize: 20, fontWeight: 800, color: '#0F5132' }}>{fPct(s.pct_aprobado)} en {s.categoria}</div>
-              <div style={{ fontSize: 12.5, color: '#3a3a3c' }}>{fNum(s.cantidad)} {s.unidad} · cotización #{s.cot_numero} · vale hasta <b>{fechaHora(s.vence_at)}</b> (quedan {durTxt(-minDesde(s.vence_at))})</div>
+              {varias ? cats.map(c => <div key={c.categoria} style={{ fontSize: 15, fontWeight: 800, color: Number(c.pct_aprobado) > 0 ? '#0F5132' : '#B25E09' }}>{autorizado(c)}</div>)
+                : <div style={{ fontSize: 20, fontWeight: 800, color: '#0F5132' }}>{fPct(s.pct_aprobado)} en {s.categoria}</div>}
+              <div style={{ fontSize: 12.5, color: '#3a3a3c' }}>{varias ? `${fmt(montoDesc(s))} de descuento` : cantCat(s)} · cotización #{s.cot_numero} · vale hasta <b>{fechaHora(s.vence_at)}</b> (quedan {durTxt(-minDesde(s.vence_at))})</div>
             </div>
             <button onClick={copiar} style={btn('#1D7A3E')}>{copiado ? '✓ Copiado' : '📋 Copiar para la caja'}</button>
           </div>
@@ -679,21 +815,51 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
           {fila('Cotización', `#${s.cot_numero} · ${fechaCorta(s.cot_fecha)} · ${fmt(s.cot_total)}`)}
           {fila('Cliente', s.cliente_nombre || '—')}
           {fila('Vendedor de la cotización', s.vendedor_nombre || '—')}
-          {fila('Categoría', s.categoria)}
-          {fila('Cantidad', `${fNum(s.cantidad)} ${s.unidad || ''}`)}
-          {fila('Precio de lista con IVA', fmt(s.precio_lista))}
-          {(Number(s.pct_aprobado ?? s.pct_pedido) > 0) && fila(s.pct_aprobado !== null && s.pct_aprobado !== undefined ? 'Precio final con IVA' : 'Precio final con IVA si se aprueba', fmt(Number(s.precio_lista) * (1 - Number(s.pct_aprobado ?? s.pct_pedido) / 100)))}
+          {!varias && fila('Categoría', s.categoria)}
+          {!varias && fila('Cantidad', cantCat(s))}
+          {fila(varias ? `Precio de lista con IVA (${cats.length} categorías)` : 'Precio de lista con IVA', fmt(s.precio_lista))}
+          {montoDesc(s) > 0 && fila(aprobada ? 'Precio final con IVA' : 'Precio final con IVA si se aprueba', fmt(Number(s.precio_lista) - montoDesc(s)))}
           {Number(s.pct_actual_cot) > 0 && fila('Descuento que ya trae la cotización', fPct(s.pct_actual_cot))}
         </div>
         <div>
-          {fila(s.solicitante_perfil === 'jefe' ? 'Tabla del jefe en ese tramo' : 'Tabla del ejecutivo en ese tramo', fPct(s.pct_tabla_solicitante))}
-          {(perfilD === 'jefe' || esGer) && s.solicitante_perfil === 'ejecutivo' && fila('Tabla del jefe en ese tramo', fPct(s.pct_tabla_jefe))}
-          {fila('% pedido', <b style={{ color: C2, fontSize: 14 }}>{fPct(s.pct_pedido)} · {fmt(Number(s.precio_lista) * Number(s.pct_pedido) / 100)}</b>)}
-          {s.pct_aprobado !== null && s.pct_aprobado !== undefined && fila('% aprobado', <b style={{ color: '#1D7A3E', fontSize: 14 }}>{fPct(s.pct_aprobado)} · {fmt(montoDesc(s))}</b>)}
+          {!varias && fila(s.solicitante_perfil === 'jefe' ? 'Tabla del jefe en ese tramo' : 'Tabla del ejecutivo en ese tramo', fPct(s.pct_tabla_solicitante))}
+          {!varias && verTablaJefe && fila('Tabla del jefe en ese tramo', fPct(s.pct_tabla_jefe))}
+          {fila('% pedido', <b style={{ color: C2, fontSize: 14 }}>{fPct(s.pct_pedido)} · {fmt(cats.reduce((a, c) => a + descCat(c, c.pct_pedido), 0))}</b>)}
+          {aprobada && fila('% aprobado', <b style={{ color: '#1D7A3E', fontSize: 14 }}>{fPct(s.pct_aprobado)} · {fmt(montoDesc(s))}</b>)}
           {fila('Motivo', MOTIVO_D[s.motivo] || s.motivo)}
           {s.comentario && fila('Comentario', s.comentario)}
         </div>
       </div>
+
+      {varias && (
+        <div style={{ border: '1px solid #eceaf6', borderRadius: 12, overflow: 'auto', margin: '12px 0' }}>
+          <table className="com" data-orden-propio="1">
+            <thead><tr>
+              <th>Categoría</th><th style={{ textAlign: 'right' }}>Cantidad</th><th style={{ textAlign: 'right' }}>Lista c/IVA</th>
+              <th style={{ textAlign: 'right' }}>{s.solicitante_perfil === 'jefe' ? 'Tabla jefe' : 'Tabla ejec.'}</th>{verTablaJefe && <th style={{ textAlign: 'right' }}>Tabla jefe</th>}
+              <th style={{ textAlign: 'right' }}>% pedido</th>{aprobada && <th style={{ textAlign: 'right' }}>% aprob.</th>}<th style={{ textAlign: 'right' }}>Descuento</th>
+              {esGer && <th style={{ textAlign: 'right' }}>Margen</th>}
+            </tr></thead>
+            <tbody>{cats.map(c => {
+              const desc = descCat(c, aprobada ? c.pct_aprobado : c.pct_pedido)
+              const ls = lineasDe(c), costo = costoDe(ls), m0 = margenDe(c.precio_lista, 0, costo), m1 = margenDe(c.precio_lista, desc, costo)
+              return (
+                <tr key={c.categoria}>
+                  <td style={{ fontWeight: 800 }}>{c.categoria}{enSuTabla(c) && <div style={{ fontSize: 10.5, color: '#1D7A3E', fontWeight: 600 }}>dentro de su tabla</div>}</td>
+                  <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>{cantCat(c)}</td>
+                  <td style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{fmt(c.precio_lista)}</td>
+                  <td style={{ textAlign: 'right' }}>{fPct(c.pct_tabla_solicitante)}</td>{verTablaJefe && <td style={{ textAlign: 'right' }}>{fPct(c.pct_tabla_jefe)}</td>}
+                  <td style={{ textAlign: 'right', fontWeight: 800, color: C2 }}>{fPct(c.pct_pedido)}</td>
+                  {aprobada && <td style={{ textAlign: 'right', fontWeight: 800, color: Number(c.pct_aprobado) > 0 ? '#1D7A3E' : '#B25E09' }}>{Number(c.pct_aprobado) > 0 ? fPct(c.pct_aprobado) : 'no'}</td>}
+                  <td style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{fmt(desc)}</td>
+                  {esGer && <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }} title="Margen bruto a precio de lista → con el descuento">{costos === null ? '…' : m1 === null ? 'sin costo'
+                    : <><span style={{ color: '#8b88a8' }}>{fPct(m0)} → </span><b style={{ color: colMargen(m1) }}>{fPct(m1)}</b>{ls.some(l => !(costos[l.sku] > 0)) ? ' *' : ''}</>}</td>}
+                </tr>
+              )
+            })}</tbody>
+          </table>
+        </div>
+      )}
 
       {s.motivo === 'competencia' && (
         <div style={{ border: '1px solid #FFD9A8', background: '#FFFCF7', borderRadius: 12, padding: '8px 12px', margin: '12px 0' }}>
@@ -717,10 +883,10 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
           {costos === null ? <div style={{ fontSize: 12, color: '#8b88a8' }}>Calculando…</div>
             : costoTot > 0 ? (
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))', gap: 8 }}>
-                <Kpi l="A precio de lista" v={fPct(margen(0))} c={colMargen(margen(0))} />
-                <Kpi l={`Con ${fPct(s.pct_pedido)} pedido`} v={fPct(margen(s.pct_pedido))} c={colMargen(margen(s.pct_pedido))} />
-                {s.pct_aprobado !== null && s.pct_aprobado !== undefined && <Kpi l={`Con ${fPct(s.pct_aprobado)} aprobado`} v={fPct(margen(s.pct_aprobado))} c={colMargen(margen(s.pct_aprobado))} />}
-                <Kpi l="Costo ERP de las líneas" v={fmt(costoTot)} c="#3a3a3c" sub={lineasSinCosto ? `${lineasSinCosto} línea(s) sin costo` : 'neto, sin IVA'} />
+                <Kpi l="A precio de lista" v={fPct(margen())} c={colMargen(margen())} />
+                <Kpi l={`Con ${fPct(s.pct_pedido)} pedido`} v={fPct(margen('pct_pedido'))} c={colMargen(margen('pct_pedido'))} />
+                {aprobada && <Kpi l={`Con ${fPct(s.pct_aprobado)} aprobado`} v={fPct(margen('pct_aprobado'))} c={colMargen(margen('pct_aprobado'))} />}
+                <Kpi l="Costo ERP de las líneas" v={fmt(costoTot)} c="#3a3a3c" sub={lineasSinCosto ? `${lineasSinCosto} línea(s) sin costo${varias ? ' (*)' : ''}` : 'neto, sin IVA'} />
               </div>
             ) : <div style={{ fontSize: 12, color: '#8b88a8' }}>Sin costo registrado en el ERP para estos productos.</div>}
         </div>
@@ -730,9 +896,9 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
         <details style={{ margin: '10px 0' }}>
           <summary style={{ fontSize: 12, fontWeight: 800, color: '#3a3a3c', cursor: 'pointer' }}>Productos incluidos ({s.lineas.length})</summary>
           <table className="com" style={{ marginTop: 6 }}>
-            <thead><tr><th>Producto</th><th>SKU</th><th style={{ textAlign: 'right' }}>Cant. Bsale</th><th style={{ textAlign: 'right' }}>Lista c/IVA</th><th style={{ textAlign: 'right' }}>Desc. en cotización</th></tr></thead>
+            <thead><tr><th>Producto</th>{varias && <th>Categoría</th>}<th>SKU</th><th style={{ textAlign: 'right' }}>Cant. Bsale</th><th style={{ textAlign: 'right' }}>Lista c/IVA</th><th style={{ textAlign: 'right' }}>Desc. en cotización</th></tr></thead>
             <tbody>{s.lineas.map((l, i) => (
-              <tr key={i}><td>{l.producto}</td><td style={{ fontSize: 11, color: '#8b88a8' }}>{l.sku}</td><td style={{ textAlign: 'right' }}>{fNum(l.cantidad)}</td>
+              <tr key={i}><td>{l.producto}</td>{varias && <td style={{ fontSize: 11.5 }}>{l.categoria}</td>}<td style={{ fontSize: 11, color: '#8b88a8' }}>{l.sku}</td><td style={{ textAlign: 'right' }}>{fNum(l.cantidad)}</td>
                 <td style={{ textAlign: 'right' }}>{fmt(l.total_lista)}</td><td style={{ textAlign: 'right' }}>{Number(l.descuento_pct) > 0 ? fPct(l.descuento_pct) : '—'}</td></tr>
             ))}</tbody>
           </table>
@@ -758,18 +924,27 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
           {puedeDecidir && <button onClick={() => setAccion('rechazar')} style={btn('#B91C1C')}>Rechazar</button>}
           {puedeDecidir && !esGer && s.estado === 'pendiente_jefe' && <button onClick={() => setAccion('derivar')} style={btn('#9A3412')}>Derivar al gerente</button>}
-          {puedeDecidir && maxAprob > 0 && <button onClick={() => setAccion('aprobar')} style={btn('#1D7A3E')}>Aprobar</button>}
+          {puedeDecidir && puedeAprobar && <button onClick={() => setAccion('aprobar')} style={btn('#1D7A3E')}>Aprobar</button>}
           {puedeCerrar && <button onClick={() => setAccion('cerrar')} style={btn()}>Cerrar solicitud</button>}
         </div>
       )}
-      {puedeDecidir && !esGer && !accion && Number(s.pct_pedido) > cap && (
-        <div style={{ fontSize: 11.5, color: '#9A3412', marginTop: 8, textAlign: 'right' }}>Pide {fPct(s.pct_pedido)} y tu tope es {fPct(cap)}: puedes aprobar hasta {fPct(cap)} o derivarla al gerente comercial.</div>
-      )}
+      {puedeDecidir && !esGer && !accion && sobreTope.map(c => (
+        <div key={c.categoria} style={{ fontSize: 11.5, color: '#9A3412', marginTop: 8, textAlign: 'right' }}>Pide {fPct(c.pct_pedido)}{varias ? ` en ${c.categoria}` : ''} y tu tope es {fPct(topeDe(c))}: puedes aprobar hasta {fPct(topeDe(c))} o derivarla al gerente comercial.</div>
+      ))}
       {accion && (
-        <div style={{ border: '1px solid #e0def0', borderRadius: 12, padding: '10px 12px', background: '#fbfbfe' }}>
+        <div ref={panel} style={{ border: '1px solid #e0def0', borderRadius: 12, padding: '10px 12px', background: '#fbfbfe' }}>
           {accion === 'aprobar' && (
-            <Campo l={`% a aprobar (más de ${fPct(s.pct_tabla_solicitante)}, que ya es su tabla, y hasta ${fPct(maxAprob)})`} ayuda={`Descuento: ${fmt(Number(s.precio_lista) * numIn(pctAp) / 100)} · vale ${prm?.vigencia_horas ?? 24} horas desde ahora`}>
-              <input className="com-inp" inputMode="decimal" value={pctAp} onChange={e => setPctAp(e.target.value)} style={{ maxWidth: 140, fontWeight: 800 }} />
+            <Campo l={varias ? '% a aprobar en cada categoría (0 = no se autoriza y rige su tabla)' : `% a aprobar (más de ${fPct(s.pct_tabla_solicitante)}, que ya es su tabla, y hasta ${fPct(maxDe(cats[0]))})`} ayuda={`Descuento: ${fmt(descAprob)}${varias ? ` (${fPct(pctAprob)} del total)` : ''} · vale ${prm?.vigencia_horas ?? 24} horas desde ahora`}>
+              {!varias ? <input className="com-inp" inputMode="decimal" value={pctAp[s.categoria] ?? ''} onChange={e => setAp(s, e.target.value)} style={{ maxWidth: 140, fontWeight: 800 }} /> : cats.map(c => {
+                const abierta = porResolver.includes(c)
+                return (
+                  <div key={c.categoria} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '4px 0', flexWrap: 'wrap' }}>
+                    {abierta ? <input className="com-inp" inputMode="decimal" aria-label={`% a aprobar en ${c.categoria}`} value={pctAp[c.categoria] ?? ''} onChange={e => setAp(c, e.target.value)} style={{ width: 76, fontWeight: 800, textAlign: 'right' }} />
+                      : <span style={{ width: 76, fontWeight: 800, textAlign: 'right', padding: '0 11px', color: '#8b88a8' }}>{fPct(c.pct_pedido)}</span>}
+                    <span style={{ fontSize: 12.5 }}><b>{c.categoria}</b> <span style={{ color: '#8b88a8' }}>· {abierta ? `más de ${fPct(c.pct_tabla_solicitante)}, que ya es su tabla, y hasta ${fPct(maxDe(c))}` : `dentro de su tabla (${fPct(c.pct_tabla_solicitante)})`}</span></span>
+                  </div>
+                )
+              })}
             </Campo>
           )}
           {accion === 'cerrar' && (
@@ -798,7 +973,7 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
           <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
             <button onClick={() => { setAccion(null); setErr('') }} style={btnSec}>Volver</button>
             <button onClick={ejecutar} disabled={guardando} style={btn(accion === 'rechazar' ? '#B91C1C' : accion === 'aprobar' ? '#1D7A3E' : accion === 'derivar' ? '#9A3412' : undefined)}>
-              {guardando ? 'Guardando…' : accion === 'aprobar' ? `Aprobar ${fPct(numIn(pctAp))}` : accion === 'rechazar' ? 'Rechazar' : accion === 'derivar' ? 'Derivar al gerente' : resCierre === 'vendida' ? 'Cerrar como vendida' : 'Cerrar como perdida'}
+              {guardando ? 'Guardando…' : accion === 'aprobar' ? `Aprobar ${fPct(pctAprob)}` : accion === 'rechazar' ? 'Rechazar' : accion === 'derivar' ? 'Derivar al gerente' : resCierre === 'vendida' ? 'Cerrar como vendida' : 'Cerrar como perdida'}
             </button>
           </div>
         </div>
@@ -840,7 +1015,8 @@ function VerificarSD({ nombreSuc }) {
           </div>
           {err ? <div style={{ fontSize: 12, marginTop: 4 }}>{err}</div> : (
             <div style={{ fontSize: 12.5, marginTop: 4, lineHeight: 1.5 }}>
-              {valida ? <>Aplica <b>{fPct(r.pct_aprobado)}</b> en <b>{r.categoria}</b> ({fNum(r.cantidad)} {r.unidad}) de la cotización <b>#{r.cot_numero}</b>{r.cliente_nombre ? ` · ${r.cliente_nombre}` : ''}. Vale hasta <b>{fechaHora(r.vence_at)}</b>.</>
+              {valida && catsDe(r).length > 1 ? <>Aplica en la cotización <b>#{r.cot_numero}</b>{r.cliente_nombre ? ` · ${r.cliente_nombre}` : ''}:{catsDe(r).map(c => <div key={c.categoria} style={{ fontWeight: 700, color: Number(c.pct_aprobado) > 0 ? undefined : '#B25E09' }}>· {autorizado(c)}</div>)}Vale hasta <b>{fechaHora(r.vence_at)}</b>.</>
+                : valida ? <>Aplica <b>{fPct(r.pct_aprobado)}</b> en <b>{r.categoria}</b> ({fNum(r.cantidad)} {r.unidad}) de la cotización <b>#{r.cot_numero}</b>{r.cliente_nombre ? ` · ${r.cliente_nombre}` : ''}. Vale hasta <b>{fechaHora(r.vence_at)}</b>.</>
                 : <>Estado: <ChipD estado={ef} /> {r.doc_numero ? `· ${r.doc_tipo} N° ${r.doc_numero}` : ''}</>}
               <div style={{ fontSize: 11, color: '#8b88a8', marginTop: 3 }}>{nombreSuc(r.sucursal_id)} · pidió {r.solicitante_nombre || '—'}{r.decidido_por_nombre ? ` · resolvió ${r.decidido_por_nombre}` : ''}</div>
             </div>
@@ -991,7 +1167,7 @@ export function TabDescuentos({ cu, perfil, sucursales, isMobile, abrirNumero, o
   const tabs = [['solicitudes', '📋 Solicitudes'], ['tablas', perfilD === 'gerente' ? '📊 Tablas y márgenes' : '📊 Mi tabla'], ...(verReportes ? [['reportes', '📈 Reportes']] : [])]
 
   const filaSol = (r, extra) => {
-    const ef = estadoEf(r)
+    const ef = estadoEf(r), cs = catsDe(r), varias = cs.length > 1
     return (
       <tr key={r.id} className="click" onClick={() => setSel(r)}>
         <td style={{ fontWeight: 800, color: C2, whiteSpace: 'nowrap' }}>{sd(r.numero)}</td>
@@ -1000,8 +1176,8 @@ export function TabDescuentos({ cu, perfil, sucursales, isMobile, abrirNumero, o
         <td style={{ whiteSpace: 'nowrap' }}>{r.solicitante_nombre}</td>
         <td style={{ whiteSpace: 'nowrap' }}>#{r.cot_numero}</td>
         <td style={{ maxWidth: 170, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.cliente_nombre}</td>
-        <td style={{ whiteSpace: 'nowrap' }}>{r.categoria}</td>
-        <td style={{ textAlign: 'right' }}>{fNum(r.cantidad)}</td>
+        <td style={{ whiteSpace: 'nowrap' }} title={varias ? cs.map(c => `${c.categoria}: ${cantCat(c)} · pide ${fPct(c.pct_pedido)}`).join('\n') : undefined}>{varias ? <>{cs[0].categoria} <b style={{ color: C1 }}>+{cs.length - 1}</b></> : r.categoria}</td>
+        <td style={{ textAlign: 'right' }}>{varias && cs.some(c => c.unidad !== cs[0].unidad) ? 'varias' : fNum(r.cantidad)}</td>
         <td style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{fmt(r.precio_lista)}</td>
         <td style={{ textAlign: 'right' }}>{fPct(r.pct_tabla_solicitante)}</td>
         <td style={{ textAlign: 'right', fontWeight: 800 }}>{fPct(r.pct_pedido)}</td>
@@ -1118,7 +1294,7 @@ function exportarSolicitudes(lista, nombreSuc, archivo) {
   const datos = lista.map(r => ({
     'N°': sd(r.numero), 'Fecha': fechaHora(r.created_at), 'Sucursal': nombreSuc(r.sucursal_id), 'Solicitante': r.solicitante_nombre,
     'Perfil': r.solicitante_perfil, 'Cotización': r.cot_numero, 'Cliente': r.cliente_nombre, 'Categoría': r.categoria,
-    'Cantidad': Number(r.cantidad), 'Cantidad en Bsale': r.cantidad_bsale === null || r.cantidad_bsale === undefined ? '' : Number(r.cantidad_bsale), 'Unidad': r.unidad, 'Precio lista c/IVA': Number(r.precio_lista), 'Precio a mano': r.precio_fuente === 'manual' ? 'Sí' : 'No',
+    'Cantidad': new Set(catsDe(r).map(c => c.unidad)).size > 1 ? '' : Number(r.cantidad), 'Cantidad en Bsale': r.cantidad_bsale === null || r.cantidad_bsale === undefined ? '' : Number(r.cantidad_bsale), 'Unidad': r.unidad, 'Precio lista c/IVA': Number(r.precio_lista), 'Precio a mano': r.precio_fuente === 'manual' ? 'Sí' : 'No',
     '% tabla solicitante': Number(r.pct_tabla_solicitante), '% pedido': Number(r.pct_pedido),
     '% aprobado': r.pct_aprobado === null || r.pct_aprobado === undefined ? '' : Number(r.pct_aprobado), 'Monto descuento': Math.round(montoDesc(r)),
     'Motivo': MOTIVO_D[r.motivo], 'Competencia': r.comp_empresa || '', '% competencia': r.pct_competencia === null || r.pct_competencia === undefined ? '' : Number(r.pct_competencia),
@@ -1130,6 +1306,11 @@ function exportarSolicitudes(lista, nombreSuc, archivo) {
   const ws = XLSX.utils.json_to_sheet(datos)
   const wb = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(wb, ws, 'Solicitudes')
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(lista.flatMap(r => catsDe(r).map(c => ({
+    'N°': sd(r.numero), 'Fecha': fechaHora(r.created_at), 'Sucursal': nombreSuc(r.sucursal_id), 'Solicitante': r.solicitante_nombre, 'Cotización': r.cot_numero, 'Cliente': r.cliente_nombre,
+    'Categoría': c.categoria, 'Cantidad': Number(c.cantidad), 'Unidad': c.unidad, 'Precio lista c/IVA': Number(c.precio_lista), '% tabla solicitante': Number(c.pct_tabla_solicitante), '% pedido': Number(c.pct_pedido),
+    '% aprobado': c.pct_aprobado === null || c.pct_aprobado === undefined ? '' : Number(c.pct_aprobado), 'Monto descuento': Math.round(descCat(c, c.pct_aprobado ?? c.pct_pedido)), 'Estado': EST_D[estadoEf(r)]?.l || r.estado,
+  })))), 'Por categoría')
   XLSX.writeFile(wb, `${archivo}.xlsx`)
 }
 
@@ -1397,9 +1578,12 @@ function VistaReportes({ perfil, perfilD, prm, sucursales, nombreSuc, isMobile }
     lista.forEach(r => { const k = clave(r) || '—'; const a = m[k] || (m[k] = { k, n: 0, lista: 0, desc: 0, aprob: 0, vend: 0 }); a.n++; a.lista += Number(r.precio_lista || 0); a.desc += montoDesc(r); if (r.pct_aprobado !== null && r.pct_aprobado !== undefined) a.aprob++; if (r.estado === 'cerrada_vendida') a.vend++ })
     return Object.values(m).sort((a, b) => b.n - a.n)
   }
-  const tabla = (titulo, lista, col) => (
+  // Una fila por categoría de cada solicitud: si esa categoría no se autorizó, no cuenta como aprobada ni vendida
+  const porCat = base.flatMap(r => { const cs = catsDe(r); return cs.length === 1 ? [r] : cs.map(c => { const no = conAprob(r) && !(Number(c.pct_aprobado) > 0); return { ...r, ...c, categorias: [c], pct_aprobado: no ? null : c.pct_aprobado, estado: no ? 'no_autorizada' : r.estado } }) })
+  const tabla = (titulo, lista, col, nota) => (
     <div style={card}>
       <div style={tit}>{titulo}</div>
+      {nota && <div style={{ padding: '0 14px 6px', fontSize: 11.5, color: '#8b88a8' }}>{nota}</div>}
       <div style={{ overflow: 'auto' }}>
         <table className="com">
           <thead><tr><th>{col}</th><th style={{ textAlign: 'right' }}>Solicitudes</th><th style={{ textAlign: 'right' }}>Monto lista</th><th style={{ textAlign: 'right' }}>Monto descuento</th><th style={{ textAlign: 'right' }}>Aprobadas</th><th style={{ textAlign: 'right' }}>Vendidas</th></tr></thead>
@@ -1464,7 +1648,7 @@ function VistaReportes({ perfil, perfilD, prm, sucursales, nombreSuc, isMobile }
             {tabla('Por ejecutivo', agrupar(base, r => r.solicitante_nombre), 'Solicitante')}
             {tabla('Por motivo', agrupar(base, r => MOTIVO_D[r.motivo]), 'Motivo')}
             {tabla('Por aprobador', agrupar(base.filter(r => r.decidido_por_nombre), r => r.decidido_por_nombre), 'Aprobador')}
-            {tabla('Por categoría', agrupar(base, r => r.categoria), 'Categoría')}
+            {tabla('Por categoría', agrupar(porCat, r => r.categoria), 'Categoría', base.length < porCat.length ? 'Una solicitud con varias categorías cuenta en cada una; los montos son los de esa categoría.' : null)}
           </div>
 
           <div style={card}>
