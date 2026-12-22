@@ -934,7 +934,7 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
       {accion && (
         <div ref={panel} style={{ border: '1px solid #e0def0', borderRadius: 12, padding: '10px 12px', background: '#fbfbfe' }}>
           {accion === 'aprobar' && (
-            <Campo l={varias ? '% a aprobar en cada categoría (0 = no se autoriza y rige su tabla)' : `% a aprobar (más de ${fPct(s.pct_tabla_solicitante)}, que ya es su tabla, y hasta ${fPct(maxDe(cats[0]))})`} ayuda={`Descuento: ${fmt(descAprob)}${varias ? ` (${fPct(pctAprob)} del total)` : ''} · vale ${prm?.vigencia_horas ?? 24} horas desde ahora`}>
+            <Campo l={varias ? '% a aprobar en cada categoría (0 = no se autoriza y rige su tabla)' : `% a aprobar (más de ${fPct(s.pct_tabla_solicitante)}, que ya es su tabla, y hasta ${fPct(maxDe(cats[0]))})`} ayuda={`Descuento: ${fmt(descAprob)}${varias ? ` (${fPct(pctAprob)} de ${fmt(s.precio_lista)})` : ''} · vale ${prm?.vigencia_horas ?? 24} horas desde ahora`}>
               {!varias ? <input className="com-inp" inputMode="decimal" value={pctAp[s.categoria] ?? ''} onChange={e => setAp(s, e.target.value)} style={{ maxWidth: 140, fontWeight: 800 }} /> : cats.map(c => {
                 const abierta = porResolver.includes(c)
                 return (
