@@ -1107,7 +1107,18 @@ function TabCotizaciones({ sucursales, vendedores, sucSel, setSucSel, seg, setSe
   const abandonadas = sinContactar.filter(r => daysAgo(r.date) >= 1).length
   const vencidas = base.filter(r => r.fecha_proximo && daysAgo(r.fecha_proximo) > 0 && r.estado !== 'convertida' && r.estado !== 'perdida').length
 
-  const vendsFiltro = esVendC ? vendedores.filter(v => String(v.bsale_user_id) === miIdC) : (!perfilC.verTodo && perfilC.sucursal ? vendedores.filter(v => v.sucursal_id === perfilC.sucursal) : (fSuc ? vendedores.filter(v => v.sucursal_id === fSuc) : vendedores))
+  // El selector ofrece solo vendedores activos (igual que el Radar). "Resumen por vendedor"
+  // también puede filtrar a alguien que no está en la lista (inactivo, otra tienda): ese
+  // nombre se agrega como opción para que el selector muestre el filtro que está aplicado.
+  const vendsActivos = vendedores.filter(v => v.activo !== false)
+  const vendsFiltro = esVendC ? vendedores.filter(v => String(v.bsale_user_id) === miIdC) : (!perfilC.verTodo && perfilC.sucursal ? vendsActivos.filter(v => v.sucursal_id === perfilC.sucursal) : (fSuc ? vendsActivos.filter(v => v.sucursal_id === fSuc) : vendsActivos))
+  const vendFuera = (() => {
+    if (!fVend || vendsFiltro.some(v => String(v.bsale_user_id) === String(fVend))) return null
+    if (fVend === '__otras__') return 'Otras tiendas'
+    const f = vendedores.find(v => String(v.bsale_user_id) === String(fVend))
+    if (f) return f.nombre + (f.activo === false ? ' (inactivo)' : '')
+    return rowsV.find(r => String(r.seller?.id) === String(fVend))?.seller?.name || `Vendedor ${fVend}`
+  })()
   const preset = (dias) => { setD1(new Date(Date.now() - dias * 86400000).toLocaleDateString('en-CA')); setD2(hoyStr) }
   const chip = (label, onClick) => (
     <button key={label} onClick={onClick} style={{ background: '#f0eff7', color: C2, border: 'none', borderRadius: 7, padding: '6px 10px', fontSize: 11.5, fontWeight: 700, cursor: 'pointer' }}>{label}</button>
@@ -1340,6 +1351,7 @@ function TabCotizaciones({ sucursales, vendedores, sucSel, setSucSel, seg, setSe
         <select className="com-inp" style={{ width: 170 }} value={fVend} onChange={e => setFVend(e.target.value)}>
           <option value="">Todos los vendedores</option>
           {vendsFiltro.map(v => <option key={v.bsale_user_id} value={v.bsale_user_id}>{v.nombre}</option>)}
+          {vendFuera && <option value={fVend}>{vendFuera}</option>}
         </select>
         <input className="com-inp" style={{ flex: 1, minWidth: 160 }} placeholder="Buscar cliente o N° cotización…" value={q} onChange={e => setQ(e.target.value)} />
       </div>
