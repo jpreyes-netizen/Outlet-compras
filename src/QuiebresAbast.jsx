@@ -21,7 +21,7 @@ const NAVY="#16213E",SLATE="#6E6E73",BORDE="#E5E7EB"
 
 async function traerTodo(armar){const out=[];for(let i=0;i<20;i++){const{data,error}=await armar().range(i*1000,i*1000+999);if(error)throw error;out.push(...(data||[]));if(!data||data.length<1000)break}return out}
 
-export const SENAL_COLOR=s=>!s?SLATE:s.startsWith("Reactivar")||s.startsWith("En quiebre sin")||s.startsWith("Revisar: el algoritmo")?"#B42318":s.startsWith("Marcado No comprar")||s.startsWith("Comprar")?"#B25E09":s.startsWith("En quiebre, con")?"#1D4E89":s.startsWith("Revisar inventario")?"#5B2C6F":s.startsWith("Redistribuir")?"#1E7A44":SLATE
+export const SENAL_COLOR=s=>!s?SLATE:s.startsWith("Reactivar")||s.startsWith("En quiebre sin")||s.startsWith("Revisar: el algoritmo")?"#B42318":s.startsWith("Marcado No comprar")||s.startsWith("Comprar")?"#B25E09":s.startsWith("En quiebre, ")?"#1D4E89":s.startsWith("Revisar inventario")?"#5B2C6F":s.startsWith("Redistribuir")?"#1E7A44":SLATE
 const TIPO={empresa:{l:"Empresa",c:"#B42318",bg:"#FEF3F2"},sucursal:{l:"Sólo tienda",c:"#B25E09",bg:"#FFFAEB"},discrepancia:{l:"Revisar inventario",c:"#5B2C6F",bg:"#F6F0FA"}}
 const RES={perdida:"Venta perdida",espera:"Cliente espera",sustituto:"Llevó otro producto",derivada:"Derivado a otra tienda"}
 const EST={nuevo:{l:"Nuevo",c:"#B45309",bg:"#FFFBEB"},en_gestion:{l:"En gestión",c:"#1D4ED8",bg:"#EFF6FF"},resuelto:{l:"Resuelto",c:"#047857",bg:"#ECFDF5"},descartado:{l:"Descartado",c:"#6E6E73",bg:"#F4F4F5"}}
