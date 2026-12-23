@@ -134,7 +134,7 @@ import InvReglasConfig, { useReglasInv } from './InvReglasConfig.jsx'
 import { cerrarInventario } from './invCerrar.js'
 import { crearInventario } from './invCrear.js'
 import { informeEnviado } from './invInforme.js'
-import { eriResumen, fechaInventario, entraEnEri, colorEri, ERI_META, ERI_MINIMO } from './invEri.js'
+import { eriResumen, fechaInventario, entraEnEri, colorEri, ERI_META, ERI_MINIMO, ERI_META_VALOR, ERI_MINIMO_VALOR } from './invEri.js'
 import { guardarToma, completarCostos } from './invDatos.js'
 import InvFotoPasos, { fotoLista } from './InvFoto.jsx'
 import InvEtapas, { etapaDe } from './InvEtapas.jsx'
@@ -37689,7 +37689,7 @@ function BIInventarioPanel({sucs,anio,setAnio,suc,setSuc,data,setData,loading,se
   const valCuad  = cuadran.reduce((s,d)=>s+(d.stock_sistema||0)*getCosto(d),0)
   const eriValor = valCont>0?Math.round(valCuad/valCont*100):0
   const perdida  = faltantes.reduce((s,d)=>s+Math.abs(d.diferencia||0)*getCosto(d),0)
-  const colorERI = colorEri(eriValor)
+  const colorERI = colorEri(eriValor, ERI_META_VALOR, ERI_MINIMO_VALOR)
 
   // Errores por categoría acumulados en el año
   const errPorCat={}

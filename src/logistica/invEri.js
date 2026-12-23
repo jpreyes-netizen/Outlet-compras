@@ -6,12 +6,14 @@
 // el sistema y 0 contado) cuadra siempre y sube el indicador sin medir nada.
 // Pedido de la Dirección de Operaciones (22-12-2026, F13): desde enero de 2027 no cuenta.
 // Lo anterior se sigue informando igual, para no cambiar la historia; en el
-// último trimestre de 2026 se muestran las dos cifras. Meta única: 95 %.
+// último trimestre de 2026 se muestran las dos cifras. Metas comunicadas a las
+// bodegas el 11-12-2026: 90 % por producto y 95 % valorizada.
 // Funciones puras (pruebas/invEri.test.js).
 // ═══════════════════════════════════════════════════════════════════
 export const ERI_SIN_CERO_DESDE = '2027-01-01'
 export const ERI_AMBAS_DESDE = '2026-10-01'
-export const ERI_META = 95, ERI_MINIMO = 85
+export const ERI_META = 90, ERI_MINIMO = 70            // por producto (SKU)
+export const ERI_META_VALOR = 95, ERI_MINIMO_VALOR = 85  // valorizada
 
 const n0 = v => Number(v) || 0
 const iso = f => String(f || '').slice(0, 10)
@@ -41,4 +43,4 @@ function armar(n, ok, cero, fecha) {
   const usa = sinCero(fecha) && cero !== null
   return { n, ok, cero, todo, limpio, oficial: usa ? limpio : todo, base: usa ? n - cero : n, cuadran: usa ? ok - cero : ok }
 }
-export const colorEri = v => (v === null || v === undefined ? '#6E6E73' : v >= ERI_META ? '#1E7A44' : v >= ERI_MINIMO ? '#B25E09' : '#B42318')
+export const colorEri = (v, meta = ERI_META, minimo = ERI_MINIMO) => (v === null || v === undefined ? '#6E6E73' : v >= meta ? '#1E7A44' : v >= minimo ? '#B25E09' : '#B42318')

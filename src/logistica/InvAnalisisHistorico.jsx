@@ -19,7 +19,7 @@
 import React, { useState, useEffect } from 'react'
 import { supabase } from '../supabase'
 import { css, Bt } from './ui_compartida.jsx'
-import { entraEnEri } from './invEri.js'
+import { entraEnEri, ERI_META, ERI_MINIMO } from './invEri.js'
 
 const MES_L = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic']
 const fmtCLP = (n) => n == null || isNaN(Number(n)) ? '—'
@@ -40,7 +40,7 @@ const td = { padding: '6px 8px', fontSize: 11.5, borderBottom: '1px solid #F4F5F
 
 const METRICAS = {
   balance:  { l: 'BALANCE $ · uds',  hint: 'Qué faltó y qué sobró, en plata y en unidades. ▼ rojo = falta · ▲ verde = sobra' },
-  eri:      { l: 'ERI %',            hint: 'Líneas que cuadran exacto sobre líneas contadas. Meta: 95 %. Desde enero de 2027 no cuentan las que estaban en 0 y se contaron en 0' },
+  eri:      { l: 'ERI %',            hint: 'Líneas que cuadran exacto sobre líneas contadas. Meta: 90 %. Desde enero de 2027 no cuentan las que estaban en 0 y se contaron en 0' },
   merma:    { l: 'MERMA %',          hint: 'Pérdida neta por cada $100 de inventario contado. Comparable entre meses de distinta cobertura' },
   descuadre:{ l: 'DESCUADRE %',      hint: 'Faltantes MÁS sobrantes sobre el inventario contado. Mide el desorden total del registro: el neto puede dar 0 con la mitad del stock mal anotado' },
 }
@@ -163,7 +163,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
   }
   const colorCelda = (v, c) => {
     if (v === null || v === undefined) return '#C9CDD4'
-    if (metrica === 'eri')       return v >= 95 ? '#248A3D' : v >= 85 ? '#B25E09' : '#C93400'
+    if (metrica === 'eri')       return v >= ERI_META ? '#248A3D' : v >= ERI_MINIMO ? '#B25E09' : '#C93400'
     if (metrica === 'merma')     return v <= 0 ? '#248A3D' : v <= 1 ? '#248A3D' : v <= 3 ? '#B25E09' : '#C93400'
     if (metrica === 'descuadre') return v <= 2 ? '#248A3D' : v <= 6 ? '#B25E09' : '#C93400'
     return v > 0 ? '#248A3D' : v < 0 ? '#C93400' : '#767A83'   // balance: neto
@@ -231,7 +231,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
     const eri = g.eriN ? g.eriOk / g.eriN * 100 : 100
     const compensa = g.perdida > 0 ? g.sobrante / g.perdida : 0
     const netoT = g.sobrante - g.perdida
-    if (eri >= 95 && Math.abs(netoT) < 200000)
+    if (eri >= ERI_META && Math.abs(netoT) < 200000)
       return { l: 'SANO', c: '#248A3D', bg: '#1E7A4412', det: 'Registro confiable, sin desvío relevante' }
     if (compensa >= 0.6)
       return { l: 'ERROR DE SKU', c: '#6941C6', bg: '#6941C615',
@@ -239,7 +239,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
     if (g.perdida > 0 && compensa < 0.25 && g.perdida >= 500000)
       return { l: 'PÉRDIDA REAL', c: '#C93400', bg: '#B4231812',
                det: 'Faltantes sin sobrantes que los expliquen: la mercadería no está. Revisar despachos sin registrar, mermas no declaradas y accesos.' }
-    if (eri < 85)
+    if (eri < ERI_MINIMO)
       return { l: 'REGISTRO DÉBIL', c: '#B25E09', bg: '#B25E0912',
                det: `Solo ${Math.round(eri)}% de las líneas cuadra, con impacto bajo. Suele ser unidad de medida (metros vs tiras) o conteo apurado.` }
     return { l: 'REVISAR', c: '#767A83', bg: '#F7F8FA', det: 'Patrón mixto, conviene mirar el detalle' }
@@ -276,7 +276,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
   const fondoCelda = (v, c) => {
     if (v === null || v === undefined || !c || c.contadas === 0) return 'transparent'
     let sev = 0
-    if (metrica === 'eri') sev = v >= 95 ? 0 : v >= 85 ? 0.35 : v >= 70 ? 0.6 : 1
+    if (metrica === 'eri') sev = v >= ERI_META ? 0 : v >= 80 ? 0.35 : v >= ERI_MINIMO ? 0.6 : 1
     else if (metrica === 'merma' || metrica === 'descuadre') sev = Math.min(1, Math.abs(v) / (metrica === 'descuadre' ? 10 : 5))
     else {
       const maxAbs = Math.max(...Object.values(mat).flatMap(o =>
@@ -392,7 +392,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
             ? '⚠ errores que se compensan' : 'variación real')}
         {kpi('DESCUADRE', tot.valorInv > 0 ? ((tot.perdida + tot.sobrante) / tot.valorInv * 100).toFixed(1) + '%' : '—',
           '#6941C6', 'desorden total: faltantes + sobrantes s/ inventario')}
-        {kpi('ERI', eriGlobal + '%', eriGlobal >= 95 ? '#248A3D' : eriGlobal >= 85 ? '#B25E09' : '#C93400',
+        {kpi('ERI', eriGlobal + '%', eriGlobal >= ERI_META ? '#248A3D' : eriGlobal >= ERI_MINIMO ? '#B25E09' : '#C93400',
           `${fmtN(tot.eriOk)} de ${fmtN(tot.eriN)} cuadran`)}
         {kpi('COBERTURA', cobertura + '%', cobertura >= 90 ? '#248A3D' : '#B25E09',
           `${fmtN(tot.lineas - tot.contadas)} líneas sin contar`)}

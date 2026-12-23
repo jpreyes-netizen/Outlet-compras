@@ -28,8 +28,8 @@
 //   BONO TRIMESTRAL Cálculo del bono por bodega y trimestre
 //
 // Métricas (definición única, usada en todas las pestañas):
-//   ERI estricto      líneas con diferencia 0 / líneas contadas. Meta 95 %, mínimo
-//                     85 %. Desde enero de 2027 sin las líneas 0/0 (invEri.js)
+//   ERI estricto      líneas con diferencia 0 / líneas contadas. Meta 90 %, crítico
+//                     bajo 70 %. Desde enero de 2027 sin las líneas 0/0 (invEri.js)
 //   ERI tolerancia    admite ±0% (A), ±2% (B), ±5% (C) del stock sistema
 //   Exactitud valor.  100 − descuadre bruto %
 //   Pérdida neta %    (faltantes − sobrantes) valorizados / valor sistema
@@ -745,7 +745,7 @@ export function diagnosticar(D, riesgo, puedeVerCostos, nombreSuc, extra = {}) {
     H.push({sev, tab:'exactitud',
       t: sev === 'verde' ? `Exactitud sobre la meta: ${fmtP(M.eri)} de las líneas cuadran`
        : `Exactitud ${sev === 'rojo' ? 'crítica' : 'bajo la meta'}: ${fmtP(M.eri)} de las líneas cuadran`,
-      d: `Meta ${ERI_META}%, mínimo ${ERI_MINIMO}%. Con tolerancia ABC sube a ${fmtP(M.eriTol)}.${textoSinCero(M)}`})
+      d: `Meta ${ERI_META}% por producto. Con tolerancia ABC sube a ${fmtP(M.eriTol)}.${textoSinCero(M)}`})
   }
   const cats = D.porCat.filter(c => c.contadas >= 15 && c.eri !== null).sort((a, b) => a.eri - b.eri)
   if (cats.length >= 2 && M.eri !== null && cats[0].eri < M.eri - 10)
@@ -1384,9 +1384,9 @@ export function TabResultado({D, nombreSuc, anio, periodo, suc, scope, ventaSuc,
           return crit.length ? `${crit.length} ${eje === 'categoria' ? 'categorías' : 'bodegas'} en zona crítica: baja exactitud y pérdida sobre 1%`
             : des.length ? `${des.length} de ${matriz.length} con registro desordenado: no pierden plata, pierden control`
             : 'Todo bajo control'
-        })()} s="Exactitud contra pérdida neta · el tamaño es el valor contado · líneas de meta en 95% y 1%"/>
+        })()} s="Exactitud contra pérdida neta · el tamaño es el valor contado · líneas de meta en 90% y 1%"/>
         <Caja><div style={{padding:'10px 8px 4px'}}>{matriz.length ? <GrafMatriz pts={matriz}/> : <Vacio t="Sin datos suficientes"/>}</div>
-          <Lectura como="Cada círculo es una categoría: hacia la derecha cuadra más, hacia arriba pierde más plata; el tamaño es cuánto vale lo contado. La línea vertical es la meta de 95% y la horizontal el límite de 1% de pérdida."
+          <Lectura como="Cada círculo es una categoría: hacia la derecha cuadra más, hacia arriba pierde más plata; el tamaño es cuánto vale lo contado. La línea vertical es la meta de 90% y la horizontal el límite de 1% de pérdida."
             buscar="Círculos grandes arriba a la izquierda (crítico): mucha plata, poca exactitud y pérdida. Abajo a la izquierda no pierden plata, pero el registro está desordenado."/></Caja>
       </div>
       <div>
@@ -3187,7 +3187,7 @@ export function GrafMesERI({meses}) {
   const Y = v => MPT + ch - v / 100 * ch
   return (
     <svg viewBox={`0 0 ${GW} ${MH}`} width="100%" role="img" style={{display:'block'}}>
-      {[0, 50, ERI_MINIMO, ERI_META].map(t => (
+      {[0, 50, ERI_MINIMO, ERI_META, 100].map(t => (
         <g key={t}>
           <line x1={MPL} x2={MPL + cw} y1={Y(t)} y2={Y(t)} stroke={t === ERI_META ? IV.verde : IV.lineSoft} strokeDasharray={t === ERI_META ? '5 3' : 'none'}/>
           <text x={MPL - 8} y={Y(t)} textAnchor="end" dominantBaseline="middle" fontSize="10.5" fill={t === ERI_META ? IV.verde : IV.slate} fontWeight={t === ERI_META ? 700 : 400}>{t}%</text>
@@ -3317,7 +3317,7 @@ export function MapaMeses({D, cabIdx, nombreSuc, puedeVerCostos}) {
         </div>
       )}
       <div style={{display:'flex', gap:14, flexWrap:'wrap', padding:'8px 14px', borderTop:`1px solid ${IV.lineSoft}`, fontSize:10.5, color:IV.slate}}>
-        {met === 'eri' ? [[IV.tVerde, IV.verde, '95% o más: sobre la meta'], [IV.tAmbar, IV.ambar, '85% a 94%: bajo la meta'], [IV.tRojo, IV.rojo, 'menos de 85%: crítico']]
+        {met === 'eri' ? [[IV.tVerde, IV.verde, '90% o más: sobre la meta'], [IV.tAmbar, IV.ambar, '70% a 89%: bajo la meta'], [IV.tRojo, IV.rojo, 'menos de 70%: crítico']]
           .map(([bg, c, l]) => <span key={l} style={{display:'inline-flex', alignItems:'center', gap:6}}>
             <span style={{width:14, height:12, background:bg, border:`1px solid ${c}55`}}/>{l}</span>)
           : [['rgba(180,35,24,0.55)', 'rojo: desaparece más de lo que aparece'], ['rgba(30,122,68,0.55)', 'verde: aparece más de lo que desaparece'], [IV.bgHead, 'más intenso = más grande']]
@@ -3492,7 +3492,7 @@ export function TabPanorama(ctx) {
           <Caja>
             <div style={{padding:'10px 14px 0', fontSize:13, fontWeight:800, color:IV.ink}}>Exactitud mes a mes</div>
             <div style={{padding:'4px 8px'}}><GrafMesERI meses={D.porMes}/></div>
-            <Lectura como="Cada barra es un mes. Su altura y el número sobre ella muestran qué porcentaje de los productos contados ese mes cuadró con el sistema. Verde está sobre la meta del 95% (línea punteada), ámbar entre 85% y 94%, rojo bajo 85%. La fila de abajo dice cuántos productos se contaron cada mes."
+            <Lectura como="Cada barra es un mes. Su altura y el número sobre ella muestran qué porcentaje de los productos contados ese mes cuadró con el sistema. Verde está sobre la meta del 90% (línea punteada), ámbar entre 70% y 89%, rojo bajo 70%. La fila de abajo dice cuántos productos se contaron cada mes."
               buscar="Si las barras suben mes a mes, el control está mejorando. Un mes con pocas líneas contadas pesa poco: no saques conclusiones de un mes con 20 productos."/>
           </Caja>
         </div>
@@ -3743,7 +3743,7 @@ export async function generarInformePDF({D, cabIdx, nombreSuc, puedeVerCostos, c
   // ── Cómo interpretar ──
   titulo('Cómo interpretar este informe')
   ;[
-    'Exactitud: de cada 100 productos contados, cuántos cuadraron exacto con el sistema. La meta es 95%. Desde enero de 2027 no cuentan los productos en 0 en el sistema que se contaron en 0.',
+    'Exactitud: de cada 100 productos contados, cuántos cuadraron exacto con el sistema. La meta es 90%. Desde enero de 2027 no cuentan los productos en 0 en el sistema que se contaron en 0.',
     'Desaparecen: unidades que el sistema decía tener y no estaban. Aparecen: unidades que estaban y el sistema no registraba. Balance: aparecen menos desaparecen.',
     'Balance en costo: las mismas unidades valorizadas al costo del producto. Un balance cercano a cero con mucha desaparición y aparición indica desorden de registro, no ausencia de pérdida.',
     'Cruce de código: producto que falta en un código y sobra en otro parecido en el mismo conteo; es un error de registro.',

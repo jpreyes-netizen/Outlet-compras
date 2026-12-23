@@ -34,7 +34,7 @@
 import { useState, useEffect, useMemo, useCallback, createContext, useContext } from 'react'
 import { supabase } from '../supabase'
 import { FONT } from './ui_compartida.jsx'
-import { eriResumen, muestraAmbas } from './invEri.js'
+import { eriResumen, muestraAmbas, ERI_META, ERI_MINIMO } from './invEri.js'
 import { DataGrid } from '../finanzas/conciliacion/DataGrid'
 
 // ── Paleta (la misma del menú de Logística) ─────────────────────────────────
@@ -111,7 +111,7 @@ export const KPIS = [
   { k: 'mer_back', area: 'mer', rol: 'ctrl', tipo: 'n', meta: 0, tol: 3, foto: true,
     l: 'Bajas pendientes con más de 3 días', c: 'Pendientes > 3 días', falta: 'con más de 3 días sin respaldo',
     def: 'Bajas pendientes de respaldo con más de 3 días, de cualquier fecha. Se mide al momento.' },
-  { k: 'inv_eri', area: 'inv', rol: 'efect', tipo: 'pct', meta: 95, tol: 10,
+  { k: 'inv_eri', area: 'inv', rol: 'efect', tipo: 'pct', meta: ERI_META, tol: ERI_META - ERI_MINIMO,
     l: 'Exactitud de inventario', c: 'Exactitud', falta: 'líneas con diferencia',
     def: 'Líneas contadas sin diferencia / líneas contadas, en inventarios cerrados con fecha de conteo en el período. Desde enero de 2027 no cuentan las que estaban en 0 y se contaron en 0.' },
   { k: 'inv_resp', area: 'inv', rol: 'resp', tipo: 'pct', meta: 100, tol: 10,
