@@ -57,3 +57,13 @@ test('quién contó, digitó y recontó, sin repetir nombres', () => {
   assert.deepEqual(separarNombres('Ana Soto / Luis Vera, Eva Díaz'), ['Ana Soto', 'Luis Vera', 'Eva Díaz'])
   assert.deepEqual(separarNombres('Yasna Yáñez'), ['Yasna Yáñez'])
 })
+test('un guion separa a la pareja, pero no un apellido compuesto', () => {
+  assert.deepEqual(separarNombres('Ana Soto- Luis Vera'), ['Ana Soto', 'Luis Vera']); assert.deepEqual(separarNombres('Ana Soto - Luis Vera'), ['Ana Soto', 'Luis Vera'])
+  assert.deepEqual(separarNombres('Ana Soto-Luis Vera-Eva Díaz'), ['Ana Soto', 'Luis Vera', 'Eva Díaz'])
+  assert.deepEqual(separarNombres('Ana Pérez-Soto y Luis Vera'), ['Ana Pérez-Soto', 'Luis Vera'])
+})
+test('confirmar en 0 una línea sin conteo es digitar, no recontar', () => {
+  const cero = L(7, 'G', 4, 0, 10, { reconteo_completado: true, reconteo_cantidad: 0, reconteo_by: 'Pía Rojas' })
+  assert.deepEqual(participantes(INV, [cero]).recontaron, []); assert.deepEqual(participantes(INV, [cero]).digitaron, ['Pía Rojas'])
+  assert.deepEqual(participantes(INV, [{ ...cero, contador1_cantidad: 3 }]).recontaron, ['Pía Rojas'])
+})
