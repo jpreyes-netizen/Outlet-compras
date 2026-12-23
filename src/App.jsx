@@ -22,6 +22,8 @@ import{CostosRealesTab}from'./CostosRealesTab'
 import{QuiebresAbast,useQuiebresPendientes,useQuiebresSku,SENAL_COLOR}from'./QuiebresAbast'
 import{EquivalenciasAbast,EquivEnCalculo,MarcaEquiv,equivCubre,useEquivGrupos}from'./EquivalenciasAbast'
 import{eqControlLinea,eqPlan}from'./lib/equivalencias'
+import{detCosteo,nombreCosteo,guardarCosteoExcel,rutaCosteo}from'./lib/costeoExcel'
+import{ExcelCosteo,veCosteo}from'./CosteoExcel'
 import{MenuSuperior,MenuMovil,menuVisible}from'./components/MenuErp'
 import{DataGrid}from'./finanzas/conciliacion/DataGrid'
 import{ResponsiveContainer as RcResp,LineChart as RcLineChart,Line as RcLine,BarChart as RcBarChart,Bar as RcBar,XAxis as RcX,YAxis as RcY,CartesianGrid as RcGrid,Tooltip as RcTip,ReferenceLine as RcRef,ComposedChart as RcComposed}from'recharts'
@@ -60,13 +62,11 @@ const generarLinkCalendar=(oc,provNombre,sucNombre,usersConRecibir=[])=>{
 }
 const addDias=(fecha,dias)=>{if(!fecha)return null;const d=new Date(fecha);d.setDate(d.getDate()+dias);return d.toISOString().slice(0,10)}
 /* 12-nov-2026 · Costeo de importación: trazabilidad.
-   detCosteo: costo por producto de un costeo anexado (los anteriores lo guardaron como texto; acepta texto o lista).
+   detCosteo (lib/costeoExcel): costo por producto de un costeo anexado (los anteriores lo guardaron como texto; acepta texto o lista).
    costeoRef: costeo de referencia de una OC = el último FINAL; si no hay, el último proyectado. */
-const detCosteo=c=>{let d=c?.productos_detalle;if(typeof d==="string"){try{d=JSON.parse(d)}catch(e){d=null}}return Array.isArray(d)?d:[]}
 const costeoRef=cs=>{const o=[...(cs||[])].sort((a,b)=>String(b.created_at||"").localeCompare(String(a.created_at||"")));return o.find(c=>c.tipo_costeo==="final")||o[0]||null}
 const fD2=n=>new Intl.NumberFormat("es-CL",{minimumFractionDigits:2,maximumFractionDigits:2}).format(Number(n)||0)
 const skuManual=k=>!k||String(k).toUpperCase().startsWith("MANUAL-")||String(k).toUpperCase()==="SIN COD"
-const exportarDetCosteo=(c,det)=>{try{const filas=det.map(p=>({SKU:skuManual(p.sku)?"(sin SKU de BSALE)":p.sku,Producto:p.producto,Cantidad:Number(p.cantidad)||0,"FOB unit. USD":Number(p.costo_origen)||0,"Costo unit. USD":Number(p.cu_import_usd)||0,"Costo unit. bodega CLP":Number(p.cu_import_clp)||0,"Costo total CLP":Math.round((Number(p.cu_import_clp)||0)*(Number(p.cantidad)||0)),"Margen %":p.margen_pct,"Precio venta sugerido CLP":Number(p.venta_clp)||0}));const ws=XLSX.utils.json_to_sheet(filas);const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,"Costo por producto");XLSX.writeFile(wb,`Costeo_${c.oc_id}_${c.tipo_costeo}_${c.fecha}.xlsx`)}catch(e){alert("No se pudo exportar: "+e.message)}}
 const diff=(fecha)=>{if(!fecha)return 0;const d=new Date(fecha);d.setHours(0,0,0,0);const h=new Date();h.setHours(0,0,0,0);return Math.round((d-h)/86400000)}
 
 // Paginación automática — Supabase limita a 1000 filas por request
@@ -4287,8 +4287,18 @@ function HistorialOC({oc,firmas=[],pagos=[],setPagos,addFirma,cu}){
   useEffect(()=>{(async()=>{const{data}=await supabase.from('v_oc_bitacora_finanzas').select('*').eq('oc_id',oc.id);setFin(data||[])})()},[oc.id])
   const toggle=k=>setAbiertos(p=>({...p,[k]:!p[k]}))
   const fecha=f=>{const d=new Date(f.created_at||`${f.fecha}T${f.hora||"00:00:00"}`);return isNaN(d)?new Date(0):d}
+  // 23-dic-2026: cada costeo anexado muestra su Excel. La firma trae la ruta del archivo; las anteriores se unen a su costeo por tipo y hora
+  const verCts=veCosteo(cu)&&oc.tipo_oc==="Importación"
+  const padres=[...new Set(firmas.map(f=>(String(f.accion||"").match(/heredada (?:del split )?de (OC-[\w-]+)/i)||[])[1]).filter(Boolean))].join("|")
+  const[cts,setCts]=useState([])
+  useEffect(()=>{if(!verCts)return;(async()=>{const{data}=await supabase.from('costeos_oc').select('id,oc_id,tipo_costeo,fecha,created_at,nombre_usuario,archivo_url,archivo_nombre').in('oc_id',[oc.id,...padres.split("|").filter(Boolean)]);setCts(data||[])})()},[oc.id,padres,verCts])
+  const costeoDe=f=>{const a=String(f.accion||"").match(/^Costeo IMP (proyectado|final) anexado/i);if(!a||!verCts)return null
+    const tipo=a[1].toLowerCase(),ruta=rutaCosteo(f.comentario),t=fecha(f).getTime()
+    if(ruta){const[ocId,arch]=ruta.split("/");const c=cts.find(x=>x.id+".xlsx"===arch);return{c,archivo:f.comentario,nombre:nombreCosteo(c||{tipo_costeo:tipo,oc_id:ocId,created_at:new Date(t).toISOString()})}}
+    const c=cts.filter(x=>x.tipo_costeo===tipo).map(x=>({x,d:Math.abs(new Date(x.created_at).getTime()-t)})).filter(z=>z.d<60000).sort((p,q)=>p.d-q.d)[0]?.x
+    return c?{c}:null}
   // 1) Firmas como eventos
-  const evs=firmas.map((f,i)=>{const p=hocPartir(f.accion);return{key:"f"+(f.id||i),t:fecha(f),tipo:hocClasificar(String(f.accion||"")),titulo:p.titulo,detalle:p.detalle||(f.comentario&&!/^https?:\/\//i.test(String(f.comentario))&&!String(f.accion||"").includes(f.comentario)?f.comentario:""),url:/^https?:\/\//i.test(String(f.comentario||""))?f.comentario:null,herencia:p.herencia,trans:p.trans,actor:f.nombre_usuario,rol:f.rol_usuario}})
+  const evs=firmas.map((f,i)=>{const p=hocPartir(f.accion);return{key:"f"+(f.id||i),t:fecha(f),tipo:hocClasificar(String(f.accion||"")),titulo:p.titulo,costeo:costeoDe(f),detalle:p.detalle||(f.comentario&&!/^https?:\/\//i.test(String(f.comentario))&&!rutaCosteo(f.comentario)&&!String(f.accion||"").includes(f.comentario)?f.comentario:""),url:/^https?:\/\//i.test(String(f.comentario||""))?f.comentario:null,herencia:p.herencia,trans:p.trans,actor:f.nombre_usuario,rol:f.rol_usuario}})
   // 2) Bitácora: se une a la firma del mismo momento; si no hay, queda como cambio de etapa propio
   const usados=new Set()
   for(const b of (bit||[])){const tb=new Date(b.creado_at).getTime()
@@ -4305,10 +4315,10 @@ function HistorialOC({oc,firmas=[],pagos=[],setPagos,addFirma,cu}){
   // 3) Ediciones seguidas de la misma persona (≤ 30 min) se agrupan en un solo evento
   const lista=[]
   for(const e of evs){const u=lista[lista.length-1]
-    if(u&&(["cambio","documento"].includes(e.tipo)||(e.tipo==="banco"&&(u.items?u.items[0].titulo:u.titulo)===e.titulo))&&u.tipo===e.tipo&&u.actor===e.actor&&!e.trans&&!u.trans&&(e.t-u.tFin)<=1800000){(u.items=u.items||[{titulo:u.titulo,detalle:u.detalle,herencia:u.herencia}]).push({titulo:e.titulo,detalle:e.detalle,herencia:e.herencia});u.tFin=e.t;continue}
+    if(u&&(["cambio","documento"].includes(e.tipo)||(e.tipo==="banco"&&(u.items?u.items[0].titulo:u.titulo)===e.titulo))&&u.tipo===e.tipo&&!u.costeo===!e.costeo&&u.actor===e.actor&&!e.trans&&!u.trans&&(e.t-u.tFin)<=1800000){(u.items=u.items||[{titulo:u.titulo,detalle:u.detalle,herencia:u.herencia,costeo:u.costeo}]).push({titulo:e.titulo,detalle:e.detalle,herencia:e.herencia,costeo:e.costeo});u.tFin=e.t;u.costeo=e.costeo;continue}
     lista.push({...e,tFin:e.t})}
   for(const g of lista){if(g.items&&g.items.length>1){const cnt={};g.items.forEach(x=>{cnt[x.titulo]=(cnt[x.titulo]||0)+1})
-    g.titulo=g.tipo==="cambio"?`${g.items.length} cambios de ítems y plan de pago`:g.tipo==="banco"?`${g.items[0].titulo} · ${g.items.length} cargos`:`${g.items.length} registros de documentos y costeo`
+    g.titulo=g.tipo==="cambio"?`${g.items.length} cambios de ítems y plan de pago`:g.tipo==="banco"?`${g.items[0].titulo} · ${g.items.length} cargos`:g.costeo?`${g.items.length} costeos anexados`:`${g.items.length} registros de documentos y costeo`
     g.resumen=Object.entries(cnt).map(([k,v])=>`${k.charAt(0).toLowerCase()+k.slice(1)} ×${v}`).join(" · ");g.herencia=g.items.every(x=>x.herencia)?g.items[0].herencia:""}}
   // 4) Resumen
   const aprob=lista.filter(e=>e.tipo==="aprobacion").length
@@ -4385,12 +4395,13 @@ function HistorialOC({oc,firmas=[],pagos=[],setPagos,addFirma,cu}){
               {e.items&&e.items.length>1?<div style={{marginTop:8}}>
                 <div style={{fontSize:12.5,color:"#374151"}}>{e.resumen}</div>
                 <button onClick={()=>toggle(e.key)} style={{marginTop:6,padding:"0 10px",height:26,minHeight:0,lineHeight:"24px",borderRadius:6,border:"1px solid #D1D5DB",background:"#fff",color:"#16213E",fontSize:11.5,fontWeight:600,cursor:"pointer",display:"inline-flex",alignItems:"center"}}>{ab?"Ocultar detalle":`Ver los ${e.items.length}`}</button>
-                {ab&&<div style={{marginTop:8,maxHeight:260,overflowY:"auto",border:"1px solid #F3F4F6",borderRadius:6}}>{e.items.map((x,i)=><div key={i} style={{padding:"5px 10px",fontSize:12,borderTop:i?"1px solid #F3F4F6":"none",color:"#374151"}}><b style={{color:"#1C1C1E"}}>{x.titulo}</b>{x.detalle?`: ${x.detalle}`:""}{x.herencia&&<span style={{marginLeft:6,fontSize:10.5,fontWeight:600,padding:"1px 6px",borderRadius:5,background:"#EEF1F7",color:"#4B5563"}}>{x.herencia.replace(/^heredada (del split )?de /i,"Heredada de ")}</span>}</div>)}</div>}
+                {ab&&<div style={{marginTop:8,maxHeight:260,overflowY:"auto",border:"1px solid #F3F4F6",borderRadius:6}}>{e.items.map((x,i)=><div key={i} style={{padding:"5px 10px",fontSize:12,borderTop:i?"1px solid #F3F4F6":"none",color:"#374151"}}><b style={{color:"#1C1C1E"}}>{x.titulo}</b>{x.detalle?`: ${x.detalle}`:""}{x.herencia&&<span style={{marginLeft:6,fontSize:10.5,fontWeight:600,padding:"1px 6px",borderRadius:5,background:"#EEF1F7",color:"#4B5563"}}>{x.herencia.replace(/^heredada (del split )?de /i,"Heredada de ")}</span>}{x.costeo&&<div style={{marginTop:2}}><ExcelCosteo {...x.costeo} enlace/></div>}</div>)}</div>}
               </div>:e.detalle&&<div onClick={()=>largo&&toggle(e.key)} style={{marginTop:8,padding:"8px 12px",background:"#F8FAFC",borderLeft:`3px solid ${tp.c}40`,borderRadius:6,fontSize:12.5,color:"#374151",lineHeight:1.5,whiteSpace:"pre-wrap",cursor:largo?"pointer":"default"}}>
                 {["aprobacion","rechazo","etapa","creacion"].includes(e.tipo)?<span style={{color:"#9CA3AF"}}>“</span>:null}{largo&&!ab?e.detalle.slice(0,220)+"…":e.detalle}{["aprobacion","rechazo","etapa","creacion"].includes(e.tipo)?<span style={{color:"#9CA3AF"}}>”</span>:null}
                 {largo&&<span style={{marginLeft:8,color:"#1D4E89",fontWeight:600}}>{ab?"ver menos":"ver más"}</span>}
               </div>}
               {e.url&&<a href={e.url} target="_blank" rel="noopener noreferrer" style={{display:"inline-block",marginTop:8,fontSize:12.5,fontWeight:700,color:"#1D4E89"}}>📎 {e.urlTxt||"Ver comprobante"}</a>}
+              {e.costeo&&<div style={{marginTop:8}}><ExcelCosteo {...e.costeo} enlace/>{e.items&&e.items.length>1&&<span style={{marginLeft:8,fontSize:11.5,color:"#6E6E73"}}>es el último</span>}</div>}
             </div>
           </div>})}
       </div>
@@ -5602,6 +5613,16 @@ La OC original ${oc.id} quedó en estado "Dividida".`)
         <FileUpload tipo="bl_naviera" label="Bill of Lading / BL" desc="Documento de embarque marítimo"/>
         <FileUpload tipo="packing_list" label="Packing List" desc="Detalle de bultos y contenido del embarque"/>
         <FileUpload tipo="din_aduana" label="DIN / Declaración aduana" desc="Declaración de Internación"/>
+        {/* 23-dic-2026: el Excel de cada costeo se guarda solo al anexarlo */}
+        {costeos.length>0&&veCosteo(cu)&&<div style={{background:"#F4F5F7",borderRadius:10,padding:12,marginBottom:8}}>
+          <div style={{fontSize:13,fontWeight:600,color:"#1C1C1E"}}>Costeo de importación</div>
+          <div style={{fontSize:12,color:"#6E6E73"}}>El Excel se guarda solo al anexar el costeo a la OC{costeos.length>3?`. Los otros ${costeos.length-3} están en la pestaña Importación`:""}</div>
+          {costeos.slice(0,3).map(c=><div key={c.id} style={{display:"flex",alignItems:"center",gap:8,marginTop:8,padding:10,background:"#fff",borderRadius:8,border:"1px solid #1E7A4450"}}>
+            <span style={{fontSize:16}}>📊</span>
+            <div style={{flex:1,minWidth:0}}><div style={{fontSize:12,fontWeight:600,color:"#1C1C1E",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{nombreCosteo(c)}</div><div style={{fontSize:11,color:"#1E7A44"}}>✓ Anexado · {c.nombre_usuario||"—"}{c.id===costeoRef(costeos)?.id?" · es el costeo de referencia":""}</div></div>
+            <ExcelCosteo c={c}/>
+          </div>)}
+        </div>}
         <div style={{fontSize:12,fontWeight:700,color:"#B25E09",marginTop:14,marginBottom:6,textTransform:"uppercase"}}>💰 Comprobantes de pagos logísticos</div>
         <FileUpload tipo="pago_naviera" label="Pago a naviera" desc="Comprobante de pago del flete marítimo"/>
         <FileUpload tipo="pago_aduana" label="Pago aduana (IVA + arancel)" desc="Comprobante de pago de IVA y aranceles"/>
@@ -5781,10 +5802,7 @@ La OC original ${oc.id} quedó en estado "Dividida".`)
               {c.parametros&&c.parametros.par&&<div style={{fontSize:11.5,color:"#6E6E73",marginTop:8}}>Parámetros: flete total USD {fN(c.parametros.par.fleteUSD)} · {fN(c.parametros.par.contenedores)} contenedor(es) · seguro USD {fN(c.parametros.par.seguroUSD)} · agente USD {fN(c.parametros.par.agenteAduana)} · otros USD {fN(c.parametros.par.otrosGastos)} · TC {fN(c.tc_usd)}</div>}
               {det.length>0&&<details style={{marginTop:10}}>
                 <summary style={{fontSize:12,fontWeight:600,color:"#1D4E89",cursor:"pointer"}}>📦 Ver costo por producto ({det.length})</summary>
-                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,margin:"8px 0 6px",flexWrap:"wrap"}}>
-                  <span style={{fontSize:11.5,color:"#6E6E73"}}>Costo unitario puesto en bodega de cada producto según este costeo. Los gastos se reparten según el valor FOB de cada producto.</span>
-                  <button onClick={()=>exportarDetCosteo(c,det)} style={{padding:"4px 10px",fontSize:12,fontWeight:600,background:"#fff",color:"#1D4E89",border:"1px solid #1D4E8950",borderRadius:6,cursor:"pointer"}}>⬇ Excel</button>
-                </div>
+                <div style={{fontSize:11.5,color:"#6E6E73",margin:"8px 0 6px"}}>Costo unitario puesto en bodega de cada producto según este costeo. Los gastos se reparten según el valor FOB de cada producto.</div>
                 <div style={{maxHeight:340,overflowY:"auto",border:"1px solid #E5E7EB",borderRadius:8}}>
                   <table style={{width:"100%",borderCollapse:"collapse",fontSize:12}}>
                     <thead><tr style={{background:"#F8F8FA",position:"sticky",top:0}}>
@@ -5820,7 +5838,7 @@ La OC original ${oc.id} quedó en estado "Dividida".`)
               {c.notas&&<div style={{fontSize:12,color:"#6E6E73",marginTop:6,fontStyle:"italic"}}>💬 {c.notas}</div>}
             </div>
             <div style={{display:"flex",gap:6,alignItems:"center",flexShrink:0}}>
-              {c.archivo_url&&<a href={c.archivo_url} target="_blank" rel="noopener" style={{padding:"5px 10px",fontSize:12,fontWeight:600,background:"#1D4E89",color:"#fff",textDecoration:"none",borderRadius:6}}>📄 Ver</a>}
+              {veCosteo(cu)&&<ExcelCosteo c={c}/>}
               {/* ⭐ v48: Botón eliminar con protección cuando OC está cerrada */}
               {(() => {
                 const ocCerrada=oc.estado==="Cerrada"
@@ -7684,13 +7702,17 @@ function CosteoImpView({config,saveConfig,ocs,cu,addFirma}){
       parametros:{version:1,metodo:"fob",par:parOC,margenDefault,margenes,
         totales_usd:{fob:r2(valorFOB_USD),flete:r2(flete_USD),seguro:r2(seguro_USD),cif:r2(valorCIF_USD),puerto:r2(gastosPuerto_USD),arancel:r2(adValorem_USD),agente:r2(agenteAd_USD),otros:r2(otros_USD),total:r2(totalImport_USD),iva_informativo:r2(iva_USD)}}
     }
-    const{error}=await supabase.from('costeos_oc').insert(row)
-    setGuardando(false)
-    if(error){alert("Error: "+error.message);return}
-    if(addFirma)await addFirma(selOC,`Costeo IMP ${tipoCosteo} anexado: CU bodega promedio ${fmt(row.costo_unit_bodega)} · margen ${Math.round(margenPromedio)}% · total ${fmt(row.costo_total_clp)}`)
-    const cs=await cargarCosteosOC(selOC,false)
-    const nuevoC=cs.find(c=>c.id===row.id);if(nuevoC)setOrigenPar({tipo:"costeo",c:nuevoC,esRef:costeoRef(cs)?.id===nuevoC.id})
-    alert(`✓ Costeo ${tipoCosteo.toUpperCase()} anexado al historial de ${selOC}`)
+    const{data:guardado,error}=await supabase.from('costeos_oc').insert(row).select('*').single()
+    if(error){setGuardando(false);alert("Error: "+error.message);return}
+    // 23-dic-2026: su Excel queda guardado, asociado al costeo y a su registro en la bitácora de la OC (pedido JP)
+    const xl=await guardarCosteoExcel(supabase,guardado,{etapa:ocActual?.estado}).catch(e=>({error:e}))
+    if(xl.error)console.error("[Excel del costeo]",xl.error)
+    try{
+      if(addFirma)await addFirma(selOC,`Costeo IMP ${tipoCosteo} anexado: CU bodega promedio ${fmt(row.costo_unit_bodega)} · margen ${Math.round(margenPromedio)}% · total ${fmt(row.costo_total_clp)}`,xl.ref?{comentario:xl.ref}:undefined)
+      const cs=await cargarCosteosOC(selOC,false)
+      const nuevoC=cs.find(c=>c.id===row.id);if(nuevoC)setOrigenPar({tipo:"costeo",c:nuevoC,esRef:costeoRef(cs)?.id===nuevoC.id})
+    }finally{setGuardando(false)}
+    alert(`✓ Costeo ${tipoCosteo.toUpperCase()} anexado al historial de ${selOC}\n\n${xl.ref?"Su Excel quedó guardado en la bitácora de la OC, pestaña Historial.":`⚠ El Excel no quedó guardado: ${xl.error?.message||"error desconocido"}. Se guarda la primera vez que lo bajes desde la OC, pestaña Importación.`}`)
   }
 
   // ⭐ INFORME ENTREGABLE — PDF ejecutivo del costeo (estilo corporativo SOP P07)
@@ -7864,7 +7886,7 @@ function CosteoImpView({config,saveConfig,ocs,cu,addFirma}){
       const dif=ref&&Number(ref.costo_total_clp)>0?(tot-Number(ref.costo_total_clp))/Number(ref.costo_total_clp)*100:null
       const ok=origenPar.tipo==="costeo"
       return <div style={{borderRadius:10,padding:"10px 14px",marginBottom:10,fontSize:12.5,lineHeight:1.5,border:"1px solid "+(ok?"#B7E1C4":"#F5C77E"),background:ok?"#F0FAF3":"#FFFBEB",color:ok?"#1E5E36":"#7A4B06"}}>
-        {origenPar.tipo==="costeo"&&<div><b>Parámetros de esta OC:</b> cargados del costeo {String(origenPar.c.tipo_costeo).toUpperCase()} del {origenPar.c.fecha}{origenPar.c.nombre_usuario?` (${origenPar.c.nombre_usuario})`:""}{origenPar.esRef?", que es el costeo de referencia":""}.</div>}
+        {origenPar.tipo==="costeo"&&<div><b>Parámetros de esta OC:</b> cargados del costeo {String(origenPar.c.tipo_costeo).toUpperCase()} del {origenPar.c.fecha}{origenPar.c.nombre_usuario?` (${origenPar.c.nombre_usuario})`:""}{origenPar.esRef?", que es el costeo de referencia":""}. {veCosteo(cu)&&<ExcelCosteo c={origenPar.c} enlace/>}</div>}
         {origenPar.tipo==="parcial"&&<div><b>Parámetros incompletos.</b> El costeo de referencia de esta OC ({String(origenPar.c.tipo_costeo).toUpperCase()} del {origenPar.c.fecha}) es anterior al 12-nov y solo guardó flete, tipo de cambio y arancel, que ya se cargaron. Contenedores, seguro, gastos de puerto y agente están con los valores por defecto: ajústalos hasta que el total calce con el de referencia.</div>}
         {origenPar.tipo==="defecto"&&<div><b>Esta OC no tiene costeos.</b> Partes con los valores por defecto de la empresa: revisa flete y contenedores antes de anexar.</div>}
         {ref&&<div style={{marginTop:4}}>Costeo de referencia: <b>{fmt(ref.costo_total_clp)}</b> ({fmt(ref.costo_unit_bodega)} por unidad) · cálculo en pantalla: <b>{fmt(tot)}</b>{dif!=null&&<> · diferencia <b style={{color:Math.abs(dif)<0.05?"#1E7A44":"#B42318"}}>{dif>0?"+":""}{dif.toFixed(1).replace(".",",")}%</b></>} · {costeosOC.length} costeo(s) anexado(s). El costo por producto de cada uno se ve en la OC, pestaña Importación.</div>}
