@@ -1,14 +1,16 @@
 // src/rrhh/asistencia/config/AsisConfig.jsx
 // Orquestador del Tab Config en AsistenciaApp.
-// Sub-secciones: Credenciales, Sucursales, Sync Manual, Empleados.
+// Sub-secciones: Horarios, Credenciales, Sucursales, Sync Manual, Empleados.
 
 import { useState, useEffect } from 'react'
 import { AsisConfigCredenciales } from './AsisConfigCredenciales'
 import { AsisConfigSucursales }   from './AsisConfigSucursales'
 import { AsisConfigSync }         from './AsisConfigSync'
 import { AsisConfigEmpleados }    from './AsisConfigEmpleados'
+import { AsisConfigHorarios }     from './AsisConfigHorarios'
 
 const SUBSECCIONES = [
+  { k: "horarios",     l: "Horarios",     ic: "🕘", desc: "Entrada y salida por sucursal y día" },
   { k: "credenciales", l: "Credenciales", ic: "🔐", desc: "API Workera + test conexión" },
   { k: "sucursales",   l: "Sucursales",   ic: "🏬", desc: "Mapeo ERP ↔ Workera" },
   { k: "empleados",    l: "Empleados",    ic: "👥", desc: "Mapeo manual de empleados" },
@@ -26,7 +28,7 @@ export function AsisConfig({ cu, subInicial }) {
   }, [sub])
 
   return (
-    <div style={{display:"flex", gap:24, minHeight:"calc(100vh - 200px)"}}>
+    <div style={{display:"flex", flexWrap:"wrap", gap:24, minHeight:"calc(100vh - 200px)"}}>
       {/* Sidebar de sub-secciones */}
       <aside style={{
         width: 240, flexShrink: 0,
@@ -80,7 +82,8 @@ export function AsisConfig({ cu, subInicial }) {
       </aside>
 
       {/* Contenido */}
-      <section style={{flex:1, minWidth:0}}>
+      <section style={{flex:"1 1 320px", minWidth:0}}>
+        {sub === "horarios"     && <AsisConfigHorarios cu={cu} />}
         {sub === "credenciales" && <AsisConfigCredenciales cu={cu} />}
         {sub === "sucursales"   && <AsisConfigSucursales cu={cu} />}
         {sub === "empleados"    && <AsisConfigEmpleados cu={cu} />}

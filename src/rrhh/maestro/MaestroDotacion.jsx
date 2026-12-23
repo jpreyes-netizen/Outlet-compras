@@ -63,8 +63,9 @@ const TIPOS_ANT = [
 const antL = k => TIPOS_ANT.find(t => t.k === k)?.l || k
 const CLASE_L = {
   licencia_medica: 'Licencia médica', vacaciones: 'Vacaciones', permiso_con_goce: 'Permiso con goce', permiso_sin_goce: 'Permiso sin goce',
-  falta_injustificada: 'Falta injustificada', otro: 'Otro',
+  falta_injustificada: 'Ausencia injustificada', otro: 'Otro',
 }
+const AUS_L = { ...CLASE_L, otro: 'Ausencia justificada' }   // clasificación de un día sin marcas
 const CAMPO_L = {
   activo: 'estado', alta: 'alta en el maestro', cargo_contractual: 'cargo contractual', centro_costo_codigo: 'centro de costo', cuenta_madre_codigo: 'cuenta contable',
   exento_asistencia: 'exención de control de asistencia', exento_motivo: 'motivo de exención', fecha_egreso: 'fecha de egreso', fecha_ingreso: 'fecha de ingreso',
@@ -282,7 +283,7 @@ function armarEventos(b) {
   for (const x of b.permisos || []) add(x.desde, 'permiso', oracion(x.nombre), `${x.desde === x.hasta ? fFecha(x.desde) : `${fFecha(x.desde)} a ${fFecha(x.hasta)}`}${x.comentario ? ` · ${x.comentario}` : ''} · Workera`)
   for (const x of b.novedades || []) add(x.desde, 'permiso', CLASE_L[x.tipo] || oracion(x.tipo), `${x.desde === x.hasta || !x.hasta ? fFecha(x.desde) : `${fFecha(x.desde)} a ${fFecha(x.hasta)}`}${x.motivo ? ` · ${x.motivo}` : ''} · registrada en el ERP`)
   for (const x of b.ausencias || []) add(x.fecha, x.clasificacion === 'falta_injustificada' ? 'asistencia' : 'permiso',
-    x.clasificacion === 'falta_injustificada' ? 'Falta injustificada' : `Día sin marca: ${CLASE_L[x.clasificacion] || x.clasificacion}${x.cuenta_trabajado ? ' (cuenta como trabajado)' : ''}`, x.justificacion || '')
+    x.clasificacion === 'falta_injustificada' ? 'Ausencia injustificada' : `Día sin marca: ${AUS_L[x.clasificacion] || x.clasificacion}${x.cuenta_trabajado ? ' (cuenta como trabajado)' : ''}`, x.justificacion || '')
   for (const x of (b.incidencias || []).filter(i => i.tipo === 'Ausencia sin justificar')) add(x.fecha, 'asistencia', 'Ausencia sin justificar', x.turno ? `Turno ${x.turno}` : '')
   for (const x of b.validaciones || []) add(x.fecha, 'asistencia', x.decision === 'error_marcaje' ? 'Marcaje validado como error de marcaje' : 'Atraso confirmado por Gestión de Personas', x.motivo || '')
   for (const x of b.correcciones_turno || []) add(x.fecha, 'asistencia', `Corrección de turno: ${x.de || '—'} → ${x.a || '—'}`, [x.motivo, x.estado].filter(Boolean).join(' · '))
@@ -380,7 +381,7 @@ function exportarBitacora(b, eventos) {
   hoja('Permisos y ausencias', [
     ...(b.permisos || []).map(x => ({ Desde: fechaExcel(x.desde), Hasta: fechaExcel(x.hasta), Tipo: oracion(x.nombre), Clase: CLASE_L[x.clase] || x.clase, Detalle: x.comentario || '', Origen: 'Workera' })),
     ...(b.novedades || []).map(x => ({ Desde: fechaExcel(x.desde), Hasta: fechaExcel(x.hasta || x.desde), Tipo: CLASE_L[x.tipo] || x.tipo, Clase: CLASE_L[x.tipo] || x.tipo, Detalle: x.motivo || '', Origen: 'ERP' })),
-    ...(b.ausencias || []).map(x => ({ Desde: fechaExcel(x.fecha), Hasta: fechaExcel(x.fecha), Tipo: 'Día sin marca', Clase: CLASE_L[x.clasificacion] || x.clasificacion, Detalle: x.justificacion || '', Origen: 'Jefatura' })),
+    ...(b.ausencias || []).map(x => ({ Desde: fechaExcel(x.fecha), Hasta: fechaExcel(x.fecha), Tipo: 'Día sin marca', Clase: AUS_L[x.clasificacion] || x.clasificacion, Detalle: x.justificacion || '', Origen: 'Jefatura' })),
   ])
   hoja('Evaluaciones', (b.evaluaciones || []).map(x => ({ Fecha: fechaExcel(x.fecha), Proceso: x.proceso, 'Nota final': x.nota_final, Técnica: x.nota_tecnica, Formal: x.nota_formal, Categoría: x.categoria, Recomendación: RECOM_L[x.recomendacion] || '', 'Plan de mejora': x.con_plan ? 'Sí' : 'No', Retroalimentación: x.retro_fecha ? fFecha(x.retro_fecha) : '', Evaluador: nomProp(x.evaluador) })))
   hoja('Antecedentes', (b.antecedentes || []).map(x => ({ Fecha: fechaExcel(x.fecha), Tipo: antL(x.tipo), Motivo: x.motivo })))
@@ -607,7 +608,7 @@ function BitacoraTrabajador({ cod, cu, perIni, onVolver }) {
         <Seccion titulo={`Días sin marca clasificados por la jefatura (${(b.ausencias || []).length})`}>
           <Tabla filas={b.ausencias} cols={[
             cFecha('fecha'),
-            { k: 'clasificacion', l: 'Clasificación', nw: true, r: f => <span style={chip(f.clasificacion === 'falta_injustificada' ? '#B42318' : '#175CD3')}>{CLASE_L[f.clasificacion] || f.clasificacion}{f.cuenta_trabajado ? ' · cuenta como trabajado' : ''}</span> },
+            { k: 'clasificacion', l: 'Clasificación', nw: true, r: f => <span style={chip(f.clasificacion === 'falta_injustificada' ? '#B42318' : '#175CD3')}>{AUS_L[f.clasificacion] || f.clasificacion}{f.cuenta_trabajado ? ' · cuenta como trabajado' : ''}</span> },
             { k: 'justificacion', l: 'Justificación', r: f => f.justificacion || '' },
           ]} />
         </Seccion>
