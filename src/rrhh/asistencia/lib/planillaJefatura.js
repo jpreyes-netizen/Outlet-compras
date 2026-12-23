@@ -47,7 +47,7 @@ const SINONIMOS = {
   ft:  { 'pagar como horas extra': 'horas_extra', 'horas extra': 'horas_extra', horas_extra: 'horas_extra',
          'jornada normal': 'era_su_turno', era_su_turno: 'era_su_turno', 'era su turno': 'era_su_turno',
          'no corresponde': 'no_corresponde', no_corresponde: 'no_corresponde' },
-  aus: { 'falta injustificada': 'falta_injustificada', 'licencia medica': 'licencia_medica', 'permiso con goce': 'permiso_con_goce',
+  aus: { 'falta injustificada': 'falta_injustificada', 'ausencia injustificada': 'falta_injustificada', 'ausencia justificada': 'otro', 'licencia medica': 'licencia_medica', 'permiso con goce': 'permiso_con_goce',
          'permiso sin goce': 'permiso_sin_goce', vacaciones: 'vacaciones', otro: 'otro', 'otro (justificada)': 'otro' },
 }
 const CLAS_FT = { dia_adicional: 'día adicional a su turno', turno_no_cargado: 'sin turno cargado en Workera', marca_incompleta: 'marca incompleta' }

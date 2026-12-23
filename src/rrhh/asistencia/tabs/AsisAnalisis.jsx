@@ -64,12 +64,12 @@ const COL = {
 }
 
 const AUS_CATS = {
-  falta_injustificada: { l:'Falta injustificada', c:'#FF3B30', ic:'⛔' },
+  falta_injustificada: { l:'Ausencia injustificada', c:'#FF3B30', ic:'⛔' },
   licencia_medica:     { l:'Licencia médica',     c:'#0A84FF', ic:'🏥' },
   permiso_con_goce:    { l:'Permiso con goce',    c:'#34C759', ic:'✅' },
   permiso_sin_goce:    { l:'Permiso sin goce',    c:'#FF9500', ic:'📄' },
   vacaciones:          { l:'Vacaciones',          c:'#AF52DE', ic:'🏖️' },
-  otro:                { l:'Otro (novedad)',      c:'#8E8E93', ic:'📌' },
+  otro:                { l:'Ausencia justificada', c:'#8E8E93', ic:'📌' },
 }
 
 export function AsisAnalisis({ cu, onIrASync, onNavegar, scopeSuc, scopeCods }) {
