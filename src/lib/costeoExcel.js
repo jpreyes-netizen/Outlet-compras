@@ -177,7 +177,7 @@ function libroCompleto(c, x, ctx) {
 function libroRegistrado(c, ctx) {
   const tcN = num(c.tc_usd) || 1, det = detCosteo(c), n = det.length, T = 5 + n, uds = num(c.cant_unidades), iva = num(c.gastos_internacion)
   const cif = num(c.cif_clp), fob = num(c.fob_clp), flete = Math.round(num(c.costo_flete_usd) * tcN), adu = num(c.total_aduana), pto = num(c.total_puerto), tra = num(c.transporte_clp), age = num(c.agente_clp), total = num(c.costo_total_clp)
-  // Hasta septiembre de 2026 el IVA de internación iba dentro de la aduana y sumaba como costo
+  // Antes de septiembre de 2026 el IVA de internación iba dentro de la aduana y sumaba como costo
   const ivaCosto = c.gastos_internacion == null && adu > 0 && cif > 0 && Math.abs(adu / cif - num(c.pct_iva) / 100) < 0.002
   const resto = total - cif - adu - pto - age
   const P = portada(c, ctx, [['tc', 'Tipo de cambio (CLP por USD)', { v: tcN, s: N('usd', 'd') }], ['u', `Unidades (${nProd(n)})`, { v: uds, s: N('u', 'd') }]])
@@ -214,7 +214,7 @@ function libroRegistrado(c, ctx) {
       { v: x.fobU > 0 ? x.cu / x.fobU - 1 : 0, f: `IF(E${r}>0,G${r}/E${r}-1,0)`, s: N('p') }, { v: num(x.d.margen_pct) / 100, s: N('p') }, { v: x.venta, s: N('clp') }, { v: x.gan, f: `(L${r}-H${r})*D${r}`, s: N('clp') }] })
   const sm = (col, k, campo) => ({ v: suma(D, x => x[campo]), f: n ? `SUM(${col}5:${col}${T - 1})` : undefined, s: N(k, 'T') })
   const totalP = [VTT, VTT, { v: `Total · ${nProd(n)}, con el costo unitario redondeado`, s: S.tot }, sm('D', 'u', 'cant'), VTT, sm('F', 'usd', 'fob'), VTT, VTT, sm('I', 'clp', 'tot'), VTT, VTT, VTT, sm('M', 'clp', 'gan')]
-  return [cerrarCosteo(P, ctx, `Este costeo no guardó los contenedores ni el detalle de los gastos en puerto: se muestran los montos registrados.${ivaCosto ? ' Hasta septiembre de 2026 el IVA de internación se sumaba como costo; desde entonces va aparte, porque es crédito fiscal.' : ''} Los precios sugeridos son netos, sin IVA.`),
+  return [cerrarCosteo(P, ctx, `Este costeo no guardó los contenedores ni el detalle de los gastos en puerto: se muestran los montos registrados.${ivaCosto ? ' Antes de septiembre de 2026 el IVA de internación se sumaba como costo; ahora va aparte, porque es crédito fiscal.' : ''} Los precios sugeridos son netos, sin IVA.`),
     hojaProductos(c, 'Costo de cada producto puesto en bodega, según quedó registrado', ['N°', 'SKU', 'Producto', 'Cantidad', 'FOB unitario USD', 'FOB total USD', 'Costo unitario USD', 'Costo unitario en bodega CLP', 'Costo total CLP', 'Recargo sobre FOB', 'Margen', 'Precio neto sugerido CLP', 'Ganancia proyectada CLP'],
       filas, totalP, [5, 22, 52, 11, 11, 14, 12, 16, 17, 11, 9, 16, 17])]
 }
