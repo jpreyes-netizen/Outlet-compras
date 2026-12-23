@@ -193,6 +193,60 @@ export function sugerirCategoria(tipo, producto) {
   return null
 }
 
+/* ─── Costo de los productos de una solicitud (margen de gerencia) ───
+   Costo del ERP y, si falta, el del módulo Rentabilidad (última recepción, inventario, receta del kit).
+   Un producto escrito a mano en Bsale trae un código propio que no está en el catálogo: se usa el costo
+   del producto con ese mismo nombre y, si no hay, el gerente indica a cuál corresponde. */
+const esAMano = sku => /^1[78]\d{14}$/.test(String(sku || ''))   // código que Bsale pone a un producto escrito a mano: la hora, en microsegundos
+const patron = t => String(t || '').normalize('NFC').replace(/\s+/g, ' ').trim().replace(/[\\%_]/g, m => '\\' + m).replace(/[^\x20-\x7e]|\*/g, '_')   // tildes y comodines: cualquier carácter
+async function costosDe(skus, sucursalId) {
+  const m = {}
+  if (!skus.length) return m
+  const { data, error } = await supabase.from('v_inv_costo_sku').select('sku,costo_unit').in('sku', skus)
+  if (error) throw error
+  ;(data || []).forEach(x => { m[x.sku] = Number(x.costo_unit || 0) })   // 0: está en el catálogo, sin costo
+  const faltan = skus.filter(k => !(m[k] > 0))
+  if (faltan.length) {
+    const { data: r } = await supabase.from('v_rent_costo_actual').select('sku,costo_unit').eq('sucursal_id', sucursalId).in('sku', faltan)
+    ;(r || []).forEach(x => { if (Number(x.costo_unit) > 0) m[x.sku] = Number(x.costo_unit) })
+  }
+  return m
+}
+async function costosDeLineas(lineas, sucursalId) {
+  const cs = await costosDe([...new Set(lineas.map(l => l.sku).filter(Boolean))], sucursalId)
+  return Promise.all(lineas.map(async l => {
+    if (cs[l.sku] > 0) return { costo: cs[l.sku] }
+    if (cs[l.sku] === 0) return { enCatalogo: true }
+    const { data } = await supabase.from('v_inv_costo_sku').select('sku,producto').ilike('producto', patron(l.producto)).limit(20)
+    const iguales = (data || []).filter(x => norm(x.producto) === norm(l.producto))
+    const ci = await costosDe(iguales.map(x => x.sku), sucursalId)
+    const unicos = [...new Set(iguales.map(x => ci[x.sku]).filter(v => v > 0))]
+    return unicos.length === 1 ? { costo: unicos[0], porNombre: true } : {}
+  }))
+}
+// Productos del catálogo parecidos a un texto: comparten palabras y, sobre todo, la medida o el código del modelo
+const conMedida = t => norm(t).replace(/(\d)\s*x\s*(?=\d)/g, '$1x')   // "50 X 100" → "50x100"
+async function parecidos(texto, sucursalId, buscando) {
+  const t = conMedida(texto), partes = t.split(/[^a-z0-9.,]+/).filter(Boolean)
+  const medidas = (t.match(/\d+(?:[.,]\d+)?(?:x\d+(?:[.,]\d+)?)+/g) || []).flatMap(m => { const v = m.split('x'); return v.slice(1).map((x, i) => `${v[i]}x${x}`) })
+  const palabras = partes.filter(w => /^[a-z]{3,}$/.test(w)), codigos = partes.filter(w => w.length > 3 && /^[a-z]+\d+[a-z]*$/.test(w)), numeros = partes.filter(w => /^\d{2,}$/.test(w))
+  const largas = palabras.filter(w => w.length > 3), claves = largas.length ? largas : palabras
+  const traer = async ws => {   // vocales y n como comodín: así calzan con o sin tilde o ñ
+    let q = supabase.from('v_inv_costo_sku').select('sku,producto')
+    ws.forEach(w => { q = q.ilike('producto', `%${w.replace(/[aeioun]/g, '_')}%`) })
+    return (await q.limit(1000)).data || []
+  }
+  const calza = (ws, n) => ws.filter(w => n.includes(w)).length
+  const puntos = x => { const n = conMedida(x.producto); return calza(palabras, n) + calza(numeros, n) + 3 * (calza(medidas, n) + calza(codigos, n)) }
+  const ordenar = xs => [...new Map(xs.map(x => [x.sku, { puntos: puntos(x), ...x }])).values()].sort((x, y) => y.puntos - x.puntos || String(x.producto).localeCompare(String(y.producto)))
+  let lista = ordenar((await Promise.all([claves.slice(0, 2), codigos.slice(0, 1)].filter(ws => ws.length).map(traer))).flat())
+  if (!(lista[0]?.puntos > 1) && claves.length > 1) lista = ordenar(await traer(claves.slice(0, 1)))
+  if (!lista.length && buscando && /^[\w-]{4,}$/.test(texto.trim())) lista = ordenar(((await supabase.from('v_inv_costo_sku').select('sku,producto').ilike('sku', `%${patron(texto)}%`).limit(20)).data || []).map(x => ({ ...x, puntos: 9 })))
+  const minimo = buscando ? 1 : Math.max(2, (lista[0]?.puntos || 0) * 0.9)
+  const top = lista.filter(x => x.puntos >= minimo).slice(0, 6), cs = await costosDe(top.map(x => x.sku), sucursalId)
+  return top.map(x => ({ ...x, costo: cs[x.sku] || 0 }))
+}
+
 /* ─── Contador para la pestaña: lo que espera una acción tuya ─── */
 export function useDescPendientes({ cu, perfil }) {
   const [n, setN] = useState(0)
@@ -268,7 +322,7 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
           ])
           const mt = {}; (tp.data || []).forEach(x => { mt[x.sku] = x.tipo_producto || '' })
           const ms = new Set((sg.data || []).map(x => x.sku))
-          ls = ls.map(l => ({ ...l, tipo: mt[l.sku] || '', descontinuado: ms.has(l.sku) }))
+          ls = ls.map(l => ({ ...l, tipo: mt[l.sku] || '', descontinuado: ms.has(l.sku), aMano: esAMano(l.sku) && !tp.error && mt[l.sku] === undefined }))
         }
         ls = ls.map(l => ({ ...l, sugerida: sugerirCategoria(l.tipo, l.producto), segunda: !!l.descontinuado || /(2DA|SEGUNDA)/i.test(`${l.tipo || ''} ${l.producto || ''}`) }))
         if (vivo) setLineas(ls)
@@ -314,6 +368,7 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
   const pctComp = motivo === 'competencia' && compPrecio > 0 && precioLista > 0 ? Math.round((1 - compPrecio / precioLista) * 10000) / 100 : null
   const haySegunda = selLs.some(l => l.segunda)
   const otraCat = cat ? selLs.filter(l => l.sugerida !== cat.categoria) : []
+  const selAMano = selLs.filter(l => l.aMano)
 
   let destino = null, bloqueo = ''
   if (pct > 0 && cat && cantidad > 0) {
@@ -442,7 +497,7 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
                       <td><input type="checkbox" checked={sel.has(l.detalle_id)} disabled={sinPrecio} onChange={() => toggle(l.detalle_id)} onClick={e => e.stopPropagation()} /></td>
                       <td style={{ maxWidth: 300 }}>
                         <div style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{l.producto}{l.variante && !/^\d+$/.test(l.variante) ? ` · ${l.variante}` : ''}</div>
-                        <div style={{ fontSize: 10.5, color: l.segunda ? '#B91C1C' : '#8b88a8' }}>{l.sku}{l.tipo ? ` · ${l.tipo}` : ''}{l.segunda ? ' · 2da selección / descontinuado: sin descuento' : ''}{sinPrecio ? ' · sin precio (promoción)' : ''}</div>
+                        <div style={{ fontSize: 10.5, color: l.segunda ? '#B91C1C' : '#8b88a8' }}>{l.aMano ? 'escrito a mano en Bsale, sin código del catálogo' : l.sku}{l.tipo ? ` · ${l.tipo}` : ''}{l.segunda ? ' · 2da selección / descontinuado: sin descuento' : ''}{sinPrecio ? ' · sin precio (promoción)' : ''}</div>
                       </td>
                       <td style={{ fontSize: 11, color: '#5a5a6e' }}>{l.sugerida || '—'}</td>
                       <td style={{ textAlign: 'right' }}>{fNum(l.cantidad)}</td>
@@ -476,6 +531,7 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
         </Campo>
       </div>
       {cat?.nota && <Aviso tono="info">{cat.nota}</Aviso>}
+      {selAMano.length > 0 && <Aviso tono="warn">{selAMano.length === 1 ? 'Está escrito a mano en la cotización, sin código del catálogo' : 'Están escritos a mano en la cotización, sin código del catálogo'}: {selAMano.slice(0, 2).map(l => String(l.producto || '').trim()).join(', ')}{selAMano.length > 2 ? '…' : ''}. Elige el producto del catálogo en Bsale: así gerencia puede revisar el costo y responder antes.</Aviso>}
       {otraCat.length > 0 && <Aviso tono="warn">{otraCat.length === 1 ? 'Un producto marcado no parece' : `${otraCat.length} productos marcados no parecen`} de {cat.categoria} ({otraCat.slice(0, 2).map(l => l.producto).join(', ')}{otraCat.length > 2 ? '…' : ''}). El tramo se calcula con la cantidad de una sola categoría: quien aprueba verá esta advertencia.</Aviso>}
       {cat && cantSug !== null && cantEditada && cantidad > 0 && Math.abs(cantidad - cantSug) > 0.01 && <Aviso tono="warn">Cambiaste la cantidad: la cotización trae {fNum(cantSug)} {cat.unidad} y pides con {fNum(cantidad)}. Quien aprueba verá las dos.</Aviso>}
       {cat && cantidad > 0 && (
@@ -561,6 +617,50 @@ export function SheetPedirDescuento({ cot, cu, perfil, onClose, onCreada, onIrDe
   )
 }
 
+/* Qué productos no traen costo y por qué; los escritos a mano se pueden indicar aquí mismo */
+function NotasCosto({ lineas, sucursalId, onElegir }) {
+  const nom = l => <b style={{ color: '#3a3a3c' }}>{String(l.producto || l.sku || 'Producto').trim()}</b>
+  const conCosto = lineas.filter(l => l.costo > 0), aMano = lineas.filter(l => !(l.costo > 0) && !l.enCatalogo), sinDato = lineas.filter(l => !(l.costo > 0) && l.enCatalogo)
+  const nota = { fontSize: 11.5, color: '#5a5a6e', marginTop: 6, lineHeight: 1.45 }
+  if (!lineas.length) return <div style={nota}>El precio se ingresó a mano, sin los productos de la cotización: no hay costo para calcular el margen.</div>
+  return <>
+    {conCosto.length > 0 && conCosto.length < lineas.length && <div style={{ ...nota, color: '#B25E09', fontWeight: 700 }}>El margen es solo de los productos con costo ({conCosto.length} de {lineas.length}).</div>}
+    {lineas.filter(l => l.porNombre).map(l => <div key={l.i} style={nota}>{nom(l)} {esAMano(l.sku) ? 'se escribió a mano en la cotización' : 'no está en el catálogo con ese código'}: se usó el costo del producto con el mismo nombre.</div>)}
+    {lineas.filter(l => l.usado).map(l => (
+      <div key={l.i} style={nota}>{nom(l)}: margen con el costo de {l.usado} ({fmt(l.costo)} neto). <button onClick={() => onElegir(l.i, undefined)} style={{ border: 0, background: 'none', padding: 0, minHeight: 0, lineHeight: 'inherit', color: C1, fontWeight: 700, fontSize: 11.5, cursor: 'pointer' }}>Cambiar</button></div>
+    ))}
+    {sinDato.length > 0 && <div style={nota}>Sin costo registrado en el ERP: {sinDato.map((l, k) => <Fragment key={l.i}>{k > 0 && ', '}{nom(l)}</Fragment>)}.</div>}
+    {aMano.map(l => <ElegirCosto key={l.i} linea={l} nombre={nom(l)} sucursalId={sucursalId} onElegir={x => onElegir(l.i, x)} />)}
+  </>
+}
+function ElegirCosto({ linea, nombre, sucursalId, onElegir }) {
+  const [ops, setOps] = useState(null)
+  const [txt, setTxt] = useState('')
+  useEffect(() => {
+    let vivo = true
+    const t = setTimeout(() => {
+      (txt.trim().length > 2 ? parecidos(txt, sucursalId, true) : parecidos(linea.producto, sucursalId)).then(r => { if (vivo) setOps(r) }, () => { if (vivo) setOps([]) })
+    }, txt ? 350 : 0)
+    return () => { vivo = false; clearTimeout(t) }
+  }, [txt, linea.producto, sucursalId])
+  return (
+    <div style={{ border: '1px solid #FFD9A8', background: '#FFFCF7', borderRadius: 10, padding: '8px 10px', marginTop: 8 }}>
+      <div style={{ fontSize: 12, color: '#7a4a10', lineHeight: 1.45 }}>{nombre} {esAMano(linea.sku) ? 'se escribió a mano en la cotización, sin elegirlo del catálogo: por eso no trae costo.' : 'no está en el catálogo del ERP: por eso no trae costo.'} <b>Elige a cuál corresponde para ver el margen:</b></div>
+      <div style={{ display: 'grid', gap: 4, margin: '6px 0' }}>
+        {ops === null ? <span style={{ fontSize: 12, color: '#8b88a8' }}>Buscando parecidos…</span>
+          : ops.length === 0 ? <span style={{ fontSize: 12, color: '#8b88a8' }}>{txt.trim().length > 2 ? 'Ningún producto calza con esa búsqueda.' : 'No encontré uno parecido: búscalo por nombre o código.'}</span>
+            : ops.map(o => (
+              <button key={o.sku} disabled={!(o.costo > 0)} onClick={() => onElegir({ costo: o.costo, usado: o.producto })}
+                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, minHeight: 34, textAlign: 'left', border: '1px solid #eceaf6', background: '#fff', borderRadius: 8, padding: '6px 9px', fontSize: 12, cursor: o.costo > 0 ? 'pointer' : 'default', opacity: o.costo > 0 ? 1 : 0.55 }}>
+                <span style={{ fontWeight: 600 }}>{o.producto}</span><span style={{ color: '#5a5a6e', whiteSpace: 'nowrap' }}>{o.costo > 0 ? `costo ${fmt(o.costo)} neto` : 'sin costo'}</span>
+              </button>
+            ))}
+      </div>
+      <input className="com-inp" value={txt} onChange={e => setTxt(e.target.value)} placeholder="Buscar otro producto por nombre o código" />
+    </div>
+  )
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
    DETALLE DE UNA SOLICITUD · aprobar / rechazar / derivar / cerrar
    ═══════════════════════════════════════════════════════════════════════════ */
@@ -576,7 +676,8 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
   const maxAprob = Math.min(Number(s.pct_pedido), cap)
   const puedeCerrar = (s.estado === 'aprobada' || s.estado === 'vencida') && (mia || esGer || esJefeSuc)
   const [ev, setEv] = useState([])
-  const [costos, setCostos] = useState(null)
+  const [costos, setCostos] = useState(null)      // un elemento por producto, en el orden de s.lineas
+  const [elegidos, setElegidos] = useState({})    // costo que el gerente indicó para un producto escrito a mano
   const [accion, setAccion] = useState(null)
   const [pctAp, setPctAp] = useState(maxAprob > 0 ? String(maxAprob) : '')
   const [coment, setComent] = useState('')
@@ -591,17 +692,19 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
     supabase.from('com_desc_eventos').select('*').eq('solicitud_id', s.id).order('created_at')
       .then(({ data }) => setEv(data || []), () => {})
   }, [s.id, s.updated_at])
-  // Margen (solo gerente comercial): costo ERP de las líneas contra el precio de lista neto
+  // Margen (solo gerente comercial): costo de los productos contra su precio de lista neto.
+  // Un producto sin costo queda fuera de los dos lados: si se sumara solo su venta, el margen saldría inflado.
   useEffect(() => {
-    if (!esGer) return
-    const skus = [...new Set((s.lineas || []).map(l => l.sku).filter(Boolean))]
-    if (!skus.length) { setCostos({}); return }
-    supabase.from('v_inv_costo_sku').select('sku,costo_unit').in('sku', skus)
-      .then(({ data }) => { const m = {}; (data || []).forEach(x => { m[x.sku] = Number(x.costo_unit || 0) }); setCostos(m) }, () => setCostos({}))
+    if (!esGer) return undefined
+    let vivo = true
+    costosDeLineas(s.lineas || [], s.sucursal_id).then(r => { if (vivo) setCostos(r) }, () => { if (vivo) setCostos('error') })
+    return () => { vivo = false }
+    // eslint-disable-next-line
   }, [s.id, esGer])
-  const costoTot = (s.lineas || []).reduce((a, l) => a + (costos?.[l.sku] || 0) * Number(l.cantidad || 0), 0)
-  const lineasSinCosto = (s.lineas || []).filter(l => !(costos?.[l.sku] > 0)).length
-  const netoLista = Number(s.precio_lista || 0) / 1.19
+  const lineasM = (s.lineas || []).map((l, i) => ({ ...l, i, ...(costos?.[i] || {}), ...(elegidos[i] || {}) }))
+  const conCosto = lineasM.filter(l => l.costo > 0), sinCosto = lineasM.filter(l => !(l.costo > 0))
+  const costoTot = conCosto.reduce((a, l) => a + l.costo * Number(l.cantidad || 0), 0)
+  const netoLista = conCosto.reduce((a, l) => a + Number(l.total_lista || 0), 0) / 1.19
   const margen = d => (netoLista > 0 && costoTot > 0) ? (1 - costoTot / (netoLista * (1 - Number(d || 0) / 100))) * 100 : null
   const colMargen = m => m === null ? '#8b88a8' : m < 0 ? '#B91C1C' : m < 15 ? '#B25E09' : '#1D7A3E'
 
@@ -715,14 +818,17 @@ function SheetSolicitud({ sol, cu, perfil, perfilD, prm, nombreSuc, onClose, onC
         <div style={{ border: '1px solid #dfe4fb', background: '#f7f8ff', borderRadius: 12, padding: '8px 12px', margin: '12px 0' }}>
           <div style={{ fontSize: 12, fontWeight: 800, color: '#16213E', marginBottom: 4 }}>Margen bruto de esta solicitud (solo gerencia)</div>
           {costos === null ? <div style={{ fontSize: 12, color: '#8b88a8' }}>Calculando…</div>
-            : costoTot > 0 ? (
+            : costos === 'error' ? <div style={{ fontSize: 12, color: '#B91C1C' }}>No se pudo leer el costo: cierra y vuelve a abrir la solicitud.</div> : <>
+            {costoTot > 0 && (
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))', gap: 8 }}>
                 <Kpi l="A precio de lista" v={fPct(margen(0))} c={colMargen(margen(0))} />
                 <Kpi l={`Con ${fPct(s.pct_pedido)} pedido`} v={fPct(margen(s.pct_pedido))} c={colMargen(margen(s.pct_pedido))} />
                 {s.pct_aprobado !== null && s.pct_aprobado !== undefined && <Kpi l={`Con ${fPct(s.pct_aprobado)} aprobado`} v={fPct(margen(s.pct_aprobado))} c={colMargen(margen(s.pct_aprobado))} />}
-                <Kpi l="Costo ERP de las líneas" v={fmt(costoTot)} c="#3a3a3c" sub={lineasSinCosto ? `${lineasSinCosto} línea(s) sin costo` : 'neto, sin IVA'} />
+                <Kpi l="Costo ERP" v={fmt(costoTot)} c="#3a3a3c" sub={sinCosto.length ? `de ${conCosto.length} de ${lineasM.length} productos` : 'neto, sin IVA'} />
               </div>
-            ) : <div style={{ fontSize: 12, color: '#8b88a8' }}>Sin costo registrado en el ERP para estos productos.</div>}
+            )}
+            <NotasCosto lineas={lineasM} sucursalId={s.sucursal_id} onElegir={(i, x) => setElegidos(e => ({ ...e, [i]: x }))} />
+          </>}
         </div>
       )}
 
