@@ -324,11 +324,11 @@ export default function InvFotoPasos({ inv, setInv, cu, sucs = [], detalles = []
           {hayFoto ? (
             <div style={{ fontSize: 13, color: C.ink, lineHeight: 1.6, marginBottom: 8 }}>
               <strong>{fHora(inv.fecha_corte_stock)}</strong> · {inv.foto_bsale_por}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6, margin: '6px 0' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, margin: '6px 0' }}>
                 {[['SKU con stock', fN(r.skuConStock)], ['Unidades', fN(r.unidades)], ['Valor', fP(r.valor)]].map(([l, v]) => (
-                  <div key={l} style={{ background: C.suave, borderRadius: 8, padding: '6px 8px', minWidth: 0 }}>
+                  <div key={l} style={{ background: C.suave, borderRadius: 8, padding: '6px 8px', flex: '1 1 auto' }}>
                     <div style={{ fontSize: 10, fontWeight: 700, color: C.slate }}>{l}</div>
-                    <div style={{ fontSize: 14, fontWeight: 800, color: C.ink, overflowWrap: 'anywhere' }}>{lineas ? v : '…'}</div>
+                    <div style={{ fontSize: 14, fontWeight: 800, color: C.ink, whiteSpace: 'nowrap' }}>{lineas ? v : '…'}</div>
                   </div>
                 ))}
               </div>
