@@ -43,4 +43,13 @@ function armar(n, ok, cero, fecha) {
   const usa = sinCero(fecha) && cero !== null
   return { n, ok, cero, todo, limpio, oficial: usa ? limpio : todo, base: usa ? n - cero : n, cuadran: usa ? ok - cero : ok }
 }
+/**
+ * Exactitud valorizada: 100 − diferencias en costo (sin compensar faltantes con
+ * sobrantes) ÷ valor del inventario contado. Es la meta de 95 % comunicada a las bodegas.
+ */
+export function exactitudValor(lineas = [], costoDe = d => d?.costo_unitario) {
+  let valor = 0, dif = 0
+  for (const d of lineas || []) { if (!contada(d)) continue; const c = n0(costoDe(d)); valor += n0(d.stock_sistema) * c; dif += Math.abs(n0(d.stock_fisico) - n0(d.stock_sistema)) * c }
+  return valor > 0 ? Math.max(0, 100 - dif / valor * 100) : null
+}
 export const colorEri = (v, meta = ERI_META, minimo = ERI_MINIMO) => (v === null || v === undefined ? '#6E6E73' : v >= meta ? '#1E7A44' : v >= minimo ? '#B25E09' : '#B42318')

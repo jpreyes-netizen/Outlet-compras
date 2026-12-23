@@ -29,8 +29,10 @@ import {
 import { armarPlanillaPdf, nombrePlanillaPdf } from './invPlanillaPdf.js'
 import { guardarToma, leerLineas, errorToma } from './invDatos.js'
 import SelectorPersonas from './InvPersonas.jsx'
+import { conEmbalaje, claveSku, desglose } from './invEmbalaje.js'
+import { useEmbalaje } from './InvEmbalaje.jsx'
 import { libroAjuste } from './invExportar.js'
-import { C, S, Boton, fN, fP, fHora, norm, num, descargarExcel, useAngosto, cargarPdf } from './invUi.jsx'
+import { C, S, Boton, plur, fN, fP, fHora, norm, num, descargarExcel, useAngosto, cargarPdf } from './invUi.jsx'
 
 const ESTADO_PL = {
   PENDIENTE:     { l: 'Pendiente',     c: C.gris },
@@ -41,9 +43,9 @@ const ESTADO_PL = {
 const nombreForma = f => (f === FORMA_FINAL ? 'Cantidad final' : 'Planilla A y B')
 
 /** Genera y descarga el PDF de las planillas entregadas ([{cat, lineas}] ya numeradas). */
-export async function descargarPlanillas(inv, planillas, { sucNombre, modo = 'conteo', completo = false } = {}) {
+export async function descargarPlanillas(inv, planillas, { sucNombre, modo = 'conteo', completo = false, embalaje = null } = {}) {
   const lib = await cargarPdf()
-  const { doc, hojas } = armarPlanillaPdf(lib, inv, planillas, { sucNombre, modo, logo: LOGO_B64, fechaInventario: inv.fecha_planificada })
+  const { doc, hojas } = armarPlanillaPdf(lib, inv, conEmbalaje(planillas, embalaje), { sucNombre, modo, logo: LOGO_B64, fechaInventario: inv.fecha_planificada })
   doc.save(nombrePlanillaPdf(inv, planillas, { modo, completo }))
   return hojas.length
 }
@@ -69,6 +71,9 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
   const [enc, setEnc] = useState(null)           // formulario de producto encontrado
   const [exc, setExc] = useState(null)           // formulario de excepción: {cat, lineas, causa, detalle, titulo}
   const [verDif, setVerDif] = useState(false)    // diferencias de la planilla terminada (jefe de bodega o director)
+  const [activa, setActiva] = useState(null)     // línea que se está digitando: se resalta (D6)
+  const chico = useAngosto()
+  const { mapa: embalaje } = useEmbalaje()
   const refs = useRef({})
   const foco = useRef(null)
 
@@ -81,7 +86,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
   const terminada = !!pl?.meta?.[claveMeta]
   const titulo = esFinal ? 'CANTIDAD FINAL' : `PLANILLA ${colReal}`
 
-  useEffect(() => { setConto(pl?.meta?.[claveConto] || ''); setBorr({}); setEstadoFila({}); setEnc(null); setVerDif(false) }, [catSel, claveConto])
+  useEffect(() => { setConto(pl?.meta?.[claveConto] || ''); setBorr({}); setEstadoFila({}); setEnc(null); setVerDif(false); setActiva(null) }, [catSel, claveConto])
   useEffect(() => {
     if (foco.current && refs.current[foco.current]) { refs.current[foco.current].focus(); refs.current[foco.current].select?.(); foco.current = null }
   })
@@ -136,7 +141,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
   const aplicarSugeridas = async () => {
     const libres = planillas.filter(p => !tieneDatos(p)).map(p => [p.cat, formaSugerida(p)])
     const t = await aplicarToma(tt => { libres.forEach(([cat, f]) => { tt.planillas[cat] = { ...(tt.planillas[cat] || {}), forma: f } }) })
-    if (t) setMsg(`✅ Forma sugerida aplicada a ${libres.length} planilla(s) sin digitar: A y B donde hay productos clase A, cantidad final en el resto.`)
+    if (t) setMsg(`✅ Forma sugerida aplicada a ${plur(libres.length, 'planilla', 'planillas')} sin digitar: A y B donde hay productos clase A, cantidad final en el resto.`)
   }
   // Quién contó: se elige de la lista de trabajadores. Queda en la planilla y en las líneas
   // ya digitadas: con eso se sabe si quien cierra también contó (C6).
@@ -171,10 +176,10 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
       const cambios = { stock_fisico: 0, reconteo_completado: true, reconteo_cantidad: 0, reconteo_by: cu.nombre, reconteo_at: ts, requiere_reconteo: false, fecha_ultimo_conteo: ts }
       const rs = await enLotes(lineas, d => supabase.from('log_inv_detalles').update(cambios).eq('id', d.id))
       const fallidas = rs.filter(r => r?.error).length
-      if (fallidas) throw new Error(`${fallidas} línea(s) no se pudieron confirmar. Reintenta.`)
+      if (fallidas) throw new Error(`${plur(fallidas, 'línea no se pudo', 'líneas no se pudieron')} confirmar. Reintenta.`)
       const ids = new Set(lineas.map(d => d.id))
       setDetalles(prev => prev.map(x => (ids.has(x.id) ? { ...x, ...cambios } : x)))
-      setMsg(`✅ ${lineas.length} línea(s) confirmada(s) en 0 por ${cu.nombre}: quedan como faltantes.`)
+      setMsg(`✅ ${plur(lineas.length, 'línea confirmada', 'líneas confirmadas')} en 0 por ${cu.nombre}: ${lineas.length === 1 ? 'queda como faltante' : 'quedan como faltantes'}.`)
     } catch (e) { setMsg('❌ ' + e.message) }
     finally { setOcupado(false) }
   }
@@ -182,7 +187,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
     setConfirma(null)
     const ts = new Date().toISOString()
     const t = await aplicarToma(tt => { tt.planillas[p.cat] = { ...(tt.planillas[p.cat] || {}), unico: { por: cu.nombre, at: ts, lineas: p.unicos.length } } })
-    if (t) setMsg(`✅ ${p.cat}: ${p.unicos.length} línea(s) con un solo conteo aceptadas por ${cu.nombre}.`)
+    if (t) setMsg(`✅ ${p.cat}: ${plur(p.unicos.length, 'línea aceptada', 'líneas aceptadas')} con un solo conteo por ${cu.nombre}.`)
   }
   // Excepción: producto o categoría que no se alcanzó a inventariar. No queda en
   // 0 ni se ajusta: se informa aparte y la valida el Director antes de cerrar.
@@ -196,7 +201,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
       ids.forEach(id => { tt.excepciones[id] = { causa: exc.causa, detalle: (exc.detalle || '').trim(), por: cu.nombre, at: ts } })
       delete tt.excepcionesVal   // excepciones nuevas: el Director valida de nuevo
     })
-    if (t) { setMsg(`✅ ${ids.length} producto(s) de ${exc.cat} quedan como "No inventariado — excepción" (${exc.causa}), informado por ${cu.nombre}. No se ajustan ni entran en el ERI.`); setExc(null) }
+    if (t) { setMsg(`✅ ${plur(ids.length, 'producto', 'productos')} de ${exc.cat} sin inventariar (${exc.causa}), informado por ${cu.nombre}. No se ajusta ni entra en la exactitud.`); setExc(null) }
   }
   const quitarExcepcion = async lineas => {
     const ids = lineas.map(d => d.id)
@@ -213,7 +218,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
       if (rs.some(r => r?.error)) throw new Error('Algunas líneas no se pudieron marcar. Reintenta.')
       const ids = new Set(ls.map(d => d.id))
       setDetalles(prev => prev.map(x => (ids.has(x.id) ? { ...x, ...cambios } : x)))
-      setMsg(`✅ ${p.cat}: ${ls.length} línea(s) en reconteo. Se ingresan en la pestaña Reconteo; el documento sigue En Conteo.`)
+      setMsg(`✅ ${p.cat}: ${plur(ls.length, 'línea', 'líneas')} en reconteo. Se ingresa en la etapa Reconteo; el documento sigue en Conteo.`)
     } catch (e) { setMsg('❌ ' + e.message) }
     finally { setOcupado(false) }
   }
@@ -221,7 +226,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
     const ls = p.resueltas.filter(x => (x.r.requiere_reconteo || x.r.bloquea) && !x.d.reconteo_completado).map(x => x.d)
     if (!ls.length) { setMsg(`${p.cat}: no tiene líneas para recontar.`); return }
     setOcupado(true)
-    try { await descargarPlanillas(inv, [{ cat: p.cat, lineas: ls }], { sucNombre: inv.sucursal_nombre || inv.sucursal_codigo, modo: 'reconteo' }); setMsg(`✅ Hoja de reconteo de ${p.cat}: ${ls.length} línea(s).`) }
+    try { await descargarPlanillas(inv, [{ cat: p.cat, lineas: ls }], { sucNombre: inv.sucursal_nombre || inv.sucursal_codigo, modo: 'reconteo' }); setMsg(`✅ Hoja de reconteo de ${p.cat}: ${plur(ls.length, 'línea', 'líneas')}.`) }
     catch (e) { setMsg('❌ ' + e.message) }
     finally { setOcupado(false) }
   }
@@ -302,7 +307,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
           <div style={{ flex: 1, minWidth: 160, height: 8, background: '#E5E7EB', borderRadius: 4, overflow: 'hidden' }}>
             <div style={{ height: '100%', width: `${pct}%`, background: pct === 100 ? C.verde : C.azul }} />
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: C.slate }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: C.slate, flexWrap: 'wrap' }}>
             Registro por defecto:
             {[FORMA_AB, FORMA_FINAL].map(f => (
               <Boton key={f} chico lleno={toma.forma === f} color={C.navy} dis={ocupado} onClick={() => cambiarFormaDocumento(f)}>{nombreForma(f)}</Boton>
@@ -318,9 +323,9 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <div style={{ fontSize: 12.5, fontWeight: 700, color: C.ambar, flex: 1 }}>
                 Para pasar a conciliación falta resolver:
-                {avance.sinContar > 0 && ` ${avance.sinContar} línea(s) sin contar con stock en la foto`}
+                {avance.sinContar > 0 && ` ${plur(avance.sinContar, 'línea', 'líneas')} sin contar con stock en la foto`}
                 {avance.sinContar > 0 && avance.unicos > 0 && ' ·'}
-                {avance.unicos > 0 && ` ${avance.unicos} línea(s) con un solo conteo en planillas A y B`}
+                {avance.unicos > 0 && ` ${plur(avance.unicos, 'línea', 'líneas')} con un solo conteo en planillas A y B`}
               </div>
               <Boton chico lleno={false} color={C.ambar} onClick={() => setVerFrenos(v => !v)}>{verFrenos ? 'Ocultar' : 'Ver y resolver'}</Boton>
             </div>
@@ -329,7 +334,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
                 <div style={{ fontSize: 12, fontWeight: 800, color: C.ink, marginBottom: 4 }}>{p.cat}</div>
                 {p.unicos.length > 0 && (
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6, fontSize: 12, color: C.ink }}>
-                    <span>{p.unicos.length} línea(s) con un solo conteo (falta la planilla {p.conA >= p.conB ? 'B' : 'A'}).</span>
+                    <span>{plur(p.unicos.length, 'línea', 'líneas')} con un solo conteo (falta la planilla {p.conA >= p.conB ? 'B' : 'A'}).</span>
                     <Boton chico lleno={false} onClick={() => irALinea(p.cat, p.unicos[0].id, p.conA >= p.conB ? 'B' : 'A')}>Digitar la que falta</Boton>
                     <Boton chico color={C.ambar} lleno={confirma === 'u:' + p.cat} dis={ocupado}
                       onClick={() => (confirma === 'u:' + p.cat ? aceptarUnico(p) : setConfirma('u:' + p.cat))}>
@@ -340,7 +345,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
                 {p.sinContar.length > 0 && (
                   <>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 4, fontSize: 12, color: C.ink }}>
-                      <span>{p.sinContar.length} línea(s) sin contar con stock en la foto:</span>
+                      <span>{plur(p.sinContar.length, 'línea', 'líneas')} sin contar con stock en la foto:</span>
                       <Boton chico color={C.rojo} lleno={confirma === 'c:' + p.cat} dis={ocupado}
                         onClick={() => (confirma === 'c:' + p.cat ? confirmarEnCero(p.sinContar) : setConfirma('c:' + p.cat))}>
                         {confirma === 'c:' + p.cat
@@ -379,7 +384,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
                   <div style={{ marginTop: 8, padding: 10, borderRadius: 8, background: C.morado + '0D', border: `1.5px solid ${C.morado}40` }}>
                     <div style={{ fontSize: 12.5, fontWeight: 800, color: C.morado, marginBottom: 6 }}>No inventariado — excepción: {exc.titulo}</div>
                     <div style={{ fontSize: 11.5, color: C.slate, marginBottom: 8, lineHeight: 1.5 }}>
-                      No queda en 0 ni se ajusta: el stock del sistema se mantiene y no entra en el ERI ni en la pérdida. Se informa aparte y el Director de Operaciones la valida antes de cerrar.
+                      No queda en 0 ni se ajusta: el stock del sistema se mantiene y no entra en la exactitud ni en la pérdida. No frena el cierre; el Director la revisa después.
                     </div>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                       <select style={{ ...S.input, minWidth: 220 }} value={exc.causa} onChange={e => setExc(x => ({ ...x, causa: e.target.value }))}>
@@ -406,13 +411,14 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
       </div>
 
       <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap' }}>
-        {/* Planillas */}
-        <div style={{ ...S.card, width: 320, flexShrink: 0, padding: 10 }}>
+        {/* Planillas. En el celular, al elegir una se oculta la lista */}
+        {chico && pl && !busca && <Boton lleno={false} color={C.navy} style={{ width: '100%', padding: 12, textAlign: 'left' }} onClick={() => setCatSel(null)}>← Cambiar de planilla o buscar un producto</Boton>}
+        <div style={{ ...S.card, width: chico ? '100%' : 320, boxSizing: 'border-box', flexShrink: 0, padding: 10, display: chico && pl && !busca ? 'none' : 'block' }}>
           <input style={{ ...S.input, width: '100%', boxSizing: 'border-box', marginBottom: 8 }} placeholder="🔍 Buscar producto en todo el documento"
             value={busca} onChange={e => setBusca(e.target.value)} />
           {resultados ? (
             <div>
-              <div style={{ fontSize: 11, color: C.slate, marginBottom: 4 }}>{resultados.length} resultado(s){resultados.length === 40 ? ' (primeros 40)' : ''}</div>
+              <div style={{ fontSize: 11, color: C.slate, marginBottom: 4 }}>{plur(resultados.length, 'resultado', 'resultados')}{resultados.length === 40 ? ' (primeros 40)' : ''}</div>
               {resultados.map(d => (
                 <div key={d.id} onClick={() => irALinea(d.cat, d.id)}
                   style={{ padding: '6px 8px', borderRadius: 8, cursor: 'pointer', marginBottom: 3, background: C.suave, fontSize: 12 }}>
@@ -455,7 +461,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
         </div>
 
         {/* Planilla en digitación */}
-        <div style={{ flex: 1, minWidth: 420 }}>
+        <div style={{ flex: 1, minWidth: chico ? '100%' : 420, maxWidth: '100%', display: chico && !pl ? 'none' : 'block' }}>
           {!pl ? (
             <div style={{ ...S.card, textAlign: 'center', padding: 40, color: C.slate }}>
               <div style={{ fontSize: 30 }}>📋</div>
@@ -480,7 +486,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
                       ))}
                     </div>
                     <div style={{ fontSize: 10.5, color: C.slate, marginTop: 3 }}>
-                      Sugerida: {nombreForma(formaSugerida(pl))}{pl.claseA > 0 ? ` (${pl.claseA} producto(s) clase A)` : ' (sin productos clase A)'}
+                      Sugerida: {nombreForma(formaSugerida(pl))}{pl.claseA > 0 ? ` (${plur(pl.claseA, 'producto', 'productos')} clase A)` : ' (sin productos clase A)'}
                     </div>
                   </div>
                   {!esFinal && (
@@ -509,11 +515,12 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
                 </div>
 
                 <div style={{ border: `1px solid ${C.line}`, borderRadius: 10, overflow: 'hidden' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                  <table style={{ width: '100%', minWidth: 0, borderCollapse: 'collapse', tableLayout: chico ? 'fixed' : 'auto' }}>
                     <thead><tr>
-                      <th style={{ ...S.th, width: 44, textAlign: 'center' }}>N°</th>
+                      <th style={{ ...S.th, width: chico ? 30 : 44, padding: chico ? '7px 2px' : S.th.padding, textAlign: 'center' }}>N°</th>
+                      {!chico && <th style={{ ...S.th, width: 150 }}>SKU</th>}
                       <th style={S.th}>Producto</th>
-                      <th style={{ ...S.th, width: 150, textAlign: 'center' }}>{titulo}</th>
+                      <th style={{ ...S.th, width: chico ? 112 : 150, textAlign: 'center', whiteSpace: 'normal' }}>{titulo}</th>
                     </tr></thead>
                     <tbody>
                       {pl.lineas.map((d, i) => {
@@ -521,25 +528,28 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
                         const valor = borr[d.id] !== undefined ? borr[d.id] : (enBase ?? '')
                         const est = borr[d.id] !== undefined ? 'edit' : estadoFila[d.id] || (enBase !== null && enBase !== undefined ? 'ok' : '')
                         return (
-                          <tr key={d.id} style={{ background: i % 2 ? '#FAFAFA' : '#fff' }}>
-                            <td style={{ ...S.td, textAlign: 'center', fontWeight: 800, color: C.navy }}>{d.n}</td>
-                            <td style={S.td}>
-                              <div style={{ fontWeight: 500 }}>{d.producto}</div>
-                              <div style={{ fontSize: 10, color: C.gris }}>
-                                {d.sku}{d.agregada && <span style={{ ...S.chip(C.ambar), marginLeft: 6 }}>{d.hallazgo_inesperado ? 'Encontrado' : 'Agregado después'}</span>}
-                                {d.reconteo_completado && num(d.stock_fisico) === 0 && <span style={{ ...S.chip(C.rojo), marginLeft: 6 }}>Confirmada en 0 por {d.reconteo_by || '—'}</span>}
-                              </div>
+                          <tr key={d.id} style={{ background: activa === d.id ? '#FFF4D6' : i % 2 ? '#FAFAFA' : '#fff', boxShadow: activa === d.id ? `inset 4px 0 0 ${C.ambar}` : 'none' }}>
+                            <td style={{ ...S.td, padding: chico ? '9px 2px' : S.td.padding, textAlign: 'center', fontWeight: 800, color: C.navy }}>{d.n}</td>
+                            {!chico && <td style={{ ...S.td, fontWeight: 700, color: activa === d.id ? C.ink : C.slate, fontSize: activa === d.id ? 13.5 : 12 }}>{d.sku}</td>}
+                            <td style={{ ...S.td, overflowWrap: 'anywhere' }}>
+                              {chico && <div style={{ fontWeight: 800, fontSize: activa === d.id ? 14 : 12, color: activa === d.id ? C.ink : C.slate }}>{d.sku}</div>}
+                              <div style={{ fontWeight: activa === d.id ? 700 : 500 }}>{d.producto}</div>
+                              {(() => { const e = embalaje.get(claveSku(d.sku)), t = e && desglose(valor === '' ? null : leerCantidad(valor), e)
+                                return e ? <div style={{ fontSize: 11, color: t?.sueltas ? C.ambar : C.slate }}>{t ? t.texto : [e.caja && `Caja ${e.caja}`, e.pallet && `Pallet ${e.pallet}`].filter(Boolean).join(' · ')}</div> : null })()}
+                              {d.agregada && <span style={{ ...S.chip(C.ambar), marginRight: 6 }}>{d.hallazgo_inesperado ? 'Encontrado' : 'Agregado después'}</span>}
+                              {d.reconteo_completado && num(d.stock_fisico) === 0 && <span style={S.chip(C.rojo)}>Confirmada en 0 por {d.reconteo_by || '—'}</span>}
                             </td>
-                            <td style={{ ...S.td, textAlign: 'center' }}>
-                              <input ref={el => { if (el) refs.current[d.id] = el; else delete refs.current[d.id] }}
-                                inputMode="decimal" value={valor} disabled={terminada || !conto} placeholder="—"
+                            <td style={{ ...S.td, padding: chico ? '6px 4px' : S.td.padding, textAlign: 'center', whiteSpace: 'nowrap' }}>
+                              <input ref={el => { if (el) refs.current[d.id] = el; else delete refs.current[d.id] }} aria-label={`Cantidad de ${d.producto}, línea ${d.n}`}
+                                inputMode="decimal" enterKeyHint="next" value={valor} disabled={terminada || !conto} placeholder="—"
+                                onFocus={e => { setActiva(d.id); e.target.select?.() }}
                                 onChange={e => setBorr(p => ({ ...p, [d.id]: e.target.value.replace(/[^0-9.,]/g, '') }))}
-                                onBlur={e => { if (borr[d.id] !== undefined) guardarValor(d, e.target.value) }}
+                                onBlur={e => { setActiva(a => (a === d.id ? null : a)); if (borr[d.id] !== undefined) guardarValor(d, e.target.value) }}
                                 onKeyDown={e => alTeclear(e, i)}
-                                style={{ ...S.input, width: 84, textAlign: 'center', fontSize: 14, fontWeight: 700,
+                                style={{ ...S.input, width: 84, height: chico ? 44 : 'auto', textAlign: 'center', fontSize: chico ? 17 : 14, fontWeight: 700,
                                   borderColor: est === 'error' ? C.rojo : est === 'edit' ? C.ambar : est === 'ok' ? C.verde + '90' : C.line,
                                   background: terminada ? C.suave : '#fff' }} />
-                              <span style={{ display: 'inline-block', width: 18, fontSize: 12, color: est === 'error' ? C.rojo : C.verde }}>
+                              <span style={{ display: 'inline-block', width: 16, fontSize: 12, color: est === 'error' ? C.rojo : C.verde }}>
                                 {est === 'ok' ? '✓' : est === 'error' ? '✕' : ''}
                               </span>
                             </td>
@@ -624,7 +634,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
 
                 {pl.excepciones.length > 0 && (
                   <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 8, background: C.morado + '0D', fontSize: 12, color: C.morado, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                    <strong>{pl.excepciones.length} producto(s) no inventariado(s) por excepción</strong>
+                    <strong>{plur(pl.excepciones.length, 'producto sin inventariar', 'productos sin inventariar')} por excepción</strong>
                     <span style={{ color: C.slate }}>{[...new Set(pl.excepciones.map(d => toma.excepciones[d.id]?.causa))].join(', ')}</span>
                     <Boton chico lleno={false} color={C.gris} dis={ocupado} onClick={() => quitarExcepcion(pl.excepciones)}>Quitar excepción</Boton>
                   </div>
@@ -646,7 +656,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
                     <div style={{ marginTop: 12, borderTop: `1px solid ${C.line}`, paddingTop: 10 }}>
                       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                         <div style={{ fontSize: 12.5, fontWeight: 800, color: C.navy, flex: 1 }}>
-                          Categoría terminada: {conDif.length} línea(s) con diferencia contra la foto · {aRec.length} por recontar
+                          Categoría terminada: {plur(conDif.length, 'línea', 'líneas')} con diferencia contra la foto · {aRec.length} por recontar
                         </div>
                         <Boton chico lleno={verDif} color={C.navy} onClick={() => setVerDif(v => !v)}>{verDif ? 'Ocultar diferencias' : 'Ver diferencias contra la foto'}</Boton>
                         <Boton chico lleno={false} color={C.ambar} dis={ocupado || !aRec.length} onClick={() => imprimirReconteo(pl)}>🖨️ Hoja de reconteo ({aRec.length})</Boton>
@@ -698,6 +708,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
 // ═════════════════════════════════════════════════════════════════════
 export function InvImprimirPlanillas({ inv, cu, sucs = [], detalles = [], onClose, onToma }) {
   const [lineas, setLineas] = useState(detalles.length ? detalles : null)
+  const { mapa: embalaje } = useEmbalaje()
   const [modo, setModo] = useState('completo')     // completo | categorias | agregadas
   const [sel, setSel] = useState(() => new Set())
   const [msg, setMsg] = useState('')
@@ -723,11 +734,11 @@ export function InvImprimirPlanillas({ inv, cu, sucs = [], detalles = [], onClos
     if (!elegidas.length) { setMsg('⚠️ Elige al menos una categoría.'); return }
     setOcupado(true); setMsg('Generando PDF...')
     try {
-      const hojas = await descargarPlanillas(inv, elegidas, { sucNombre, completo: modo === 'completo' })
+      const hojas = await descargarPlanillas(inv, elegidas, { sucNombre, completo: modo === 'completo', embalaje })
       if ((modo === 'completo' || (modo === 'categorias' && elegidas.length === planillas.length)) && onToma) {
         try { onToma(await guardarToma(inv.id, t => { t.impresa = { por: cu.nombre, at: new Date().toISOString(), lineas: (lineas || []).length } })) } catch { /* la impresión no depende de este registro */ }
       }
-      setMsg(`✅ PDF generado: ${elegidas.length} categoría(s), ${hojas} hoja(s). Cada categoría empieza en hoja nueva.`)
+      setMsg(`✅ PDF generado: ${elegidas.length} ${elegidas.length === 1 ? 'categoría' : 'categorías'}, ${hojas} ${hojas === 1 ? 'hoja' : 'hojas'}.`)
     } catch (e) { setMsg('❌ ' + e.message) }
     finally { setOcupado(false) }
   }
@@ -746,7 +757,7 @@ export function InvImprimirPlanillas({ inv, cu, sucs = [], detalles = [], onClos
             <>
               {[['completo', `Inventario completo — ${planillas.length} categorías, ${fN(lineas.length)} líneas`],
                 ['categorias', 'Por categoría — una o varias'],
-                ...(nDespues ? [['agregadas', `Solo las ${nDespues} línea(s) agregadas después de la impresión del ${fHora(toma.impresa.at)}`]] : [])].map(([k, l]) => (
+                ...(nDespues ? [['agregadas', `Solo ${nDespues === 1 ? 'la línea agregada' : `las ${nDespues} líneas agregadas`} después de la impresión del ${fHora(toma.impresa.at)}`]] : [])].map(([k, l]) => (
                 <label key={k} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '8px 10px', borderRadius: 8, cursor: 'pointer', marginBottom: 6,
                   border: `1.5px solid ${modo === k ? C.azul : C.line}`, background: modo === k ? C.azul + '0D' : '#fff', fontSize: 13, fontWeight: 600 }}>
                   <input type="radio" checked={modo === k} onChange={() => setModo(k)} /> {l}
@@ -757,7 +768,7 @@ export function InvImprimirPlanillas({ inv, cu, sucs = [], detalles = [], onClos
                   <div style={{ display: 'flex', gap: 8, marginBottom: 6 }}>
                     <Boton chico lleno={false} onClick={() => setSel(new Set(planillas.map(p => p.cat)))}>Todas</Boton>
                     <Boton chico lleno={false} color={C.gris} onClick={() => setSel(new Set())}>Ninguna</Boton>
-                    <span style={{ fontSize: 12, color: C.slate, alignSelf: 'center' }}>{sel.size} elegida(s)</span>
+                    <span style={{ fontSize: 12, color: C.slate, alignSelf: 'center' }}>{plur(sel.size, 'elegida', 'elegidas')}</span>
                   </div>
                   <div style={{ maxHeight: 260, overflowY: 'auto', columns: 2, columnGap: 12 }}>
                     {planillas.map(p => (
@@ -770,8 +781,8 @@ export function InvImprimirPlanillas({ inv, cu, sucs = [], detalles = [], onClos
                 </div>
               )}
               <div style={{ fontSize: 11.5, color: C.slate, marginTop: 10, lineHeight: 1.5 }}>
-                Cada categoría empieza en hoja nueva y ninguna hoja mezcla dos. Las líneas van por nombre de producto con las medidas en orden,
-                con el mismo número que la pantalla de digitación. Al final de cada categoría hay 5 líneas "+" para productos encontrados.
+                Cada categoría empieza en hoja nueva. Las líneas llevan el mismo orden y número que la pantalla de digitación,
+                con casillas para cada pallet o caja, el total y el reconteo. Al final hay 5 líneas "+" para productos encontrados.
                 Para planillas A y B, imprime dos copias.
               </div>
             </>
@@ -809,7 +820,7 @@ export function InvResumenCategorias({ inv, detalles = [], cu, sucs = [], puedeO
     const ls = lineasReconteo(p?.lineas || [], toma)
     if (!ls.length) { setMsg(`${cat}: no tiene líneas para recontar.`); return }
     setOcupado(true)
-    try { await descargarPlanillas(inv, [{ cat, lineas: ls }], { sucNombre, modo: 'reconteo' }); setMsg(`✅ Hoja de reconteo de ${cat}: ${ls.length} línea(s).`) }
+    try { await descargarPlanillas(inv, [{ cat, lineas: ls }], { sucNombre, modo: 'reconteo' }); setMsg(`✅ Hoja de reconteo de ${cat}: ${plur(ls.length, 'línea', 'líneas')}.`) }
     catch (e) { setMsg('❌ ' + e.message) }
     finally { setOcupado(false) }
   }
@@ -817,7 +828,7 @@ export function InvResumenCategorias({ inv, detalles = [], cu, sucs = [], puedeO
     const ps = planillas.map(p => ({ cat: p.cat, lineas: lineasReconteo(p.lineas, toma) })).filter(p => p.lineas.length)
     if (!ps.length) { setMsg('No hay líneas para recontar.'); return }
     setOcupado(true)
-    try { await descargarPlanillas(inv, ps, { sucNombre, modo: 'reconteo', completo: true }); setMsg(`✅ Hojas de reconteo: ${ps.length} categoría(s).`) }
+    try { await descargarPlanillas(inv, ps, { sucNombre, modo: 'reconteo', completo: true }); setMsg(`✅ Hojas de reconteo: ${plur(ps.length, 'categoría', 'categorías')}.`) }
     catch (e) { setMsg('❌ ' + e.message) }
     finally { setOcupado(false) }
   }
@@ -835,9 +846,9 @@ export function InvResumenCategorias({ inv, detalles = [], cu, sucs = [], puedeO
       const libro = libroAjuste({ inv, lineas: detalles, sucNombre, usuario: cu?.nombre || '' })
       await descargarExcel(libro.archivo, libro.hojas)
       const t = libro.totales
-      setMsg(`✅ Exportado: ${fN(t.sobLineas)} sobrante(s) por ${fP(t.sobMonto)} y ${fN(t.falLineas)} faltante(s) por ${fP(t.falMonto)}`
+      setMsg(`✅ Exportado: ${plur(t.sobLineas, 'sobrante', 'sobrantes')} por ${fP(t.sobMonto)} y ${plur(t.falLineas, 'faltante', 'faltantes')} por ${fP(t.falMonto)}`
         + (libro.pendientes ? ` · ${libro.pendientes} con reconteo por digitar quedaron fuera del ajuste` : '')
-        + (libro.sinCosto ? ` · ${libro.sinCosto} sobrante(s) sin costo` : ''))
+        + (libro.sinCosto ? ` · ${plur(libro.sinCosto, 'sobrante', 'sobrantes')} sin costo` : ''))
     } catch (e) { setMsg('❌ ' + e.message) }
     finally { setOcupado(false) }
   }
@@ -959,7 +970,7 @@ export function InvReconteo({ inv, detalles = [], setDetalles, sucs = [], puedeO
   }
   const imprimir = async () => {
     setOcupado(true)
-    try { await descargarPlanillas(inv, pend, { sucNombre, modo: 'reconteo', completo: pend.length > 1 }); setMsg(`✅ Hojas de reconteo: ${pend.length} categoría(s), ${nPend} línea(s).`) }
+    try { await descargarPlanillas(inv, pend, { sucNombre, modo: 'reconteo', completo: pend.length > 1 }); setMsg(`✅ Hojas de reconteo: ${plur(pend.length, 'categoría', 'categorías')}, ${plur(nPend, 'línea', 'líneas')}.`) }
     catch (e) { setMsg('❌ ' + e.message) }
     finally { setOcupado(false) }
   }
@@ -993,7 +1004,7 @@ export function InvReconteo({ inv, detalles = [], setDetalles, sucs = [], puedeO
       {nPend === 0 && <div style={{ ...S.card, textAlign: 'center', color: C.verde, fontWeight: 700 }}>{hechas.length ? '✅ Reconteos completos' : inv.estado === 'EN_CONTEO' ? 'Todavía no hay reconteos: se marcan al terminar el conteo o una categoría.' : '✅ Este inventario no tiene reconteos'}</div>}
       {pend.map(p => (
         <div key={p.cat} style={{ ...S.card, padding: 0, overflow: 'hidden' }}>
-          <div style={{ padding: '8px 14px', background: '#FAFBFC', borderBottom: `1px solid ${C.line}`, fontSize: 13, fontWeight: 800, color: C.navy }}>{p.cat} · {p.lineas.length} línea(s)</div>
+          <div style={{ padding: '8px 14px', background: '#FAFBFC', borderBottom: `1px solid ${C.line}`, fontSize: 13, fontWeight: 800, color: C.navy }}>{p.cat} · {plur(p.lineas.length, 'línea', 'líneas')}</div>
           {p.lineas.map((d, i) => (
             <label key={d.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: chico ? '10px 12px' : '8px 14px', background: i % 2 ? '#FAFAFA' : '#fff', borderBottom: `1px solid ${C.suave}`, cursor: puedeOp ? 'text' : 'default' }}>
               <span style={{ width: 30, textAlign: 'center', fontWeight: 800, color: C.navy, flexShrink: 0 }}>{d.n}</span>

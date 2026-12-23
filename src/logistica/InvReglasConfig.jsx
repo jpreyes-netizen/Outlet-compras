@@ -9,6 +9,7 @@ import { supabase } from '../supabase'
 import { CLAVE_REGLAS, REGLAS_BASE, leerReglas } from './invReglas.js'
 import { leerCantidad } from './invPlanillas.js'
 import { C, S, Boton, Aviso, fHora } from './invUi.jsx'
+import InvEmbalaje from './InvEmbalaje.jsx'
 
 /** Reglas vigentes. Mientras cargan, o si no hay guardadas, rigen las de base. */
 export function useReglasInv() {
@@ -72,13 +73,14 @@ export default function InvReglasConfig({ cu, puedeEditar = false }) {
           {['uds', 'monto'].map(c => <span key={c} style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>{c === 'monto' && '$'}<input aria-label={`Clase ${k}, ${c === 'uds' ? 'unidades' : 'monto'}`} style={{ ...S.input, width: 110, textAlign: 'right' }} inputMode="decimal" disabled={!puedeEditar} value={f.tolerancias[k][c]} onChange={e => setF(p => ({ ...p, tolerancias: { ...p.tolerancias, [k]: { ...p.tolerancias[k], [c]: e.target.value } } }))} />{c === 'uds' && 'unidades o'}</span>)}
         </div>)}
       </div>
-      <div style={{ ...S.card, padding: 16 }}>{tit('Correos que reciben los avisos', 'Autorización para cerrar, inventario por revisar y respuesta del jefe. Separados por coma; en blanco, los avisos quedan solo en el ERP.')}
+      <div style={{ ...S.card, padding: 16 }}>{tit('Correos que reciben los avisos', 'Autorización para cerrar, inventario por revisar y respuesta del jefe. Separados por coma; en blanco, esos avisos quedan solo en el ERP. Un conteo abierto a las 21:00 o sin cerrar al día siguiente se avisa además al responsable y al Director de Operaciones.')}
         <input style={{ ...S.input, width: '100%' }} disabled={!puedeEditar} value={f.correos} placeholder="nombre@empresa.cl" onChange={e => setF(p => ({ ...p, correos: e.target.value }))} />
       </div>
       {puedeEditar ? <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}><Boton dis={ocupado} onClick={() => guardar()}>Guardar reglas</Boton><Boton lleno={false} color={C.slate} dis={ocupado} onClick={() => guardar({ ...REGLAS_BASE, avisos: reglas.avisos })}>Volver a los valores iniciales</Boton></div>
         : <div style={{ fontSize: 12.5, color: C.slate }}>Solo un administrador de Logística las cambia.</div>}
       <Aviso style={{ marginTop: 10 }}>{msg}</Aviso>
-      <div style={{ fontSize: 12, color: C.slate, marginTop: 10 }}>{at ? `Último cambio: ${fHora(at)}.` : 'Rigen los valores iniciales.'}</div>
+      <div style={{ fontSize: 12, color: C.slate, margin: '10px 0 16px' }}>{at ? `Último cambio: ${fHora(at)}.` : 'Rigen los valores iniciales.'}</div>
+      <InvEmbalaje cu={cu} puedeEditar={puedeEditar} />
     </div>
   )
 }

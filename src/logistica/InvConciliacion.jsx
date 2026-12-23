@@ -23,9 +23,8 @@ import { lineasPorCostear, lineasSinCosto } from './invCostos.js'
 import { evaluarCierreConteo, permisosPersona, autorizacionVigente } from './invReglas.js'
 import { avisar } from './invAvisos.js'
 import { detectarCruces, detectarDuplicados, claveCruce } from './invCruces.js'
-import { C, S, Boton, Aviso, fN, fP, fPs, fU, fHora, norm, useAngosto } from './invUi.jsx'
+import { C, S, Boton, plur, Aviso, fN, fP, fPs, fU, fHora, norm, useAngosto } from './invUi.jsx'
 
-const plur = (n, a, b) => `${fN(n)} ${n === 1 ? a : b}`
 const difPesos = d => (diferenciaDe(d) || 0) * costoDe(d)
 
 // ═════════════════════════════════════════════════════════════════════

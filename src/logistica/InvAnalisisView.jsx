@@ -55,7 +55,9 @@ import React, { useState, useEffect, useMemo } from 'react'
 import { supabase } from '../supabase'
 import { evaluarRespaldo } from './InvAjusteRespaldo.jsx'
 import { css } from './ui_compartida.jsx'
-import { ERI_META, ERI_MINIMO, entraEnEri, esCero, sinCero } from './invEri.js'
+import { ERI_META, ERI_MINIMO, ERI_META_VALOR, entraEnEri, esCero, sinCero, colorEri, ERI_MINIMO_VALOR } from './invEri.js'
+import { tipoConteo, TIPO_INV } from './invAlcance.js'
+import InvCoberturaValor from './InvCoberturaValor.jsx'
 
 // ── Tokens institucionales ──────────────────────────────────────────────────
 export const IV = {
@@ -399,7 +401,7 @@ export default function InvAnalisisView({cu, sucs = [], soloSuc = null, embedded
       try {
         let q = supabase.from('log_inv_cabeceras')
           .select('id,sucursal_codigo,sucursal_nombre,tipo_inventario,fecha_planificada,fecha_ejecucion_real,' +
-                  'categoria_asignada,categorias_asignadas,supervisor_nombre')
+                  'categoria_asignada,categorias_asignadas,supervisor_nombre,alcance:toma->alcance')
           .eq('estado', 'CERRADO').eq('es_prueba', false).order('fecha_planificada')
         if (scope) q = q.in('sucursal_codigo', scope)
         const { data, error } = await q
@@ -520,9 +522,9 @@ export default function InvAnalisisView({cu, sucs = [], soloSuc = null, embedded
 
   // Todo el cómputo del período en un solo lugar
   const D = useMemo(() => {
-    const base = c => anioDe(fechaEf(c)) === anio && (suc === 'todas' || c.sucursal_codigo === suc) &&
-                      (tipo === 'todos' || c.tipo_inventario === tipo)
-    const cabsA = (cabs || []).filter(base)
+    // Un cíclico parcial se mide aparte (F13): no entra en el total de cíclicos y generales
+    const enAnio = (cabs || []).filter(c => anioDe(fechaEf(c)) === anio && (suc === 'todas' || c.sucursal_codigo === suc))
+    const cabsA = enAnio.filter(c => { const t = tipoConteo(c); return tipo === 'todos' ? t !== 'PARCIAL' : tipo === t })
     const cabsP = cabsA.filter(c => enPeriodo(fechaEf(c), periodo))
     const pPrev = periodoAnterior(periodo)
     const cabsPrev = pPrev ? cabsA.filter(c => enPeriodo(fechaEf(c), pPrev)) : []
@@ -541,6 +543,11 @@ export default function InvAnalisisView({cu, sucs = [], soloSuc = null, embedded
       ultimo:(cabs || []).filter(c => c.sucursal_codigo === k).map(fechaEf).sort().pop()}))
     const porCat = Object.entries(agrupar(detsP, d => d.tipo_producto || 'Sin categoría'))
       .map(([k, ds]) => ({k, ...calcular(ds, abc, cabIdx, precioDe)}))
+    // Exactitud por tipo de inventario, sin importar el filtro de tipo
+    const delPeriodo = Object.fromEntries(enAnio.filter(c => enPeriodo(fechaEf(c), periodo)).map(c => [c.id, tipoConteo(c)]))
+    const detsTodos = detsAnio.filter(d => delPeriodo[d.inventario_id])
+    const porTipo = Object.entries(agrupar(detsTodos, d => delPeriodo[d.inventario_id])).map(([k, ds]) => ({k, ...calcular(ds, abc, cabIdx, precioDe),
+      invs:Object.values(delPeriodo).filter(t => t === k).length}))
     const cruces = detectarCruces(detsP)
     const crPorInv = agrupar(cruces.grupos, g => g.inv)
     const porInv = cabsP.map(c => {
@@ -619,7 +626,7 @@ export default function InvAnalisisView({cu, sucs = [], soloSuc = null, embedded
     const libro = construirLibro(detsP, cabsP, rebPrevP, arrastres)
     const arrastresN = detsP.filter(d => arrastres.has(d)).length
     return {cabsA, cabsP, detsA, detsP, abc, M, Mprev, pPrev, porSucPrev, ventaSuc, cruces, rebPrev:rebPrevP, evento, libro, arrastresN, porSuc, porCat, porInv, topSku, top10Share,
-            reincidentes, porMes, buckets}
+            reincidentes, porMes, buckets, porTipo, detsTodos}
     // eslint-disable-next-line
   }, [sig, cabIdx])
 
@@ -647,7 +654,7 @@ export default function InvAnalisisView({cu, sucs = [], soloSuc = null, embedded
 
   const sinFiltrosPropios = !(tab === 'profundizar' && ['comparar','bono'].includes(sub)) && !(tab === 'inventarios' && ficha)
   const contexto = `${suc === 'todas' ? (scope ? 'Mi alcance' : 'Todas las bodegas') : nombreSuc(suc)} · ${anio} · ` +
-    `${labelPeriodo(periodo)} · ${tipo === 'todos' ? 'Cíclicos y generales' : tipo === 'CICLICO' ? 'Cíclicos' : 'Generales'}`
+    `${labelPeriodo(periodo)} · ${{todos:'Cíclicos completos y generales', COMPLETO:'Cíclicos completos', GENERAL:'Generales', PARCIAL:'Cíclicos parciales'}[tipo]}`
   ctx.contexto = contexto
 
   return (
@@ -685,7 +692,7 @@ export default function InvAnalisisView({cu, sucs = [], soloSuc = null, embedded
             </optgroup>
           </select>
           <Seg valor={tipo} onChange={setTipo} opciones={[
-            {k:'todos', l:'TODOS'}, {k:'CICLICO', l:'CÍCLICOS'}, {k:'GENERAL', l:'GENERALES'}]}/>
+            {k:'todos', l:'TODOS'}, {k:'COMPLETO', l:'CÍCLICOS'}, {k:'GENERAL', l:'GENERALES'}, {k:'PARCIAL', l:'PARCIALES'}]}/>
           <div style={{marginLeft:'auto', fontSize:11, color:IV.slate, textAlign:'right'}}>
             {cargando ? 'Cargando detalle…' : <>
               <strong style={{color:IV.ink}}>{fmtN(D.cabsP.length)}</strong> inventarios ·{' '}
@@ -696,7 +703,7 @@ export default function InvAnalisisView({cu, sucs = [], soloSuc = null, embedded
       )}
       {sinFiltrosPropios && (
         <div style={{fontSize:11, color:IV.slate, marginBottom:12}}>
-          {contexto} · <span style={{color:IV.verde, fontWeight:700}}>excluye inventarios de prueba</span>
+          {contexto} · <span style={{color:IV.verde, fontWeight:700}}>excluye inventarios de prueba{tipo === 'todos' ? ' y cíclicos parciales' : ''}</span>
         </div>
       )}
 
@@ -824,8 +831,9 @@ export function TabExactitud({D, nombreSuc, setSuc, abrirFicha, puedeVerCostos})
   const tot = D.buckets.reduce((s, b) => s + b.n, 0) || 1
   const filas = vista === 'categoria' ? D.porCat.map(c => ({...c, label:c.k}))
     : vista === 'bodega' ? D.porSuc.map(s => ({...s, label:nombreSuc(s.k)}))
+    : vista === 'tipo' ? D.porTipo.map(t => ({...t, label:TIPO_INV[t.k], sub:`${fmtN(t.invs)} ${t.invs === 1 ? 'inventario' : 'inventarios'} en el período`}))
     : D.porInv.map(x => ({...x, k:x.cab.id,
-        label:x.cab.id, sub:`${nombreSuc(x.cab.sucursal_codigo)} · ${fechaEf(x.cab)} · ${x.cab.tipo_inventario === 'GENERAL' ? 'General' : 'Cíclico'}`}))
+        label:x.cab.id, sub:`${nombreSuc(x.cab.sucursal_codigo)} · ${fechaEf(x.cab)} · ${TIPO_INV[tipoConteo(x.cab)]}`}))
   if (vista !== 'inventario') filas.sort((a, b) => (a.eri ?? 999) - (b.eri ?? 999))
   return (<>
     <Strip>
@@ -885,18 +893,18 @@ export function TabExactitud({D, nombreSuc, setSuc, abrirFicha, puedeVerCostos})
     <Seccion titulo="Exactitud por" sub=" ">
       <div style={{marginBottom:10}}>
         <Seg valor={vista} onChange={setVista} opciones={[
-          {k:'categoria', l:'CATEGORÍA'}, {k:'bodega', l:'BODEGA'}, {k:'inventario', l:'INVENTARIO'}]}/>
+          {k:'categoria', l:'CATEGORÍA'}, {k:'bodega', l:'BODEGA'}, {k:'tipo', l:'TIPO'}, {k:'inventario', l:'INVENTARIO'}]}/>
       </div>
       <Caja>
         <table style={{width:'100%', borderCollapse:'collapse', minWidth:760}}>
           <thead><tr>
-            <th style={th()}>{vista === 'categoria' ? 'Categoría' : vista === 'bodega' ? 'Bodega' : 'Inventario'}</th>
-            <th style={th(true)}>Contadas</th><th style={th(true)}>ERI estricto</th><th style={th(true)}>ERI tolerancia</th>
+            <th style={th()}>{{categoria:'Categoría', bodega:'Bodega', tipo:'Tipo de inventario', inventario:'Inventario'}[vista]}</th>
+            <th style={th(true)}>Contadas</th><th style={th(true)}>ERI estricto</th><th style={th(true)} title={`100 % menos las diferencias en costo sobre el valor contado. Meta: ${ERI_META_VALOR} %`}>ERI valorizado</th><th style={th(true)}>ERI tolerancia</th>
             <th style={th(true)}>Faltantes</th><th style={th(true)}>Sobrantes</th><th style={th(true)}>Var. abs. uds</th>
           </tr></thead>
           <tbody>{filas.map(f => (
             <tr key={f.k} onClick={vista === 'bodega' ? () => setSuc(f.k) : vista === 'inventario' && abrirFicha ? () => abrirFicha(f.k) : undefined}
-              style={{cursor:vista === 'categoria' ? 'default' : 'pointer'}}>
+              style={{cursor:vista === 'categoria' || vista === 'tipo' ? 'default' : 'pointer'}}>
               <td style={td(false, {fontWeight:700})}>
                 {f.label}
                 {f.sub && <div style={{fontSize:10.5, color:IV.slate, fontWeight:400, marginTop:1}}>{f.sub}</div>}
@@ -908,6 +916,7 @@ export function TabExactitud({D, nombreSuc, setSuc, abrirFicha, puedeVerCostos})
                   <strong style={{color:semERI(f.eri), minWidth:44, textAlign:'right'}}>{fmtP(f.eri)}</strong>
                 </span>
               </td>
+              <td style={td(true, {color:colorEri(f.exactVal, ERI_META_VALOR, ERI_MINIMO_VALOR), fontWeight:700})}>{fmtP(f.exactVal)}</td>
               <td style={td(true, {color:semERI(f.eriTol), fontWeight:600})}>{fmtP(f.eriTol)}</td>
               <td style={td(true, {color:f.faltN ? IV.rojo : IV.slate})}>{fmtN(f.faltN)}</td>
               <td style={td(true, {color:f.sobrN ? IV.ambar : IV.slate})}>{fmtN(f.sobrN)}</td>
@@ -1502,7 +1511,7 @@ export function TabResultado({D, nombreSuc, anio, periodo, suc, scope, ventaSuc,
 // ═══════════════════════════════════════════════════════════════════════════
 // COBERTURA
 // ═══════════════════════════════════════════════════════════════════════════
-export function TabCobertura({D, riesgo, nombreSuc, puedeVerCostos}) {
+export function TabCobertura({D, riesgo, nombreSuc, puedeVerCostos, suc, scope, anio, periodo, cabIdx}) {
   const [orden, setOrden] = useState('dias')
   const filas = [...riesgo].sort((a, b) => orden === 'dias'
     ? (b.dias_sin_inventario ?? 99999) - (a.dias_sin_inventario ?? 99999)
@@ -1521,6 +1530,7 @@ export function TabCobertura({D, riesgo, nombreSuc, puedeVerCostos}) {
       <Kpi l="Nunca contadas" v={fmtN(nunca)} c={nunca ? IV.rojo : IV.slate}/>
       <Kpi l="Cubiertas en el período" v={fmtN(catsPer.size)} s="bodega × categoría"/>
     </Strip>
+    <InvCoberturaValor detalles={D.detsTodos} cabIdx={cabIdx} bodegas={suc !== 'todas' ? [suc] : scope} nombreSuc={nombreSuc} verMontos={puedeVerCostos} periodo={`${labelPeriodo(periodo)} de ${anio}`}/>
     <Guia>
       Mide <strong>qué parte del inventario tiene respaldo reciente</strong>. Un ERI alto sobre pocas categorías no dice nada de las que no se contaron. La antigüedad se calcula sobre todo el historial, no solo el período filtrado.
       <div style={{marginTop:6}}>El <strong>índice de riesgo</strong> (0 a 100) combina desorden observado en el cierre de bodega, días sin contar y exactitud histórica de la categoría. Úsalo para decidir el próximo cíclico.</div>
@@ -1658,7 +1668,7 @@ export function TabComparar({cabs, nombreSuc, sucsDisp, puedeVerCostos, suc}) {
       .finally(() => vivo && setCarg(false))
     return () => { vivo = false }
   }, [idA, idB])
-  const lbl = c => `${fechaEf(c)} · ${c.tipo_inventario === 'GENERAL' ? 'General' : (c.categoria_asignada || 'Cíclico')} · ${c.id}`
+  const lbl = c => `${fechaEf(c)} · ${c.tipo_inventario === 'GENERAL' ? 'General' : (c.categoria_asignada || TIPO_INV[tipoConteo(c)])} · ${c.id}`
   const mA = Object.fromEntries(dA.filter(d => d.stock_fisico !== null).map(d => [claveSku(d), d]))
   const mB = Object.fromEntries(dB.filter(d => d.stock_fisico !== null).map(d => [claveSku(d), d]))
   const comunes = Object.keys(mA).filter(k => mB[k])
@@ -1789,7 +1799,7 @@ export function TabBono({cabs, detsAnio, anio, suc, periodo, sucsDisp, nombreSuc
   const [pdf, setPdf] = useState(false)
   const mFin = Number(q) * 3
   const fin = `${anio}-${pad2(mFin)}-${pad2(finDeMes(anio, mFin))}`
-  const cics = cabs.filter(c => c.sucursal_codigo === sucB && c.tipo_inventario === 'CICLICO' &&
+  const cics = cabs.filter(c => c.sucursal_codigo === sucB && tipoConteo(c) === 'COMPLETO' &&
     anioDe(fechaEf(c)) === anio && qDe(fechaEf(c)) === Number(q))
   const ids = new Set(cics.map(c => c.id))
   const trimDets = detsAnio.filter(d => ids.has(d.inventario_id))
@@ -2127,7 +2137,7 @@ function BloqueCruces({cr, nombreInv, puedeVerCostos, max = 3}) {
 // ═══════════════════════════════════════════════════════════════════════════
 const COLS_CAB_FICHA = 'id,sucursal_codigo,sucursal_nombre,tipo_inventario,estado,fecha_planificada,fecha_ejecucion_real,' +
   'categoria_asignada,categorias_asignadas,supervisor_nombre,contador_a_nombre,contador_b_nombre,' +
-  'ajuste_folio_bsale,ajuste_fecha,ajuste_sin_movimiento,es_prueba,notas,ajuste_doc_url,consumo_doc_url,consumo_fecha,respaldo_legado'
+  'ajuste_folio_bsale,ajuste_fecha,ajuste_sin_movimiento,es_prueba,notas,ajuste_doc_url,consumo_doc_url,consumo_fecha,respaldo_legado,alcance:toma->alcance'
 
 export function InvFicha({invId, cu, sucs = [], soloSuc = null, onBack}) {
   const rol = cu?.rol || ''
@@ -2314,7 +2324,7 @@ export function InvFicha({invId, cu, sucs = [], soloSuc = null, onBack}) {
   async function copiar() {
     const L = []
     L.push(`INVENTARIO ${inv.id}`)
-    L.push(`${nomSuc} · ${fechaEf(inv)} · ${inv.tipo_inventario === 'GENERAL' ? 'General' : 'Cíclico'} · ${cats}`)
+    L.push(`${nomSuc} · ${fechaEf(inv)} · ${TIPO_INV[tipoConteo(inv)]} · ${cats}`)
     if (nota) L.push(`Calificación ${nota.nota} (${Math.round(nota.score)}/100) — ${LEYENDA_NOTA[nota.nota]}`)
     L.push('', titular)
     if (bajada) L.push(bajada)
@@ -2338,7 +2348,7 @@ export function InvFicha({invId, cu, sucs = [], soloSuc = null, onBack}) {
     <div style={{display:'flex', alignItems:'flex-start', gap:14, marginBottom:14, flexWrap:'wrap'}}>
       <div style={{flex:1, minWidth:280}}>
         <div style={{fontSize:10.5, fontWeight:700, letterSpacing:1.1, color:IV.slate, textTransform:'uppercase'}}>
-          Ficha del conteo · {inv.tipo_inventario === 'GENERAL' ? 'Inventario general' : 'Inventario cíclico'}
+          Ficha del conteo · {inv.tipo_inventario === 'GENERAL' ? 'Inventario general' : TIPO_INV[tipoConteo(inv)]}
         </div>
         <div style={{fontSize:20, fontWeight:800, color:IV.ink, letterSpacing:-0.3, marginTop:2}}>{nomSuc} · {fechaEf(inv)}</div>
         <div style={{fontSize:11.5, color:IV.slate, marginTop:3}}>
@@ -3714,7 +3724,7 @@ export async function generarInformePDF({D, cabIdx, nombreSuc, puedeVerCostos, c
   tabla(['Fecha', 'Bodega', 'Tipo', 'Líneas', 'Exactitud', 'Nota', 'Balance uds', ...(puedeVerCostos ? ['Balance $', 'Acumulado $'] : ['Acumulado uds'])],
     (D.libro?.filas || []).map(f => {
       const ex = f.tot.eriN ? f.tot.eriOk / f.tot.eriN * 100 : null
-      return [fechaEf(f.cab), nombreSuc(f.cab.sucursal_codigo), f.cab.tipo_inventario === 'GENERAL' ? 'General' : 'Cíclico',
+      return [fechaEf(f.cab), nombreSuc(f.cab.sucursal_codigo), TIPO_INV[tipoConteo(f.cab)],
         fmtN(f.tot.lineas), fmtP(ex, 0), notaDe[f.cab.id] || '', `${balFila(f.tot, 'uds') > 0 ? '+' : ''}${fmtN(balFila(f.tot, 'uds'))}`,
         ...(puedeVerCostos ? [fmtCLP(balFila(f.tot, 'valor')), fmtCLP(balAjustado(f.acum, 'valor'))] : [`${fmtN(balAjustado(f.acum, 'uds'))}`])]
     }),

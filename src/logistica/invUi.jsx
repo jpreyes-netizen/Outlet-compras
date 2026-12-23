@@ -13,6 +13,8 @@ export const C = {
 }
 export const fN = n => new Intl.NumberFormat('es-CL').format(Math.round(Number(n) || 0))
 export const fP = n => '$' + fN(n)
+/** "1 línea" / "3 líneas" */
+export const plur = (n, uno, varios) => `${fN(n)} ${Number(n) === 1 ? uno : varios}`
 /** Monto con signo: +$1.200 / −$1.200 / $0. */
 export const fPs = n => { const v = Math.round(Number(n) || 0); return v > 0 ? '+' + fP(v) : v < 0 ? '−' + fP(-v) : '$0' }
 export const fU = n => { const v = Math.round((Number(n) || 0) * 100) / 100; return v > 0 ? '+' + v.toLocaleString('es-CL') : v < 0 ? '−' + (-v).toLocaleString('es-CL') : '0' }

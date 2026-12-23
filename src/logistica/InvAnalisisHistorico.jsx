@@ -20,6 +20,7 @@ import React, { useState, useEffect } from 'react'
 import { supabase } from '../supabase'
 import { css, Bt } from './ui_compartida.jsx'
 import { entraEnEri, ERI_META, ERI_MINIMO } from './invEri.js'
+import { esParcial } from './invAlcance.js'
 
 const MES_L = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic']
 const fmtCLP = (n) => n == null || isNaN(Number(n)) ? '—'
@@ -67,7 +68,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
       // Cabeceras: sin inventarios de prueba
       const { data: c, error: e1 } = await supabase.from('log_inv_cabeceras')
         .select('id,sucursal_codigo,sucursal_nombre,tipo_inventario,estado,fecha_planificada,' +
-                'fecha_corte_stock,fecha_ejecucion_real,created_at,categoria_asignada,es_prueba,es_historico,foto_bsale_skus')
+                'fecha_corte_stock,fecha_ejecucion_real,created_at,categoria_asignada,es_prueba,es_historico,foto_bsale_skus,alcance:toma->alcance')
         .or('es_prueba.is.null,es_prueba.eq.false')
         .neq('estado', 'ANULADO')   // los anulados no cuentan en el análisis
         .limit(5000)
@@ -109,6 +110,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
   const cabsFil = cabs.filter(c => {
     if (sucSel !== 'todas' && c.sucursal_codigo !== sucSel) return false
     if (soloCerrados && String(c.estado || '').toUpperCase() !== 'CERRADO') return false
+    if (esParcial(c)) return false   // los parciales se miden aparte: Análisis › Exactitud › Tipo
     return true
   })
   const cabById = {}; cabsFil.forEach(c => { cabById[c.id] = c })

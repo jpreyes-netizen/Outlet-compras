@@ -16,9 +16,8 @@ import { evaluarCierre, fueRecontada, sumarHabiles, fechaConteo, OBJETIVO_DIAS_H
 import { cargarNoHabiles } from './InvCierre.jsx'
 import { diferenciaDe, costoDe } from './invPlanillas.js'
 import { fechaCL, hoyCL } from './invFecha.js'
-import { C, S, Boton, Aviso, fN, fPs, fU, fHora, descargarExcel, cargarPdf } from './invUi.jsx'
+import { C, S, Boton, plur, Aviso, fN, fPs, fU, fHora, descargarExcel, cargarPdf } from './invUi.jsx'
 
-const plur = (n, a, b) => `${fN(n)} ${n === 1 ? a : b}`
 
 /** Reúne los datos del informe con los documentos subidos y lo registrado en BSALE. */
 async function reunir({ inv, detalles, sucNombre }) {

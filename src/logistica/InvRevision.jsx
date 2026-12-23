@@ -16,9 +16,8 @@ import { avisar } from './invAvisos.js'
 import { leerToma, conDiferencia, diferenciaDe, costoDe, resumenExcepciones } from './invPlanillas.js'
 import { REVISION, revisionDe, estadoRevision, revisionAbierta, registrarEvento, permisosPersona } from './invReglas.js'
 import { entradaHistorial, hoyCL, fechaCL } from './invFecha.js'
-import { C, S, Boton, Aviso, fN, fPs, fU, fHora, norm } from './invUi.jsx'
+import { C, S, Boton, plur, Aviso, fN, fPs, fU, fHora, norm } from './invUi.jsx'
 
-const plur = (n, a, b) => `${fN(n)} ${n === 1 ? a : b}`
 export const TEXTO_DECISION = { CONFORME: 'Revisión: conforme', PEDIR_RESPALDO: 'Revisión: pide respaldo', RESPUESTA: 'Respuesta a la revisión', AUDITORIA: 'Revisión: pide auditoría' }
 
 /** Etiqueta del estado de la revisión, para la lista y la cabecera. */

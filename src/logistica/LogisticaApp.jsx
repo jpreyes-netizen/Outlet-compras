@@ -132,9 +132,17 @@ import InvRevisionPanel, { InvRevisionesPendientes, ChipRevision, TEXTO_DECISION
 import InvInformeJefe, { DescargarInforme } from './InvInforme.jsx'
 import InvReglasConfig, { useReglasInv } from './InvReglasConfig.jsx'
 import { cerrarInventario } from './invCerrar.js'
-import { crearInventario } from './invCrear.js'
+import InvNuevo from './InvNuevo.jsx'
+import InvSeguimiento from './InvSeguimiento.jsx'
+import InvCalendario from './InvCalendario.jsx'
+import InvRebajas from './InvRebajas.jsx'
+import { InvReabrir, InvCambios } from './InvTrazabilidad.jsx'
+import { PESTANAS, pestanaDe, contarPestanas, atencion as atencionInv, diaConteo } from './invLista.js'
+import { armarChecklistPdf } from './invPlanillaPdf.js'
+import { cargarPdf } from './invUi.jsx'
+import { esParcial, textoAlcance, tipoConteo, TIPO_INV } from './invAlcance.js'
 import { informeEnviado } from './invInforme.js'
-import { eriResumen, fechaInventario, entraEnEri, colorEri, ERI_META, ERI_MINIMO, ERI_META_VALOR, ERI_MINIMO_VALOR } from './invEri.js'
+import { eriResumen, fechaInventario, entraEnEri, exactitudValor, colorEri, ERI_META, ERI_MINIMO, ERI_META_VALOR, ERI_MINIMO_VALOR } from './invEri.js'
 import { guardarToma, completarCostos } from './invDatos.js'
 import InvFotoPasos, { fotoLista } from './InvFoto.jsx'
 import InvEtapas, { etapaDe } from './InvEtapas.jsx'
@@ -712,6 +720,7 @@ const LOG_MENU = [
     {l:'Inventario', items:[
       {l:'Inventarios en curso', hoja:'inv', sub:'operacion'},
       {l:'Planificación de conteos', hoja:'inv', sub:'planificacion'},
+      {l:'Diferencias sin explicación', hoja:'inv', sub:'seguimiento'},
       {l:'Análisis de inventario', hoja:'inv', sub:'analisis'},
     ]},
     {l:'Mermas', items:[
@@ -1368,7 +1377,7 @@ function HomeView({cu, sucs, pendientesAlert=[], sols=[], setTab, config={}, onI
       const esSucInv = (cu?.rol==='jefe_sucursal'||cu?.rol==='coordinador_suc'||
         (cu?.rol==='coordinador'&&cu?.sucursal_codigo&&cu?.sucursal_codigo!=='cd_mp')) && !!cu?.sucursal_codigo
       let qInv = supabase.from('log_inv_cabeceras')
-        .select('id,estado,es_historico,fecha_en_conteo,fecha_pre_inventario,checklist_pre_completado,created_at')
+        .select('id,estado,es_historico,fecha_en_conteo,fecha_inicio_conteo,fecha_planificada,created_at')
       if (esSucInv) {
         const cods = [cu.sucursal_codigo]
         const aux = sucs.find(x=>x.codigo_padre===cu.sucursal_codigo&&x.tipo_ubicacion==='bodega_auxiliar')
@@ -1384,14 +1393,8 @@ function HomeView({cu, sucs, pendientesAlert=[], sols=[], setTab, config={}, onI
         cnt(qMer), cnt(qTar), lista(qInv),
         lista(supabase.from('v_inv_ajuste_pendiente').select('id,estado_respaldo').limit(20000)),
       ])
-      // Regla "requiere atención" idéntica a InventarioView (atencionDe)
-      const diasDesde = ts => ts ? Math.floor((Date.now()-new Date(ts).getTime())/86400000) : null
-      const invAt = inv ? inv.filter(i=>{
-        if (i.estado==='CERRADO' || i.es_historico) return false
-        if (i.estado==='EN_CONTEO' || i.estado==='CONCILIACION') { const d=diasDesde(i.fecha_en_conteo||i.created_at); return d!==null && d>7 }
-        if (i.estado==='PRE_INVENTARIO' && !i.checklist_pre_completado) { const d=diasDesde(i.fecha_pre_inventario||i.created_at); return d!==null && d>7 }
-        return false
-      }).length : null
+      // Requieren atención: la misma regla de la lista (invLista.js)
+      const invAt = inv ? inv.filter(i=>atencionInv(i)).length : null
       const ids = inv ? new Set(inv.map(i=>i.id)) : null
       const ajSin = (inv && aj) ? aj.filter(a=>a.estado_respaldo==='SIN_RESPALDO' && ids.has(a.id)).length : null
       // Inventarios cerrados que esperan la revisión del Director
@@ -1420,7 +1423,7 @@ function HomeView({cu, sucs, pendientesAlert=[], sols=[], setTab, config={}, onI
     {area:'Recepción', h:'rec',      sb:'lista',      txt:'Recepciones abiertas (pendientes o en curso)', n:c?.rec},
     {area:'Despacho',  h:'pick',     sb:'cola',       txt:'Pedidos de venta por preparar o entregar',      n:c?.pPrep},
     {area:'Despacho',  h:'pick',     sb:'cola',       txt:'Despachos en ruta',                            n:c?.pRuta},
-    {area:'Bodega',    h:'inv',      sb:'operacion',  txt:'Inventarios detenidos hace más de 7 días',      n:c?.invAt, grave:true},
+    {area:'Bodega',    h:'inv',      sb:'operacion',  txt:'Inventarios sin cerrar o atrasados',            n:c?.invAt, grave:true},
     {area:'Bodega',    h:'inv',      sb:'operacion',  txt:'Ajustes de inventario sin respaldo',            n:c?.ajSin, grave:true},
     ...(esAdminLog(cu) ? [{area:'Bodega', h:'inv', sb:'operacion', txt:'Inventarios cerrados por revisar', n:c?.invRev, grave:true}] : []),
     {area:'Bodega',    h:'mermas',   sb:'pendientes', txt:'Mermas pendientes de respaldo',                 n:c?.mer},
@@ -28550,7 +28553,7 @@ function IvKpi({label, value, sub, c=IV.ink}) {
   )
 }
 
-const INV_MODS = ['operacion','planificacion','analisis']
+const INV_MODS = ['operacion','planificacion','seguimiento','analisis']
 function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false}) {
   const [showHelpInv, setShowHelpInv] = useState(false)
   // Si el parámetro no existe → acceso por rol (no bloquear)
@@ -28568,7 +28571,7 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
   const [selInv,     setSelInv]   = useState(null)
   const [loading,    setLoading]  = useState(false)
   const [filtroSuc,     setFiltroSuc]    = useState('todas')
-  const [filtroEst,     setFiltroEst]    = useState('todas')
+  const [pestana,       setPestana]      = useState(null)   // null: la primera con documentos
   const [filtroTipoInv, setFiltroTipoInv]= useState('todos')
   const [filtroAnioInv, setFiltroAnioInv]= useState('todos')
   const [buscaInv,      setBuscaInv]     = useState('')
@@ -28616,32 +28619,21 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
   useNavMenu(nav, s=>{ if(INV_MODS.includes(s)){ setModulo(s); setVista('lista'); setSelInv(null) } }, modulo, onSub, INV_MODS)
 
   // ── Atención (estilo exception-first): documentos estancados ──
-  const diasDesde = ts => ts ? Math.floor((Date.now() - new Date(ts).getTime())/86400000) : null
-  const atencionDe = i => {
-    if (i.estado==='CERRADO' || i.es_historico) return null
-    if (i.estado==='EN_CONTEO' || i.estado==='CONCILIACION') {
-      const d = diasDesde(i.fecha_en_conteo || i.created_at)
-      if (d!==null && d>7) return `En conteo hace ${d} días`
-    }
-    if (i.estado==='PRE_INVENTARIO' && !i.checklist_pre_completado) {
-      const d = diasDesde(i.fecha_pre_inventario || i.created_at)
-      if (d!==null && d>7) return `Checklist pendiente hace ${d} días`
-    }
-    return null
-  }
+  const atencionDe = i => atencionInv(i)?.l || null   // la misma regla de la portada y de la campana (invLista.js)
   const atencion = inventarios.filter(i=>atencionDe(i))
   // Cierre documental de los inventarios cerrados (instrucción del Director de Operaciones, 17-12-2026)
   const cierreDoc = useCierreDocumental(inventarios)
 
   // ── Filtros ──
-  // Los anulados no se listan salvo que se pidan con el filtro de estado ANULADO
-  const nAnulados = inventarios.filter(i=>i.estado==='ANULADO').length
+  // Pestañas (F12): cada documento está en una sola. Una búsqueda o "solo estos" mira en todas
+  const nPest = contarPestanas(inventarios)
+  const pest  = pestana || PESTANAS.find(t=>nPest[t.k]>0)?.k || 'curso'
+  const enTodas = soloAtencion || !!buscaInv.trim()
   const filInvs = inventarios.filter(i => {
-    if (i.estado==='ANULADO' && filtroEst!=='ANULADO') return false
+    if (!enTodas && pestanaDe(i)!==pest) return false
     if (soloAtencion && !atencionDe(i)) return false
     if (filtroSuc !== 'todas' && i.sucursal_codigo !== filtroSuc) return false
-    if (filtroEst !== 'todas' && i.estado !== filtroEst) return false
-    if (filtroTipoInv !== 'todos' && i.tipo_inventario !== filtroTipoInv) return false
+    if (filtroTipoInv !== 'todos' && tipoConteo(i) !== filtroTipoInv) return false
     if (filtroAnioInv !== 'todos' && !(i.fecha_planificada||'').startsWith(filtroAnioInv)) return false
     if (buscaInv) {
       const qq = buscaInv.toLowerCase()
@@ -28680,10 +28672,10 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
   const ajustesVis = Object.values(ajustes).filter(a=>inventarios.some(i=>i.id===a.id))  // solo inventarios en mi alcance
   const anioAct = String(new Date().getFullYear())
   const kpis = {
-    activos:  inventarios.filter(i=>i.estado!=='CERRADO'&&i.estado!=='ANULADO').length,
+    activos:  nPest.curso||0,
     enConteo: inventarios.filter(i=>i.estado==='EN_CONTEO').length,
   }
-  const cerradosAnio = inventarios.filter(i=>i.estado==='CERRADO' &&
+  const cerradosAnio = inventarios.filter(i=>i.estado==='CERRADO' && !i.es_prueba &&
     ((i.fecha_cerrado||i.fecha_planificada||'')+'').startsWith(anioAct))
   let eriProm='—', difNeta=null
   {
@@ -28691,7 +28683,8 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
     cerradosAnio.forEach(i=>{
       const r=resumen[i.id]; if(!r||!r.lineas_conciliadas) return
       const e=eriResumen(r, fechaInventario(i))
-      con=true; cont+=e.base; cuad+=e.cuadran; dif+=Number(r.dif_valor)||0
+      con=true; dif+=Number(r.dif_valor)||0
+      if (!esParcial(i)) { cont+=e.base; cuad+=e.cuadran }   // los parciales se informan aparte (F6)
     })
     if (con && cont>0) { eriProm = Math.round(cuad/cont*100)+'%'; difNeta = dif }
   }
@@ -28725,7 +28718,13 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
       onBack={()=>setVista('lista')}
       onImportado={()=>{setVista('lista'); loadInvs()}}/>
   if (vista === 'nueva')
-    return <InvNuevo cu={cu} sucs={sucs} onBack={()=>{setVista('lista'); loadInvs()}} planData={planDataRef.current}/>
+    return <InvNuevo cu={cu} sucs={sucs} onBack={()=>{setVista('lista'); loadInvs()}} planData={planDataRef.current}
+      onCreado={async id=>{
+        // El documento queda enlazado al conteo planificado del que salió
+        const ids=planDataRef.current?.planIds
+        if(ids?.length) await supabase.from('log_plan_inventarios').update({inventario_id:id,estado:'en_curso'}).in('id',ids)
+        planDataRef.current=null; setVista('lista'); loadInvs(); abrirInv(id)
+      }}/>
   if (vista === 'detalle' && selInv)
     return <InvDetalle key={selInv.id} inv={selInv} cu={cu} sucs={sucs}
       onBack={()=>{setVista('lista'); loadInvs(); setSelInv(null)}}
@@ -28735,6 +28734,7 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
   const TABS_M = [
     {k:'operacion',     l:'OPERACIÓN'},
     {k:'planificacion', l:'PLANIFICACIÓN'},
+    {k:'seguimiento',   l:'SEGUIMIENTO'},
     {k:'analisis',      l:'ANÁLISIS'},
   ]
   const COLS = [
@@ -28763,14 +28763,14 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
             Control de Inventario
           </div>
         </div>
-        <div style={{display:'flex',gap:8,alignItems:'center'}}>
+        <div style={{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap'}}>
           <button onClick={()=>setShowHelpInv(true)} style={ivBtn('ghost')}>AYUDA</button>
           {hp(cu,'inventario') && modulo==='operacion' && (<>
             <button onClick={()=>setShowBsale(v=>!v)} style={ivBtn('outline')}>
               {showBsale ? 'CERRAR CARGA' : 'CARGAR STOCK BSALE'}
             </button>
             <button onClick={()=>setVista('importar')} style={ivBtn('outline')}>IMPORTAR HISTÓRICO</button>
-            <button onClick={()=>setVista('nueva')} style={ivBtn('solid')}>+ NUEVO INVENTARIO</button>
+            <button onClick={()=>{ planDataRef.current=null; setVista('nueva') }} style={ivBtn('solid')}>+ NUEVO INVENTARIO</button>
           </>)}
         </div>
       </div>
@@ -28800,8 +28800,8 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
           <IvKpi label="En curso" value={kpis.activos}/>
           <IvKpi label="En conteo" value={kpis.enConteo} c={IV.azul}/>
           <IvKpi label="Requieren atención" value={atencion.length} c={atencion.length?IV.rojo:IV.verde}/>
-          <IvKpi label={`Cerrados ${anioAct}`} value={cerradosAnio.length} c={IV.verde}/>
-          <IvKpi label={`ERI promedio ${anioAct}`} value={eriProm} sub="líneas que cuadran, inv. cerrados"/>
+          <IvKpi label={`Cerrados ${anioAct}`} value={cerradosAnio.length} c={IV.verde} sub="con históricos, sin pruebas"/>
+          <IvKpi label={`ERI promedio ${anioAct}`} value={eriProm} sub="líneas que cuadran, sin parciales ni pruebas"/>
           <IvKpi label="Ajustes sin respaldo"
             value={ajustesVis.filter(a=>a.estado_respaldo==='SIN_RESPALDO').length}
             c={ajustesVis.some(a=>a.estado_respaldo==='SIN_RESPALDO')?IV.rojo:IV.verde}
@@ -28829,7 +28829,7 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
               {atencion.length} {atencion.length===1?'documento requiere':'documentos requieren'} atención
             </div>
             <div style={{fontSize:11.5,color:IV.slate}}>
-              en conteo o con checklist pendiente hace más de 7 días
+              {[...new Set(atencion.map(i=>atencionInv(i).k))].map(k=>({SIN_CERRAR:'contados y sin cerrar',TARDE:'en conteo después de las 21:00',NO_CONTADO:'planificados que pasaron de fecha'})[k]).join(' · ')}
             </div>
             <button onClick={()=>setSoloAtencion(v=>!v)}
               style={{...ivBtn('outline'),marginLeft:'auto',padding:'4px 10px',
@@ -28841,6 +28841,15 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
           </div>
         )}
 
+        {/* Pestañas por estado */}
+        <div role="tablist" aria-label="Inventarios por estado" style={{display:'flex',gap:6,flexWrap:'wrap',marginBottom:10}}>
+          {PESTANAS.map(t=>{ const on=!enTodas&&pest===t.k; return (
+            <button key={t.k} type="button" role="tab" aria-selected={on} onClick={()=>{ setPestana(t.k); setSoloAtencion(false); setBuscaInv('') }}
+              style={{fontFamily:'inherit',fontSize:12.5,fontWeight:700,cursor:'pointer',padding:'7px 13px',borderRadius:18,border:`1px solid ${on?IV.navy:IV.line}`,background:on?IV.navy:'#fff',color:on?'#fff':IV.ink}}>
+              {t.l} <span style={{opacity:0.75,fontWeight:600}}>{nPest[t.k]||0}</span>
+            </button>) })}
+        </div>
+
         {/* Barra de filtros */}
         <div style={{display:'flex',gap:8,alignItems:'center',marginBottom:10,flexWrap:'wrap'}}>
           <input style={ivInput(210)} placeholder="Buscar folio o categoría"
@@ -28851,32 +28860,16 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
               {sucs.map(s=><option key={s.codigo} value={s.codigo}>{s.nombre}</option>)}
             </select>
           )}
-          <select style={ivInput(150)} value={filtroEst} onChange={e=>setFiltroEst(e.target.value)}>
-            <option value="todas">Todos los estados</option>
-            {Object.entries(IV_ESTADOS).map(([k,v])=>(
-              <option key={k} value={k}>{v.l}</option>
-            ))}
-          </select>
           <select style={ivInput(130)} value={filtroTipoInv} onChange={e=>setFiltroTipoInv(e.target.value)}>
             <option value="todos">Todos los tipos</option>
-            <option value="CICLICO">Cíclico</option>
-            <option value="GENERAL">General</option>
-            <option value="SELECTIVO">Selectivo</option>
+            {Object.entries(TIPO_INV).map(([k,l])=><option key={k} value={k}>{l}</option>)}
           </select>
           <select style={ivInput(110)} value={filtroAnioInv} onChange={e=>setFiltroAnioInv(e.target.value)}>
             <option value="todos">Todos los años</option>
             {['2025','2026','2027'].map(a=><option key={a} value={a}>{a}</option>)}
           </select>
           <div style={{marginLeft:'auto',fontSize:11.5,color:IV.slate,fontVariantNumeric:'tabular-nums'}}>
-            {filSort.length} de {filtroEst==='ANULADO' ? nAnulados : inventarios.length-nAnulados} documentos
-            {nAnulados>0 && (
-              <button type="button" onClick={()=>setFiltroEst(f=>f==='ANULADO'?'todas':'ANULADO')}
-                title="Los inventarios anulados no se listan ni cuentan en indicadores"
-                style={{fontFamily:'inherit',fontSize:11.5,color:IV.slate,background:'transparent',border:'none',
-                  cursor:'pointer',textDecoration:'underline',textUnderlineOffset:2,padding:'0 0 0 8px'}}>
-                {filtroEst==='ANULADO' ? 'Ocultar anulados' : `Ver anulados (${nAnulados})`}
-              </button>
-            )}
+            {filSort.length} {filSort.length===1?'documento':'documentos'}{enTodas?' en todas las pestañas':''}
           </div>
         </div>
 
@@ -28935,7 +28928,7 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
                       {inv.es_prueba&&<IvTag c={IV.ambar}>PRUEBA</IvTag>}
                     </td>
                     <td style={tdS}>{sucs.find(s=>s.codigo===inv.sucursal_codigo)?.nombre||inv.sucursal_codigo}</td>
-                    <td style={tdS}>{INV_TIPOS[inv.tipo_inventario]?.l||inv.tipo_inventario||'—'}</td>
+                    <td style={tdS} title={textoAlcance(inv)}>{esParcial(inv)?'Cíclico parcial':INV_TIPOS[inv.tipo_inventario]?.l||inv.tipo_inventario||'—'}</td>
                     <td style={{...tdS,maxWidth:250,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}
                       title={cats}>{cats}</td>
                     <td style={tdS}>
@@ -29003,12 +28996,13 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
 
       {/* ══════════ PLANIFICACIÓN ══════════ */}
       {modulo==='planificacion' && (
-        <InvGantt cu={cu} sucs={sucs} inventarios={inventarios.filter(i=>i.estado!=='ANULADO')} embedded
-          onNuevo={(data)=>{ planDataRef.current=data||null; setVista('nueva') }}
-          onSelInv={(inv)=>{setSelInv(inv); setVista('detalle')}}/>
+        <InvCalendario cu={cu} sucs={sucs} inventarios={inventarios} puedeCrear={hp(cu,'inventario')} esAdmin={esAdminLog(cu)}
+          bodegaFija={esSucursalScope?cu.sucursal_codigo:null} onAbrir={abrirInv}
+          onNuevo={data=>{ planDataRef.current=data||null; setVista('nueva') }}/>
       )}
 
       {/* ══════════ ANÁLISIS ══════════ */}
+      {modulo==='seguimiento' && <InvSeguimiento inventarios={inventarios} cu={cu} puedeOp={hp(cu,'inventario')} onAbrir={abrirInv} onRefresh={loadInvs}/>}
       {modulo==='analisis' && <InvAnalisisView cu={cu} sucs={sucs} soloSuc={alcanceMermasFamilia(cu)} embedded onPdfTrimestral={generarPDFTrimestral}/>}
     </div>
   )
@@ -29016,708 +29010,6 @@ function InventarioView({cu, sucs, config, onRefresh, nav, onSub, embebido=false
 
 // ── Dashboard ERI + Comparacion de Periodos (F9+F10) ──────────
 
-// ============================================================
-// INV ANÁLISIS — Dashboard analítico de inventarios
-// Tabs: ERI | Valorización & Costos | ABC
-// Auditoría: Costos solo admin/analista/dir_general
-// Diseñado por Christian Reyes
-// ============================================================
-// ── Carta Gantt / Planificacion ──────────────────────────────
-function InvGantt({cu, sucs=[], inventarios=[], onBack, onNuevo, onSelInv, embedded=false}) {
-  const [vistaGantt,  setVistaGantt]  = useState('mensual')
-  const [mesActual,   setMesActual]   = useState(()=>{const h=new Date();return{y:h.getFullYear(),m:h.getMonth()}})
-  const [sucFiltro,   setSucFiltro]   = useState(()=>{
-    if((cu?.rol==='jefe_sucursal'||cu?.rol==='coordinador_suc')&&cu?.sucursal_codigo) return cu.sucursal_codigo
-    return 'todas'
-  })
-  const [planItems,    setPlanItems]  = useState([])
-  const [loadingPlan,  setLoadPlan]   = useState(false)
-  const [showProponer, setShowProp]   = useState(false)
-  const [proponiendo,  setProponiendo]= useState(false)
-  const [propSuc,      setPropSuc]    = useState('')
-  const [propTrim,     setPropTrim]   = useState(Math.ceil((new Date().getMonth()+1)/3))
-  const [propAnio,     setPropAnio]   = useState(new Date().getFullYear())
-  const [editSlot,     setEditSlot]   = useState(null)
-  const [savingPlan,   setSavingPlan] = useState(false)
-  const [msgPlan,      setMsgPlan]    = useState('')
-
-  const esDirector = cu?.rol==='admin'
-  const MESES = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre']
-  const hoyDate = new Date()
-  const fmtFecha = d => d.toISOString().slice(0,10)
-  const hoyStr   = fmtFecha(hoyDate)
-
-  // ── Cargar plan ──────────────────────────────────────────
-  const loadPlan = async () => {
-    setLoadPlan(true)
-    const {data} = await supabase.from('log_plan_inventarios')
-      .select('*').eq('anio', mesActual.y)
-      .order('mes').order('quincena').order('orden_prioridad')
-    if (data) setPlanItems(data)
-    setLoadPlan(false)
-  }
-  useEffect(()=>{ loadPlan() },[mesActual.y])
-
-  // ── Items de un posicion ─────────────────────────────────────
-  const itemsSlot = (mes, q, suc) =>
-    planItems.filter(p=>p.mes===mes+1&&p.quincena===q&&p.sucursal_codigo===suc&&p.anio===mesActual.y)
-      .sort((a,b)=>(a.orden_prioridad||99)-(b.orden_prioridad||99))
-
-  // ── Fecha sugerida quincena ──────────────────────────────
-  const fechaQ = (y,m,q) => {
-    const base = q===1?8:22
-    let d = new Date(y,m,base)
-    while(d.getDay()!==3) d.setDate(d.getDate()+1)
-    return d.toISOString().slice(0,10)
-  }
-
-  // ── Inventarios del mes filtrados ────────────────────────
-  const invsDelMes = inventarios.filter(inv=>{
-    if(!inv.fecha_planificada) return false
-    const fp = new Date(inv.fecha_planificada)
-    const ok = fp.getFullYear()===mesActual.y&&fp.getMonth()===mesActual.m
-    if(!ok) return false
-    if(sucFiltro==='todas') return true
-    return inv.sucursal_codigo===sucFiltro
-  })
-
-  // ── Colores por estado ───────────────────────────────────
-  const colorEstInv = (estado) => {
-    const m = {'PRE_INVENTARIO':{c:'#B25E09',ic:'📋'},'EN_CONTEO':{c:'#175CD3',ic:'🔢'},
-      'CONCILIACION':{c:'#6941C6',ic:'🔍'},'EN_AUDITORIA':{c:'#B42318',ic:'🔎'},'CERRADO':{c:'#1E7A44',ic:'✓'}}
-    return m[estado]||{c:'#767A83',ic:'•'}
-  }
-
-  // ── Semanas del mes para la grilla ───────────────────────
-  const semanasDelMes = () => {
-    const total = new Date(mesActual.y, mesActual.m+1, 0).getDate()
-    const sems = []
-    // Semana 1: días 1-7, Semana 2: 8-15, Semana 3: 16-21, Semana 4: 22-fin
-    const rangos = [[1,7],[8,15],[16,21],[22,total]]
-    rangos.forEach(([ini,fin],idx)=>{
-      sems.push({ini,fin,q:idx<2?1:2, label:`Sem ${idx+1} (${ini}-${fin})`})
-    })
-    return sems
-  }
-
-  // ── Inventarios por semana/sucursal ─────────────────────
-  const invsEnSemana = (sucCodigo, sIni, sFin) =>
-    invsDelMes.filter(inv=>{
-      if(inv.sucursal_codigo!==sucCodigo) return false
-      if(!inv.fecha_planificada) return false
-      const d = parseInt(inv.fecha_planificada.split('-')[2])
-      return d>=sIni && d<=sFin
-    })
-
-  // ── Eliminar item plan ───────────────────────────────────
-  const eliminarPlan = async (id) => {
-    await supabase.from('log_plan_inventarios').delete().eq('id',id)
-    await loadPlan()
-  }
-
-  // ── Guardar posicion ─────────────────────────────────────────
-  const guardarSlot = async (slot, categoria) => {
-    if(!categoria) return
-    setSavingPlan(true)
-    try {
-      const {error} = await supabase.from('log_plan_inventarios').insert({
-        sucursal_codigo: slot.suc, anio: mesActual.y, mes: slot.mes+1,
-        quincena: slot.q, trimestre: Math.ceil((slot.mes+1)/3),
-        fecha_inicio: fechaQ(mesActual.y, slot.mes, slot.q),
-        categoria, orden_prioridad: 99, estado:'planificado', creado_por: cu.nombre,
-      })
-      if(error) throw error
-      setMsgPlan('✅ Categoria asignada'); await loadPlan(); setEditSlot(null)
-    } catch(e){ setMsgPlan('❌ '+e.message) }
-    finally { setSavingPlan(false) }
-  }
-
-  // ── Algoritmo proponer plan ──────────────────────────────
-  const proponerPlan = async () => {
-    if(!propSuc){ setMsgPlan('⚠️ Selecciona sucursal'); return }
-    setProponiendo(true); setMsgPlan('Calculando...')
-    try {
-      const {data:prods} = await supabase.from('log_productos')
-        .select('tipo_producto,stock_actual,precio_costo').eq('activo',true).eq('sucursal_codigo',propSuc)
-      if(!prods||!prods.length) throw new Error('Sin productos. Carga el Excel BSALE primero.')
-      const catMap = {}
-      prods.forEach(p=>{
-        const cat=p.tipo_producto||'SIN CATEGORIA'
-        if(!catMap[cat]) catMap[cat]={valor:0}
-        catMap[cat].valor += (parseFloat(p.stock_actual)||0)*(parseFloat(p.precio_costo)||0)
-      })
-      const totalVal = Object.values(catMap).reduce((a,c)=>a+c.valor,0)
-      const cats = Object.entries(catMap)
-        .map(([cat,v])=>({cat,valor:v.valor,pct:totalVal>0?v.valor/totalVal*100:0}))
-        .filter(c=>c.valor>0).sort((a,b)=>b.valor-a.valor)
-      const mesesTrim=[0,1,2].map(i=>(propTrim-1)*3+i)
-      const yaPlaneados = new Set(planItems.filter(p=>p.sucursal_codigo===propSuc&&p.anio===propAnio&&mesesTrim.map(m=>m+1).includes(p.mes)).map(p=>p.categoria))
-      const catsSin = cats.filter(c=>!yaPlaneados.has(c.cat))
-      const posiciones = []
-      mesesTrim.forEach(m=>{posiciones.push({mes:m,q:1});posiciones.push({mes:m,q:2})})
-      const rows = []
-      let iG=0,iC=4
-      posiciones.forEach(slot=>{
-        if(iG<Math.min(4,catsSin.length)){
-          rows.push({sucursal_codigo:propSuc,anio:propAnio,mes:slot.mes+1,quincena:slot.q,trimestre:propTrim,
-            fecha_inicio:fechaQ(propAnio,slot.mes,slot.q),categoria:catsSin[iG].cat,
-            orden_prioridad:iG+1,pct_valor:parseFloat(catsSin[iG].pct.toFixed(2)),
-            valor_neto:Math.round(catsSin[iG].valor),estado:'planificado',creado_por:cu.nombre})
-          iG++
-        }
-        for(let j=0;j<2&&iC<catsSin.length;j++,iC++){
-          rows.push({sucursal_codigo:propSuc,anio:propAnio,mes:slot.mes+1,quincena:slot.q,trimestre:propTrim,
-            fecha_inicio:fechaQ(propAnio,slot.mes,slot.q),categoria:catsSin[iC].cat,
-            orden_prioridad:iC+1,pct_valor:parseFloat(catsSin[iC].pct.toFixed(2)),
-            valor_neto:Math.round(catsSin[iC].valor),estado:'planificado',creado_por:cu.nombre})
-        }
-      })
-      if(!rows.length){setMsgPlan('ℹ️ Todas las categorias ya estan planificadas');return}
-      for(let i=0;i<rows.length;i+=50){
-        const {error}=await supabase.from('log_plan_inventarios').insert(rows.slice(i,i+50))
-        if(error) throw error
-      }
-      setMsgPlan('✅ Plan propuesto — '+rows.length+' asignaciones')
-      setShowProp(false); await loadPlan()
-    } catch(e){setMsgPlan('❌ '+e.message)}
-    finally{setProponiendo(false)}
-  }
-
-  const prevMes = ()=>setMesActual(p=>p.m===0?{y:p.y-1,m:11}:{y:p.y,m:p.m-1})
-  const nextMes = ()=>setMesActual(p=>p.m===11?{y:p.y+1,m:0}:{y:p.y,m:p.m+1})
-  const sucOp = sucFiltro==='todas' ? sucs : sucs.filter(s=>s.codigo===sucFiltro)
-  const semanas = semanasDelMes()
-
-  return (
-    <div style={embedded?{padding:0}:css.body}>
-      {/* Header */}
-      <div style={{...css.rowSb,marginBottom:12}}>
-        {!embedded && <Bt v="gry" sm onClick={onBack}>← Volver</Bt>}
-        {!embedded && <div style={css.t2}>Planificación</div>}
-        <div style={{display:'flex',gap:8,marginLeft:'auto'}}>
-          {esDirector&&<Bt v="pur" sm onClick={()=>setShowProp(v=>!v)}>{showProponer?'✕ Cerrar':'Proponer plan'}</Bt>}
-          {hp(cu,'inventario')&&<Bt v="pri" sm onClick={onNuevo}>+ Nuevo</Bt>}
-        </div>
-      </div>
-
-      {/* Tabs vista */}
-      <div style={{display:'flex',gap:20,borderBottom:`1px solid ${IV.line}`,marginBottom:12}}>
-        {[{k:'mensual',l:'MENSUAL'},{k:'plan',l:'PLAN ANUAL'},{k:'anual',l:'VISTA ANUAL'}].map(t=>(
-          <div key={t.k} onClick={()=>setVistaGantt(t.k)} style={{
-            padding:'7px 2px 8px',cursor:'pointer',fontSize:11,fontWeight:700,letterSpacing:0.7,
-            color:vistaGantt===t.k?IV.ink:IV.slate,
-            borderBottom:vistaGantt===t.k?`2px solid ${IV.navy}`:'2px solid transparent',
-            marginBottom:-1,userSelect:'none',
-          }}>{t.l}</div>
-        ))}
-      </div>
-
-      {/* Filtro sucursal */}
-      <div style={{display:'flex',gap:8,marginBottom:12,alignItems:'center'}}>
-        <select style={{...css.select,width:'auto',padding:'6px 10px',fontSize:12}}
-          value={sucFiltro} onChange={e=>setSucFiltro(e.target.value)}>
-          <option value="todas">Todas las sucursales</option>
-          {sucs.map(s=><option key={s.codigo} value={s.codigo}>{s.nombre}</option>)}
-        </select>
-        <div style={{...css.rowSb,flex:1,marginLeft:'auto'}}>
-          <div style={{display:'flex',gap:6,flexWrap:'wrap'}}>
-            {[{c:'#1E7A44',l:'Cerrado'},{c:'#B25E09',l:'Pendiente'},{c:'#175CD3',l:'En Conteo'},
-              {c:'#6941C6',l:'Conciliacion'},{c:'#7F56D9',l:'Planificado'}].map(l=>(
-              <div key={l.l} style={{display:'flex',alignItems:'center',gap:4,fontSize:10}}>
-                <div style={{width:8,height:8,borderRadius:2,background:l.c}}/>
-                <span style={{color:'#6E6E73'}}>{l.l}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {/* Panel proponer plan */}
-      {showProponer&&esDirector&&(
-        <div style={{...css.card,background:'#6941C608',border:'1.5px solid #6941C630',marginBottom:12}}>
-          <div style={{fontSize:13,fontWeight:700,color:'#6941C6',marginBottom:10}}>✨ Proponer plan trimestral</div>
-          <div style={{display:'grid',gridTemplateColumns:'1fr 1fr 1fr',gap:8,marginBottom:10}}>
-            <div>
-              <label style={css.label}>Sucursal</label>
-              <select style={css.select} value={propSuc} onChange={e=>setPropSuc(e.target.value)}>
-                <option value="">Seleccionar...</option>
-                {sucs.map(s=><option key={s.codigo} value={s.codigo}>{s.nombre}</option>)}
-              </select>
-            </div>
-            <div>
-              <label style={css.label}>Trimestre</label>
-              <select style={css.select} value={propTrim} onChange={e=>setPropTrim(Number(e.target.value))}>
-                {[1,2,3,4].map(q=><option key={q} value={q}>Q{q} — {['Ene/Feb/Mar','Abr/May/Jun','Jul/Ago/Sep','Oct/Nov/Dic'][q-1]}</option>)}
-              </select>
-            </div>
-            <div>
-              <label style={css.label}>Ano</label>
-              <select style={css.select} value={propAnio} onChange={e=>setPropAnio(Number(e.target.value))}>
-                {[2025,2026,2027].map(y=><option key={y} value={y}>{y}</option>)}
-              </select>
-            </div>
-          </div>
-          <div style={{display:'flex',gap:8}}>
-            <Bt v="pur" onClick={proponerPlan} dis={proponiendo||!propSuc}>
-              {proponiendo?'Calculando...':'✨ Generar propuesta'}
-            </Bt>
-            <Bt v="gry" sm onClick={()=>setShowProp(false)}>Cancelar</Bt>
-          </div>
-          {msgPlan&&<div style={{marginTop:6,fontSize:12,fontWeight:600,
-            color:msgPlan.includes('✅')?'#1E7A44':msgPlan.includes('❌')?'#B42318':'#175CD3'}}>{msgPlan}</div>}
-        </div>
-      )}
-
-      {/* ══ VISTA MENSUAL — rediseñada ══ */}
-      {vistaGantt==='mensual'&&(
-        <>
-          {/* Navegacion mes */}
-          <div style={{...css.rowSb,marginBottom:16}}>
-            <Bt v="gry" sm onClick={prevMes}>‹ Anterior</Bt>
-            <div style={{...css.t2,fontSize:17}}>{MESES[mesActual.m]} {mesActual.y}</div>
-            <Bt v="gry" sm onClick={nextMes}>Siguiente ›</Bt>
-          </div>
-
-          {/* Para cada sucursal filtrada: tarjeta de mes */}
-          {sucOp.map(suc=>{
-            const planQ1 = itemsSlot(mesActual.m,1,suc.codigo)
-            const planQ2 = itemsSlot(mesActual.m,2,suc.codigo)
-            const invsSuc = invsDelMes.filter(i=>i.sucursal_codigo===suc.codigo)
-            const fechaQ1 = fechaQ(mesActual.y,mesActual.m,1)
-            const fechaQ2 = fechaQ(mesActual.y,mesActual.m,2)
-            const hayPlanQ1 = planQ1.length>0
-            const hayPlanQ2 = planQ2.length>0
-            const mesEsActual = mesActual.m===hoyDate.getMonth()&&mesActual.y===hoyDate.getFullYear()
-
-            return (
-              <div key={suc.codigo} style={{...css.card,marginBottom:16}}>
-                {/* Header sucursal */}
-                <div style={{...css.rowSb,marginBottom:12}}>
-                  <div style={{display:'flex',alignItems:'center',gap:8}}>
-                    <div style={{fontSize:16,fontWeight:700}}>{suc.nombre}</div>
-                    {mesEsActual&&<Bd c='#175CD3'>Este mes</Bd>}
-                  </div>
-                  {hp(cu,'inventario')&&(
-                    <Bt v="pri" sm onClick={()=>{
-                      // Pasar datos del plan al crear nuevo inventario
-                      const qActual = hoyDate.getDate()<=15?1:2
-                      const catsPlan = (qActual===1?planQ1:planQ2).map(p=>p.categoria)
-                      const fecha = qActual===1?fechaQ1:fechaQ2
-                      onNuevo({sucursal_codigo:suc.codigo, categorias:catsPlan, fecha_sugerida:fecha})
-                    }}>
-                      + Crear inventario
-                    </Bt>
-                  )}
-                </div>
-
-                {/* Quincenas del mes */}
-                <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:12}}>
-                  {[
-                    {q:1,label:'1ª quincena (días 1-15)',fecha:fechaQ1,plan:planQ1},
-                    {q:2,label:'2ª quincena (días 16-fin)',fecha:fechaQ2,plan:planQ2},
-                  ].map(({q,label,fecha,plan})=>{
-                    const invsQ = invsSuc.filter(i=>{
-                      if(!i.fecha_planificada) return false
-                      const d=parseInt(i.fecha_planificada.split('-')[2])
-                      return q===1?(d<=15):(d>15)
-                    })
-                    const qEsHoy = mesEsActual&&(q===1?hoyDate.getDate()<=15:hoyDate.getDate()>15)
-                    return (
-                      <div key={q} style={{
-                        padding:12,borderRadius:10,
-                        background: qEsHoy?'#175CD308':invsQ.length>0?'#1E7A4408':'#FAFBFC',
-                        border: qEsHoy?'2px solid #175CD340':invsQ.length>0?'1.5px solid #1E7A4440':'1px solid #E5E7EB',
-                      }}>
-                        {/* Header quincena */}
-                        <div style={{...css.rowSb,marginBottom:6}}>
-                          <div style={{fontSize:11,fontWeight:700,color:qEsHoy?'#175CD3':'#6E6E73'}}>
-                            Q{q} — {label}
-                            {qEsHoy&&<span style={{marginLeft:6,fontSize:10,background:'#175CD3',color:'#fff',
-                              borderRadius:4,padding:'1px 5px'}}>Ahora</span>}
-                          </div>
-                          <div style={{fontSize:10,color:'#767A83'}}>📅 {fecha}</div>
-                        </div>
-
-                        {/* Categorías planificadas */}
-                        {plan.length>0?(
-                          <div style={{marginBottom:8}}>
-                            <div style={{fontSize:10,color:'#6941C6',fontWeight:600,marginBottom:4}}>
-                              📋 Categorias planificadas:
-                            </div>
-                            <div style={{display:'flex',gap:4,flexWrap:'wrap'}}>
-                              {plan.map(p=>(
-                                <div key={p.id} style={{
-                                  display:'flex',alignItems:'center',gap:3,
-                                  background:'#6941C615',border:'1px solid #6941C640',
-                                  borderRadius:6,padding:'2px 6px',fontSize:11,color:'#6941C6',fontWeight:600,
-                                }}>
-                                  {p.categoria}
-                                  {p.pct_valor>0&&<span style={{fontSize:9,opacity:0.7}}>{p.pct_valor.toFixed(1)}%</span>}
-                                  {p.estado==='ejecutado'&&<span style={{color:'#1E7A44'}}>✓</span>}
-                                  {esDirector&&p.estado==='planificado'&&(
-                                    <button onClick={()=>eliminarPlan(p.id)}
-                                      style={{background:'none',border:'none',cursor:'pointer',
-                                        fontSize:10,color:'#B42318',padding:'0 1px',lineHeight:1}}>✕</button>
-                                  )}
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        ):(
-                          <div style={{fontSize:11,color:'#C9CDD4',marginBottom:8,fontStyle:'italic'}}>
-                            Sin categorias planificadas
-                            {esDirector&&(
-                              editSlot?.mes===mesActual.m&&editSlot?.q===q&&editSlot?.suc===suc.codigo?(
-                                <SlotEditor sucCodigo={suc.codigo} mes={mesActual.m} quincena={q}
-                                  planItems={planItems}
-                                  onGuardar={(cat)=>guardarSlot({mes:mesActual.m,q,suc:suc.codigo},cat)}
-                                  onCerrar={()=>setEditSlot(null)} saving={savingPlan}/>
-                              ):(
-                                <button onClick={()=>setEditSlot({mes:mesActual.m,q,suc:suc.codigo})}
-                                  style={{marginLeft:8,fontSize:10,color:'#6941C6',background:'none',
-                                    border:'1px dashed #6941C640',borderRadius:4,padding:'1px 6px',cursor:'pointer'}}>
-                                  + Asignar
-                                </button>
-                              )
-                            )}
-                          </div>
-                        )}
-
-                        {/* Inventarios de esta quincena */}
-                        {invsQ.length>0?(
-                          <div>
-                            {invsQ.map(inv=>{
-                              const ce=colorEstInv(inv.estado)
-                              return (
-                                <div key={inv.id} onClick={()=>onSelInv(inv)}
-                                  style={{display:'flex',alignItems:'center',gap:6,padding:'5px 8px',
-                                    borderRadius:7,background:'#fff',border:`1.5px solid ${ce.c}40`,
-                                    cursor:'pointer',marginBottom:4}}>
-                                  <span style={{fontSize:13}}>{ce.ic}</span>
-                                  <div style={{flex:1}}>
-                                    <div style={{fontSize:11,fontWeight:700,color:ce.c}}>{inv.id}</div>
-                                    {inv.categoria_asignada&&(
-                                      <div style={{fontSize:10,color:'#767A83'}}>{inv.categoria_asignada}</div>
-                                    )}
-                                  </div>
-                                  <Bd c={ce.c}>{INV_ESTADOS[inv.estado]?.l||inv.estado}</Bd>
-                                </div>
-                              )
-                            })}
-                          </div>
-                        ):(
-                          <div style={{textAlign:'center',padding:'8px 0'}}>
-                            {plan.length>0?(
-                              <>
-                                <div style={{fontSize:11,color:'#B25E09',fontWeight:600,marginBottom:6}}>
-                                  ⏳ Planificado pero no creado
-                                </div>
-                                {hp(cu,'inventario')&&(
-                                  <Bt v="pri" sm onClick={()=>onNuevo({
-                                    sucursal_codigo: suc.codigo,
-                                    categorias: plan.map(p=>p.categoria),
-                                    fecha_sugerida: fecha,
-                                  })}>
-                                    + Crear inventario planificado
-                                  </Bt>
-                                )}
-                              </>
-                            ):(
-                              <div style={{fontSize:10,color:'#C9CDD4'}}>Sin inventarios</div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              </div>
-            )
-          })}
-
-          {sucOp.length===0&&(
-            <div style={css.empty}>
-              <div style={{fontSize:32}}>📭</div>
-              <div style={{marginTop:8}}>Selecciona una sucursal</div>
-            </div>
-          )}
-        </>
-      )}
-
-      {/* ══ VISTA PLAN ANUAL — grilla año×quincena ══ */}
-      {vistaGantt==='plan'&&(
-        <>
-          <div style={{...css.rowSb,marginBottom:8}}>
-            <div style={css.cap}>Plan {mesActual.y} — Asignacion de categorias por quincena</div>
-            <div style={{display:'flex',gap:6}}>
-              <Bt v="gry" sm onClick={()=>setMesActual(p=>({...p,y:p.y-1}))}>← {mesActual.y-1}</Bt>
-              <Bt v="gry" sm onClick={()=>setMesActual(p=>({...p,y:p.y+1}))}>{mesActual.y+1} →</Bt>
-            </div>
-          </div>
-
-          {/* Cobertura trimestral por sucursal */}
-          {sucFiltro!=='todas'&&(
-            <div style={{display:'grid',gridTemplateColumns:'repeat(4,1fr)',gap:6,marginBottom:12}}>
-              {[1,2,3,4].map(trim=>{
-                const mesesT=[0,1,2].map(i=>(trim-1)*3+i)
-                const cats=new Set(planItems.filter(p=>p.sucursal_codigo===sucFiltro&&p.anio===mesActual.y&&mesesT.map(m=>m+1).includes(p.mes)).map(p=>p.categoria)).size
-                const total=new Set(planItems.filter(p=>p.sucursal_codigo===sucFiltro&&p.anio===mesActual.y).map(p=>p.categoria)).size||10
-                const pct=total>0?Math.round(cats/total*100):0
-                const esActual=Math.ceil((mesActual.m+1)/3)===trim
-                return (
-                  <div key={trim} style={{...css.card,padding:'8px',textAlign:'center',marginBottom:0,
-                    border:esActual?'2px solid #175CD3':'2px solid transparent'}}>
-                    <div style={{fontSize:10,fontWeight:700,color:'#767A83',marginBottom:3}}>Q{trim}</div>
-                    <div style={{fontSize:18,fontWeight:800,color:pct>=80?'#1E7A44':pct>=50?'#B25E09':'#B42318'}}>{pct}%</div>
-                    <div style={{fontSize:9,color:'#767A83'}}>{cats} cats</div>
-                    <div style={{marginTop:4,height:3,background:'#E5E7EB',borderRadius:2,overflow:'hidden'}}>
-                      <div style={{height:'100%',borderRadius:2,width:pct+'%',
-                        background:pct>=80?'#1E7A44':pct>=50?'#B25E09':'#B42318',transition:'width 0.3s'}}/>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          )}
-
-          {/* Grilla: filas=meses, columnas=Q1/Q2 por sucursal */}
-          <div style={{background:'#fff',borderRadius:14,overflow:'hidden',boxShadow:'0 1px 4px rgba(0,0,0,0.07)',marginBottom:12}}>
-            <div style={{overflowX:'auto'}}>
-              <table style={{width:'100%',borderCollapse:'collapse'}}>
-                <thead>
-                  <tr>
-                    <th style={{padding:'8px 12px',fontSize:11,fontWeight:700,color:'#6E6E73',
-                      background:'#FAFBFC',borderBottom:'2px solid #E5E7EB',minWidth:70,position:'sticky',left:0,zIndex:2}}>Mes</th>
-                    {(sucFiltro==='todas'?sucs:sucs.filter(s=>s.codigo===sucFiltro)).map(suc=>(
-                      <th key={suc.codigo} colSpan={2} style={{
-                        padding:'8px 10px',fontSize:11,fontWeight:700,color:'#1C1C1E',
-                        background:'#FAFBFC',borderBottom:'2px solid #E5E7EB',
-                        borderLeft:'2px solid #E5E7EB',textAlign:'center',minWidth:180}}>
-                        {suc.nombre}
-                      </th>
-                    ))}
-                  </tr>
-                  <tr>
-                    <th style={{padding:'4px 12px',fontSize:10,color:'#767A83',background:'#FAFBFC',
-                      borderBottom:'1px solid #E5E7EB',position:'sticky',left:0,zIndex:2}}>—</th>
-                    {(sucFiltro==='todas'?sucs:sucs.filter(s=>s.codigo===sucFiltro)).flatMap(suc=>[
-                      <th key={suc.codigo+'q1'} style={{padding:'4px 8px',fontSize:10,fontWeight:700,color:'#175CD3',
-                        background:'#175CD308',borderBottom:'1px solid #E5E7EB',borderLeft:'2px solid #E5E7EB',
-                        textAlign:'center',minWidth:90}}>Q1 · sem2</th>,
-                      <th key={suc.codigo+'q2'} style={{padding:'4px 8px',fontSize:10,fontWeight:700,color:'#6941C6',
-                        background:'#6941C608',borderBottom:'1px solid #E5E7EB',
-                        textAlign:'center',minWidth:90}}>Q2 · sem4</th>,
-                    ])}
-                  </tr>
-                </thead>
-                <tbody>
-                  {MESES.map((nomMes,mi)=>{
-                    const esHoyM=mi===hoyDate.getMonth()&&mesActual.y===hoyDate.getFullYear()
-                    return(
-                      <tr key={mi} style={{background:esHoyM?'#175CD305':mi%2===0?'#fff':'#FAFAFA'}}>
-                        <td style={{padding:'8px 12px',fontSize:12,fontWeight:esHoyM?700:500,
-                          color:esHoyM?'#175CD3':'#1C1C1E',borderBottom:'1px solid #F4F5F7',
-                          position:'sticky',left:0,background:esHoyM?'#E8F3FF':mi%2===0?'#fff':'#FAFAFA',zIndex:2,whiteSpace:'nowrap'}}>
-                          {nomMes.slice(0,3)}{esHoyM&&<span style={{marginLeft:4,fontSize:9,background:'#175CD3',color:'#fff',borderRadius:4,padding:'1px 4px'}}>Hoy</span>}
-                        </td>
-                        {(sucFiltro==='todas'?sucs:sucs.filter(s=>s.codigo===sucFiltro)).flatMap(suc=>{
-                          const fQ1=fechaQ(mesActual.y,mi,1); const fQ2=fechaQ(mesActual.y,mi,2)
-                          return [1,2].map(q=>{
-                            const its=itemsSlot(mi,q,suc.codigo)
-                            const fecha=q===1?fQ1:fQ2
-                            const pasada=fecha<hoyStr
-                            const esEdit=editSlot?.mes===mi&&editSlot?.q===q&&editSlot?.suc===suc.codigo
-                            // Ver si hay inventario ejecutado en esa quincena
-                            const invQ=inventarios.filter(i=>{
-                              if(i.sucursal_codigo!==suc.codigo) return false
-                              if(!i.fecha_planificada) return false
-                              const d=parseInt(i.fecha_planificada.split('-')[2])
-                              const mm=new Date(i.fecha_planificada).getMonth()
-                              return mm===mi&&(q===1?d<=15:d>15)
-                            })
-                            return (
-                              <td key={suc.codigo+'q'+q} style={{
-                                padding:'6px 6px',borderBottom:'1px solid #F4F5F7',
-                                borderLeft:q===1?'2px solid #E5E7EB':'1px solid #F0F0F0',
-                                verticalAlign:'top',background:esEdit?'#175CD308':'transparent',
-                              }}>
-                                <div style={{fontSize:9,color:'#767A83',marginBottom:3}}>{fecha}</div>
-                                {its.map(it=>(
-                                  <div key={it.id} style={{
-                                    display:'flex',justifyContent:'space-between',alignItems:'center',
-                                    padding:'2px 5px',marginBottom:2,borderRadius:5,
-                                    background:it.estado==='ejecutado'?'#1E7A4420':'#6941C615',
-                                    border:`1px solid ${it.estado==='ejecutado'?'#1E7A4440':'#6941C630'}`,
-                                  }}>
-                                    <div style={{fontSize:10,fontWeight:700,
-                                      color:it.estado==='ejecutado'?'#1E7A44':'#6941C6',lineHeight:1.2}}>
-                                      {it.categoria}
-                                      {it.pct_valor>0&&<span style={{fontSize:8,opacity:0.7,marginLeft:3}}>{it.pct_valor.toFixed(0)}%</span>}
-                                    </div>
-                                    {esDirector&&it.estado==='planificado'&&(
-                                      <button onClick={()=>eliminarPlan(it.id)}
-                                        style={{background:'none',border:'none',cursor:'pointer',fontSize:9,color:'#B42318',padding:'0 1px'}}>✕</button>
-                                    )}
-                                  </div>
-                                ))}
-                                {/* Inventarios ejecutados en esta quincena */}
-                                {invQ.map(inv=>{
-                                  const ce=colorEstInv(inv.estado)
-                                  return(
-                                    <div key={inv.id} onClick={()=>onSelInv(inv)}
-                                      style={{display:'flex',alignItems:'center',gap:3,padding:'2px 5px',
-                                        marginBottom:2,borderRadius:5,background:'#fff',
-                                        border:`1px solid ${ce.c}50`,cursor:'pointer'}}>
-                                      <span style={{fontSize:10}}>{ce.ic}</span>
-                                      <span style={{fontSize:9,color:ce.c,fontWeight:700,
-                                        maxWidth:60,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>
-                                        {inv.id}
-                                      </span>
-                                    </div>
-                                  )
-                                })}
-                                {/* Botón asignar categoría */}
-                                {esDirector&&!pasada&&(
-                                  esEdit?(
-                                    <SlotEditor sucCodigo={suc.codigo} mes={mi} quincena={q} planItems={planItems}
-                                      onGuardar={(cat)=>guardarSlot({mes:mi,q,suc:suc.codigo},cat)}
-                                      onCerrar={()=>setEditSlot(null)} saving={savingPlan}/>
-                                  ):(
-                                    <button onClick={()=>setEditSlot({mes:mi,q,suc:suc.codigo})}
-                                      style={{marginTop:3,width:'100%',padding:'2px 0',
-                                        background:'#175CD308',border:'1px dashed #175CD330',
-                                        borderRadius:5,cursor:'pointer',fontSize:9,color:'#175CD3',fontWeight:600}}>
-                                      + Asignar
-                                    </button>
-                                  )
-                                )}
-                              </td>
-                            )
-                          })
-                        })}
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
-          {msgPlan&&(
-            <div style={{padding:'8px 12px',borderRadius:8,fontSize:12,fontWeight:600,marginBottom:8,
-              background:msgPlan.includes('✅')?'#1E7A4415':msgPlan.includes('❌')?'#B4231815':'#175CD315',
-              color:msgPlan.includes('✅')?'#1E7A44':msgPlan.includes('❌')?'#B42318':'#175CD3'}}>
-              {msgPlan}
-            </div>
-          )}
-        </>
-      )}
-
-      {/* ══ VISTA ANUAL — semanas ══ */}
-      {vistaGantt==='anual'&&(
-        <div style={{background:'#fff',borderRadius:14,overflow:'hidden',boxShadow:'0 1px 4px rgba(0,0,0,0.07)',marginBottom:12}}>
-          <div style={{overflowX:'auto'}}>
-            <table style={{borderCollapse:'collapse',minWidth:'100%'}}>
-              <thead>
-                <tr>
-                  <th style={{padding:'8px 12px',fontSize:11,fontWeight:700,color:'#6E6E73',
-                    background:'#FAFBFC',borderBottom:'2px solid #E5E7EB',whiteSpace:'nowrap',
-                    position:'sticky',left:0,zIndex:2}}>Sucursal</th>
-                  {MESES.map((mes,mi)=>{
-                    // 4 columnas por mes (4 semanas aprox)
-                    return(
-                      <th key={mi} colSpan={4} style={{
-                        padding:'6px 4px',fontSize:10,fontWeight:700,
-                        color:mi===hoyDate.getMonth()&&mesActual.y===hoyDate.getFullYear()?'#175CD3':'#1C1C1E',
-                        background:mi===hoyDate.getMonth()&&mesActual.y===hoyDate.getFullYear()?'#175CD315':'#FAFBFC',
-                        borderBottom:'2px solid #E5E7EB',borderLeft:'1px solid #E5E7EB',
-                        textAlign:'center',whiteSpace:'nowrap'}}>
-                        {mes.slice(0,3).toUpperCase()}
-                      </th>
-                    )
-                  })}
-                </tr>
-                <tr>
-                  <th style={{padding:'3px 12px',fontSize:9,color:'#767A83',background:'#FAFBFC',
-                    borderBottom:'1px solid #E5E7EB',position:'sticky',left:0,zIndex:2}}>—</th>
-                  {MESES.flatMap((_,mi)=>
-                    [[1,7],[8,15],[16,21],[22,31]].map(([ini,fin],si)=>(
-                      <th key={mi+'-'+si} style={{
-                        padding:'2px 2px',fontSize:8,color:'#767A83',
-                        background:'#FAFBFC',borderBottom:'1px solid #E5E7EB',
-                        borderLeft:si===0?'1px solid #E5E7EB':'none',textAlign:'center',minWidth:18,
-                      }}>{ini}</th>
-                    ))
-                  )}
-                </tr>
-              </thead>
-              <tbody>
-                {sucOp.map((suc,si)=>(
-                  <tr key={suc.codigo} style={{background:si%2===0?'#fff':'#FAFAFA'}}>
-                    <td style={{padding:'7px 12px',fontSize:12,fontWeight:600,color:'#1C1C1E',
-                      borderBottom:'1px solid #F4F5F7',whiteSpace:'nowrap',
-                      position:'sticky',left:0,background:si%2===0?'#fff':'#FAFAFA',zIndex:2}}>
-                      {suc.nombre}
-                    </td>
-                    {MESES.flatMap((_,mi)=>
-                      [[1,7],[8,15],[16,21],[22,31]].map(([ini,fin],qi)=>{
-                        const invsSem = inventarios.filter(inv=>{
-                          if(inv.sucursal_codigo!==suc.codigo) return false
-                          if(!inv.fecha_planificada) return false
-                          const fp=new Date(inv.fecha_planificada)
-                          if(fp.getFullYear()!==mesActual.y||fp.getMonth()!==mi) return false
-                          const d=fp.getDate()
-                          return d>=ini&&d<=fin
-                        })
-                        const planSem = planItems.filter(p=>
-                          p.sucursal_codigo===suc.codigo&&p.anio===mesActual.y&&p.mes===mi+1&&
-                          (qi<2?p.quincena===1:p.quincena===2)
-                        )
-                        const esMesHoy = mi===hoyDate.getMonth()&&mesActual.y===hoyDate.getFullYear()
-                        const esSemHoy = esMesHoy&&hoyDate.getDate()>=ini&&hoyDate.getDate()<=fin
-                        let bgColor='transparent'
-                        let dotColor=null
-                        if(invsSem.length>0){
-                          const est=invsSem[0].estado
-                          dotColor=colorEstInv(est).c
-                          bgColor=colorEstInv(est).c+'20'
-                        } else if(planSem.length>0&&!esMesHoy) {
-                          bgColor='#6941C610'
-                          dotColor='#6941C640'
-                        }
-                        return(
-                          <td key={mi+'-'+qi}
-                            onClick={()=>invsSem.length>0&&onSelInv(invsSem[0])}
-                            style={{
-                              padding:'3px 2px',textAlign:'center',
-                              borderBottom:'1px solid #F4F5F7',
-                              borderLeft:qi===0?'1px solid #E5E7EB':'none',
-                              background:esSemHoy?'#175CD310':bgColor,
-                              cursor:invsSem.length>0?'pointer':'default',minWidth:18,
-                            }}>
-                            {dotColor&&(
-                              <div style={{width:10,height:10,borderRadius:2,
-                                background:dotColor,margin:'0 auto',opacity:invsSem.length>0?0.9:0.3}}/>
-                            )}
-                            {esSemHoy&&!dotColor&&(
-                              <div style={{width:3,height:10,borderRadius:2,background:'#175CD3',margin:'0 auto'}}/>
-                            )}
-                          </td>
-                        )
-                      })
-                    )}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          <div style={{padding:'8px 12px',borderTop:'1px solid #F4F5F7',fontSize:11,color:'#767A83'}}>
-            {inventarios.length} inventarios registrados · Violeta = plan asignado sin ejecutar
-          </div>
-        </div>
-      )}
-    </div>
-  )
-}
 
 // ── SlotEditor: selector inline de categoría en la grilla ───
 function SlotEditor({sucCodigo, mes, quincena, planItems, onGuardar, onCerrar, saving}) {
@@ -30249,257 +29541,6 @@ function BsaleStockLoader({cu, sucs, onCargado}) {
 }
 
 
-function InvNuevo({cu, sucs, onBack, planData=null}) {
-  // planData puede venir desde InvGantt: {sucursal_codigo, categorias[], fecha_sugerida}
-  const [form, setForm] = useState({
-    tipo_inventario:    'CICLICO',
-    sucursal_codigo:    planData?.sucursal_codigo||'',
-    fecha_planificada:  planData?.fecha_sugerida||hoy(),
-    categoria_asignada: planData?.categorias?.[0]||'',
-    zona_asignada:      '',
-    notas:              '',
-    es_prueba:          false,   // real por defecto (10-12-2026): un "de prueba" queda fuera de informes y no ajusta stock
-    forma_registro:     FORMA_AB, // registro por defecto de las planillas: A y B, o solo cantidad final (se cambia por planilla)
-    incluir_sin_stock:  true,    // norma 14-12-2026: las planillas incluyen los productos con stock 0
-  })
-  const [categorias,     setCategorias]     = useState([])   // disponibles
-  const [catsSeleccionadas, setCatsSeleccionadas] = useState([]) // elegidas
-  const [guardando,   setGuardando]  = useState(false)
-  const [msg,         setMsg]        = useState('')
-  const [zonasLayout, setZonasLayout]= useState([])  // zonas activas del layout
-
-  // Cargar zonas del layout al montar o cambiar sucursal
-  useEffect(()=>{
-    if(!form.sucursal_codigo) return
-    supabase.from('log_zonas')
-      .select('id,codigo,nombre,tipo_zona')
-      .eq('sucursal_codigo',form.sucursal_codigo)
-      .order('codigo')
-      .then(({data})=>setZonasLayout(data||[]))
-  },[form.sucursal_codigo])
-
-  const set = (k,v) => setForm(p=>({...p,[k]:v}))
-
-  // Preseleccionar categorías del plan si vienen de InvGantt
-  useEffect(()=>{
-    if(planData?.categorias?.length>0&&planData?.sucursal_codigo){
-      setCatsSeleccionadas(planData.categorias)
-      if(planData.categorias.length===1) set('categoria_asignada', planData.categorias[0])
-    }
-  },[])
-
-  // Cargar categorías reales desde productos cuando cambia sucursal
-  useEffect(() => {
-    if(!planData?.categorias?.length) setCatsSeleccionadas([])
-    set('categoria_asignada', planData?.categorias?.[0]||'')
-    if (!form.sucursal_codigo) { setCategorias([]); return }
-    // Por páginas: con más de 1.000 SKU (La Granja, Los Ángeles) faltaban categorías
-    traerTodas(() => supabase.from('log_productos')
-      .select('sku,tipo_producto')
-      .eq('activo', true)
-      .eq('sucursal_codigo', form.sucursal_codigo), ['sku'])
-      .then(data => {
-        const unicos = [...new Set(data.map(p=>p.tipo_producto).filter(Boolean))].sort()
-        setCategorias(unicos)
-      })
-      .catch(() => {})
-  }, [form.sucursal_codigo])
-
-  const guardar = async () => {
-    if (!form.sucursal_codigo)   { setMsg('⚠️ Selecciona sucursal'); return }
-    if (!form.fecha_planificada) { setMsg('⚠️ Ingresa fecha planificada'); return }
-    if (form.tipo_inventario === 'CICLICO' && catsSeleccionadas.length === 0) {
-      setMsg('⚠️ Selecciona al menos una categoría para inventario cíclico'); return
-    }
-    setGuardando(true); setMsg('Guardando...')
-    try {
-      const r = await crearInventario({ form, categorias: form.tipo_inventario==='CICLICO' ? catsSeleccionadas : [], cu, sucs, onPaso: setMsg })
-      setMsg(`✅ ${r.id} creado con ${fN(r.lineas)} productos${r.claseA ? `, ${fN(r.claseA)} clase A` : ''}. Sigue la etapa Preparación: foto y checklist.`)
-      setTimeout(()=>onBack(), 1200)
-    } catch(e) { setMsg(`❌ ${e.message}`) }
-    finally    { setGuardando(false) }
-  }
-
-  const tipoInfo = INV_TIPOS[form.tipo_inventario]
-
-  return (
-    <div style={css.body}>
-      <div style={{...css.rowSb, marginBottom:16}}>
-        <Bt v="gry" sm onClick={onBack}>← Volver</Bt>
-        <div style={css.t2}>Nuevo inventario</div>
-      </div>
-
-      <div style={css.cap}>Tipo de inventario</div>
-      <div style={{display:'grid', gridTemplateColumns:'1fr 1fr', gap:10, margin:'8px 0 16px'}}>
-        {Object.entries(INV_TIPOS).map(([k,v])=>(
-          <div key={k} onClick={()=>set('tipo_inventario',k)} style={{
-            ...css.card, marginBottom:0, cursor:'pointer', textAlign:'center', padding:16,
-            border: form.tipo_inventario===k ? '2px solid #175CD3' : '2px solid transparent',
-            background: form.tipo_inventario===k ? '#175CD308' : '#fff',
-          }}>
-            <div style={{fontSize:28, marginBottom:6}}>{v.ic}</div>
-            <div style={{fontSize:14, fontWeight:700, color:form.tipo_inventario===k?'#175CD3':'#1C1C1E'}}>{v.l}</div>
-            <div style={{fontSize:11, color:'#767A83', marginTop:4, lineHeight:1.4}}>{v.desc}</div>
-          </div>
-        ))}
-      </div>
-
-      <div style={css.card}>
-        <div style={{marginBottom:12}}>
-          <label style={css.label}>Sucursal</label>
-          <select style={css.select} value={form.sucursal_codigo} onChange={e=>set('sucursal_codigo',e.target.value)}>
-            <option value="">Seleccionar sucursal...</option>
-            {sucs.map(s=><option key={s.codigo} value={s.codigo}>{s.nombre}</option>)}
-          </select>
-        </div>
-
-        <div style={{marginBottom:12}}>
-          <label style={css.label}>Fecha planificada</label>
-          <input style={css.input} type="date" value={form.fecha_planificada}
-            onChange={e=>set('fecha_planificada',e.target.value)}/>
-        </div>
-
-        {form.tipo_inventario === 'CICLICO' && (
-          <div style={{marginBottom:12}}>
-            <label style={css.label}>Categoría a inventariar</label>
-            {!form.sucursal_codigo
-              ? <div style={{...css.sm, padding:'10px 12px', background:'#FAFBFC', borderRadius:10, color:'#767A83'}}>
-                  Selecciona una sucursal primero
-                </div>
-              : categorias.length === 0
-                ? <div style={{...css.sm, padding:'10px 12px', background:'#B25E0910', borderRadius:10, color:'#B25E09'}}>
-                    ⚠️ Sin categorías disponibles — importa el Excel BSALE primero
-                  </div>
-                : <div>
-                    <div style={{display:'flex',flexWrap:'wrap',gap:6,marginBottom:6}}>
-                      {categorias.map(c=>{
-                        const sel=catsSeleccionadas.includes(c)
-                        return(
-                          <div key={c} onClick={()=>setCatsSeleccionadas(prev=>sel?prev.filter(x=>x!==c):[...prev,c])}
-                            style={{padding:'5px 12px',borderRadius:20,cursor:'pointer',fontSize:12,fontWeight:600,
-                              background:sel?'#6941C6':'#F4F5F7',
-                              color:sel?'#fff':'#6E6E73',
-                              border:`1.5px solid ${sel?'#6941C6':'transparent'}`,
-                              transition:'all 0.15s'}}>
-                            {c}
-                          </div>
-                        )
-                      })}
-                    </div>
-                    {catsSeleccionadas.length>0&&(
-                      <div style={{fontSize:11,color:'#6941C6',fontWeight:600}}>
-                        {catsSeleccionadas.length} categoría(s) seleccionada(s): {catsSeleccionadas.join(', ')}
-                      </div>
-                    )}
-                  </div>
-            }
-            <div style={{fontSize:11, color:'#767A83', marginTop:4}}>
-              Puedes seleccionar múltiples categorías — se cargarán todos sus SKUs al iniciar el conteo
-            </div>
-          </div>
-        )}
-
-        {form.tipo_inventario === 'GENERAL' && (
-          <div style={{marginBottom:12}}>
-            <label style={css.label}>Zona / Pasillo <span style={{fontWeight:400, color:'#767A83'}}>(opcional)</span></label>
-            {zonasLayout.length>0 ? (
-              // Select dinámico si hay zonas del Layout cargadas
-              <select style={css.select} value={form.zona_asignada}
-                onChange={e=>set('zona_asignada',e.target.value)}>
-                <option value=''>-- Sin zona asignada --</option>
-                {zonasLayout.map(z=>(
-                  <option key={z.id} value={z.codigo}>
-                    {z.codigo} — {z.nombre}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              // Fallback texto libre si no hay zonas en el Layout
-              <input style={css.input} type="text" value={form.zona_asignada}
-                placeholder="Ej: Z1-PA, Z23A-1 (aun no hay zonas en el Layout)"
-                onChange={e=>set('zona_asignada',e.target.value)}/>
-            )}
-          </div>
-        )}
-
-        <div style={{marginBottom:12}}>
-          <label style={css.label}>Registro de las planillas <span style={{fontWeight:400, color:'#767A83'}}>(por defecto; se puede cambiar por planilla antes de digitarla)</span></label>
-          <div style={{display:'grid', gridTemplateColumns:'1fr 1fr', gap:8}}>
-            {[[FORMA_AB,'Planilla A y B','Se digitan las dos planillas de la pareja y el sistema las compara por línea.'],
-              [FORMA_FINAL,'Solo cantidad final','La pareja cruza sus planillas en papel y se digita una cantidad por línea. Más rápido.']].map(([k,t,d])=>(
-              <div key={k} onClick={()=>set('forma_registro',k)} style={{padding:'10px 12px',borderRadius:10,cursor:'pointer',
-                border:`2px solid ${form.forma_registro===k?'#175CD3':'#E5E7EB'}`,background:form.forma_registro===k?'#175CD30D':'#fff'}}>
-                <div style={{fontSize:13,fontWeight:700,color:form.forma_registro===k?'#175CD3':'#1C1C1E'}}>{t}</div>
-                <div style={{fontSize:11,color:'#6E6E73',marginTop:2,lineHeight:1.4}}>{d}</div>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        {form.tipo_inventario === 'CICLICO' && (
-          <label style={{display:'flex',gap:8,alignItems:'flex-start',marginBottom:12,cursor:'pointer',fontSize:12,color:'#3C3C3E',lineHeight:1.5}}>
-            <input type="checkbox" checked={!form.incluir_sin_stock} onChange={e=>set('incluir_sin_stock',!e.target.checked)} style={{marginTop:3}}/>
-            <span>Excluir de la planilla los productos con stock 0. <span style={{color:'#767A83'}}>Por norma se incluyen: es frecuente encontrar en el conteo un producto que figuraba en quiebre.</span></span>
-          </label>
-        )}
-
-        <div>
-          <label style={css.label}>Notas <span style={{fontWeight:400, color:'#767A83'}}>(opcional)</span></label>
-          <textarea style={{...css.input, minHeight:72, resize:'vertical'}}
-            value={form.notas} onChange={e=>set('notas',e.target.value)}
-            placeholder="Observaciones para el equipo..."/>
-        </div>
-      </div>
-
-      <div style={{...css.card, background:'#B25E0910', border:'1.5px solid #B25E0930', padding:12, marginBottom:16}}>
-        <div style={{fontSize:13, fontWeight:700, color:'#B25E09', marginBottom:4}}>📋 Siguiente paso: Pre-Inventario</div>
-        <div style={{fontSize:12, color:'#3C3C3E', lineHeight:1.6}}>
-          Al crear quedará en <strong>Pre-Inventario</strong>. Completa el checklist de pre-inventario para avanzar a <strong>En Conteo</strong>.
-        </div>
-      </div>
-
-      {msg && (
-        <div style={{marginBottom:12, padding:'8px 12px', borderRadius:8, fontSize:13,
-          background:msg.includes('✅')?'#1E7A4415':msg.includes('❌')||msg.includes('⚠️')?'#B4231815':'#175CD315',
-          color:msg.includes('✅')?'#1E7A44':msg.includes('❌')||msg.includes('⚠️')?'#B42318':'#175CD3',
-        }}>{msg}</div>
-      )}
-      {/* Toggle prueba/real */}
-      <div style={{...css.card,padding:12,marginBottom:12,
-        background:form.es_prueba?'#B25E0910':'#1E7A4410',
-        border:`1.5px solid ${form.es_prueba?'#B25E0940':'#1E7A4440'}`}}>
-        <div style={{...css.rowSb}}>
-          <div>
-            <div style={{fontSize:13,fontWeight:700,
-              color:form.es_prueba?'#B25E09':'#1E7A44'}}>
-              {form.es_prueba?'🧪 Inventario de prueba':'✅ Inventario real'}
-            </div>
-            <div style={{fontSize:11,color:'#6E6E73',marginTop:2}}>
-              {form.es_prueba
-                ? 'No cuenta en el ERI ni en las estadísticas y al cerrarlo no toca el stock. Badge naranja visible en el dashboard.'
-                : 'Este inventario contara para el ERI y estadisticas oficiales.'}
-            </div>
-          </div>
-          <div onClick={()=>set('es_prueba',!form.es_prueba)}
-            style={{width:44,height:26,borderRadius:13,cursor:'pointer',
-              background:form.es_prueba?'#B25E09':'#1E7A44',
-              position:'relative',transition:'background 0.2s',flexShrink:0}}>
-            <div style={{position:'absolute',top:3,
-              left:form.es_prueba?3:22,
-              width:20,height:20,borderRadius:10,
-              background:'#fff',transition:'left 0.2s',
-              boxShadow:'0 1px 3px rgba(0,0,0,0.2)'}}/>
-          </div>
-        </div>
-      </div>
-
-      <Bt v="pri" full onClick={guardar} dis={guardando}>
-        {guardando ? 'Creando...' : 'Crear inventario'}
-      </Bt>
-    </div>
-  )
-}
-
 // ── Detalle Inventario — estados + checklist + conteo ─────
 const ROLES_ANALISIS = ['admin','admin_sistema','dir_general','gerente','director','dir_finanzas','jefe_logistica','jefe_bodega','jefe_sucursal','jefe_tienda','coordinador']
 function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh, onAbrir}) {
@@ -30670,10 +29711,10 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh, onAbrir}) {
           const {error} = await supabase.from('log_inv_detalles').insert(rows.slice(i,i+chunkSize))
           if (error) throw error
         }
-        setMsg(`✅ ${rows.length} SKUs listos para contar (foto tomada al iniciar)`)
+        setMsg(`✅ ${fN(rows.length)} ${rows.length===1?'producto listo':'productos listos'} para contar.`)
       } else {
         // Normal: foto ya fue tomada al crear el inventario
-        setMsg(`✅ ${count} SKUs listos — foto de stock tomada al crear el inventario`)
+        setMsg(`✅ ${fN(count)} ${count===1?'producto listo':'productos listos'} para contar.`)
       }
       // Cargar detalles en estado local (por páginas)
       setDetalles(await leerDetallesInv(invId))
@@ -31268,11 +30309,12 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh, onAbrir}) {
               <Bd c='#B25E09' bg='#B25E0915'>🧪 Prueba — no afecta ERI oficial</Bd>
             )}
           </div>
-          <Bd c='#767A83'>{ti.ic} {ti.l}</Bd>
+          <Bd c='#767A83'>{ti.ic} {esParcial(inv)?'Cíclico parcial':ti.l}</Bd>
         </div>
         <div style={{display:'flex', gap:8, flexWrap:'wrap', marginBottom:8}}>
           <Bd c='#175CD3'>{sucNombre}</Bd>
-          {inv.categoria_asignada && <Bd c='#6941C6'>{inv.categoria_asignada}</Bd>}
+          {(Array.isArray(inv.categorias_asignadas)&&inv.categorias_asignadas.length ? inv.categorias_asignadas : [inv.categoria_asignada]).filter(Boolean).map(c=><Bd key={c} c='#6941C6'>{c}</Bd>)}
+          {textoAlcance(inv)&&<Bd c='#0E7490'>{textoAlcance(inv)}</Bd>}
           {inv.zona_asignada      && <Bd c='#7F56D9'>{inv.zona_asignada}</Bd>}
         </div>
         <div style={css.sm}>
@@ -31315,6 +30357,7 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh, onAbrir}) {
                       : h.tipo==='REEMPLAZO_LINEAS' ? 'Líneas reemplazadas'
                       : h.tipo==='FOTO_RETOMADA' ? 'Foto de stock retomada'
                       : h.tipo==='REVISION' ? TEXTO_DECISION[h.decision]
+                      : h.tipo==='REAPERTURA' ? 'Reabierto para corregir'
                       : (INV_ESTADOS[h.estado]?.l||h.estado)}
                   </div>
                   <div style={{fontSize:11,color:'#767A83'}}>{h.usuario}</div>
@@ -31345,7 +30388,14 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh, onAbrir}) {
           )}
           <div style={{...css.rowSb, marginBottom:8}}>
             <div style={css.cap}>Checklist Pre-Inventario</div>
-            <Bd c={checkOk?'#1E7A44':'#B25E09'}>{checkCount}/{defChecklist.length} {checkOk?'✅':'⏳'}</Bd>
+            <div style={{display:'flex',gap:8,alignItems:'center'}}>
+              <Bt v="gry" sm onClick={async()=>{ try {
+                const doc = armarChecklistPdf(await cargarPdf(), inv, defChecklist, { sucNombre, logo:LOGO_B64, fechaInventario:inv.fecha_planificada, alcance:inv.tipo_inventario==='GENERAL'?'general':textoAlcance(inv)||(inv.categorias_asignadas||[]).join(', '),
+                  marcados:Object.fromEntries(defChecklist.map(i=>[i.k,isChecked(i.k)])) })
+                doc.save(`Checklist_${inv.id}.pdf`)
+              } catch(e){ setMsg('❌ '+e.message) } }}>Imprimir checklist</Bt>
+              <Bd c={checkOk?'#1E7A44':'#B25E09'}>{checkCount}/{defChecklist.length} {checkOk?'✅':'⏳'}</Bd>
+            </div>
           </div>
           <div style={{...css.card, padding:0, overflow:'hidden', marginBottom:12}}>
             {defChecklist.map((item,i)=>{
@@ -31404,15 +30454,18 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh, onAbrir}) {
             </Bt>
           )}
           {!checkOk&&<div style={{...css.card,background:'#B25E0910',border:'1.5px solid #B25E0930',padding:10,marginTop:10}}>
-            <div style={{fontSize:12,color:'#B25E09'}}>⚠️ Marca los {defChecklist.length} ítems para iniciar el conteo.</div>
+            <div style={{fontSize:12,color:'#B25E09'}}>⚠️ Marca los {defChecklist.length} puntos para iniciar el conteo. Si lo completas aquí, no hace falta subir el papel.</div>
           </div>}
 
-          {/* Panel asignacion de contadores — doble ciego */}
+          {/* Equipos A y B: solo cuando el documento se registra con las dos planillas (F1) */}
+          {leerToma(inv.toma).forma===FORMA_FINAL
+            ? <div style={{fontSize:12.5,color:'#6E6E73',marginTop:12}}>Se registra una sola cantidad por línea. Quién contó se elige al digitar cada planilla.</div>
+            : <>
           <div style={{...css.sep}}/>
-          <div style={css.cap}>Asignacion de contadores (Doble Ciego)</div>
+          <div style={css.cap}>Quiénes cuentan (opcional)</div>
           <div style={{...css.card, background:'#175CD308', border:'1.5px solid #175CD320', padding:12, marginTop:8, marginBottom:4, fontSize:12, color:'#3C3C3E', lineHeight:1.6}}>
-            Equipo A cuenta desde un extremo del pasillo. Equipo B cuenta desde el extremo contrario.
-            El supervisor cruza los resultados sin que los contadores se vean entre si.
+            El equipo A parte por un extremo del pasillo y el equipo B por el otro, sin ver lo que anota el otro equipo.
+            Quién contó cada planilla se confirma al digitarla.
           </div>
           <div style={{display:'grid', gridTemplateColumns:'repeat(auto-fit,minmax(260px,1fr))', gap:12, marginBottom:12}}>
             {[
@@ -31592,6 +30645,7 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh, onAbrir}) {
           {(!contadorA || !contadorB) && trabajadores.length === 0 && (
             <div style={{fontSize:12,color:'#B25E09'}}>Sin trabajadores activos en esta sucursal. Agrega trabajadores en Config.</div>
           )}
+          </>}
         </>
       )}
 
@@ -32090,6 +31144,9 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh, onAbrir}) {
         : <InvConciliacion inv={inv} detalles={detalles} setDetalles={setDetalles} cu={cu} sucs={sucs} puedeOp={puedeOp} esAdmin={esAdminLog(cu)} reglas={reglas}
             onToma={alGuardarToma} onReconteo={()=>setVistaTab('reconteo')} onCerrar={cerrar} cerrando={guardando}/>
       )}
+      {vistaTab==='conciliacion' && !loadDet && <InvCambios inv={inv} version={detalles.filter(d=>d.reconteo_completado).length}/>}
+      {vistaTab==='conciliacion' && !loadDet && !inv.es_prueba && <InvRebajas sucursal={inv.sucursal_codigo} fecha={diaConteo(inv)||inv.fecha_planificada}
+        categorias={inv.tipo_inventario==='GENERAL'?[]:(inv.categorias_asignadas||[inv.categoria_asignada]).filter(Boolean)} style={{marginBottom:12}}/>}
 
       {/* EN_AUDITORIA es de la regla anterior (hasta el 22-12-2026): ahora la revisión es posterior al cierre */}
       {inv.estado==='EN_AUDITORIA'&&vistaTab==='cierre'&&(
@@ -32110,6 +31167,7 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh, onAbrir}) {
       {/* Estado CERRADO */}
       {inv.estado==='CERRADO'&&vistaTab==='cierre'&&(
         <div>
+        <InvReabrir inv={inv} cu={cu} detalles={detalles} onReabierto={i=>{ setInv(i); setVistaTab('conciliacion'); setMsg('✅ Reabierto. Corrige y vuelve a cerrar.'); onRefresh() }}/>
         <InvRevisionPanel inv={inv} setInv={setInv} detalles={detalles} cu={cu} esAdmin={esAdminLog(cu)} puedeOp={puedeOp} sucs={sucs}
           correos={reglas.avisos.correos} onAbrir={onAbrir} onRefresh={onRefresh}/>
         {detalles.length>0&&!inv.es_historico&&(
@@ -32165,14 +31223,14 @@ function InvDetalle({inv: invProp, cu, sucs, onBack, onRefresh, onAbrir}) {
       )}
 
       {/* Panel generador de accesos PIN — visible en PRE_INVENTARIO y EN_CONTEO */}
-      {(inv.estado==='PRE_INVENTARIO'||inv.estado==='EN_CONTEO')&&puedeOp&&(
+      {(inv.estado==='PRE_INVENTARIO'||inv.estado==='EN_CONTEO')&&puedeOp&&leerToma(inv.toma).forma!==FORMA_FINAL&&(
         <PanelAccesosPIN inv={inv} trabajadores={trabajadores} cu={cu}/>
       )}
 
       {/* El botón para avanzar está arriba, en "Lo que sigue" (InvEtapas) */}
       {puedeAvanzar&&inv.estado==='PRE_INVENTARIO'&&vistaTab==='checklist'&&(
         <div style={css.col}>
-          {estadoSig==='EN_CONTEO'&&inv.tipo_inventario==='CICLICO'&&inv.categoria_asignada&&(
+          {estadoSig==='EN_CONTEO'&&inv.tipo_inventario==='CICLICO'&&inv.categoria_asignada&&!esParcial(inv)&&(
             <div style={{...css.card,background:'#6941C608',border:'1.5px solid #6941C620',padding:10,marginBottom:4}}>
               <div style={{fontSize:11,color:'#6941C6',fontWeight:600,marginBottom:6}}>
                 Categoría planificada: <strong>{inv.categoria_asignada}</strong>
@@ -37658,8 +36716,9 @@ function BIInventarioPanel({sucs,anio,setAnio,suc,setSuc,data,setData,loading,se
         .lte('fecha_planificada',`${anio}-12-31`)
         .order('fecha_planificada',{ascending:true})
       if(suc!=='todas') q=q.eq('sucursal_codigo',suc)
-      const {data:invData} = await q
-      if(!invData||!invData.length){ setData({invs:[],dets:[]}); setLoading(false); return }
+      const {data:cabData} = await q
+      const invData = (cabData||[]).filter(i=>!esParcial(i))   // los parciales se miden aparte
+      if(!invData.length){ setData({invs:[],dets:[]}); setLoading(false); return }
       // Cargar detalles
       let allDets=[]
       const ids=invData.map(i=>i.id)
@@ -37685,9 +36744,9 @@ function BIInventarioPanel({sucs,anio,setAnio,suc,setSuc,data,setData,loading,se
   const fechaDe  = Object.fromEntries(invs.map(i=>[i.id, fechaInventario(i)]))
   const eriDe    = ds => { const e=ds.filter(d=>entraEnEri(d, fechaDe[d.inventario_id])); return e.length ? Math.round(e.filter(d=>Math.round(d.diferencia||0)===0).length/e.length*100) : null }
   const eriSKU   = eriDe(contados)
-  const valCont  = contados.reduce((s,d)=>s+(d.stock_sistema||0)*getCosto(d),0)
-  const valCuad  = cuadran.reduce((s,d)=>s+(d.stock_sistema||0)*getCosto(d),0)
-  const eriValor = valCont>0?Math.round(valCuad/valCont*100):0
+  // La misma fórmula del Análisis: 100 % menos las diferencias en costo sobre el valor contado
+  const exVal    = exactitudValor(contados, getCosto)
+  const eriValor = exVal===null?0:Math.round(exVal)
   const perdida  = faltantes.reduce((s,d)=>s+Math.abs(d.diferencia||0)*getCosto(d),0)
   const colorERI = colorEri(eriValor, ERI_META_VALOR, ERI_MINIMO_VALOR)
 
@@ -41381,6 +40440,14 @@ export function LogisticaApp({cu:cuErp, setAppActual}) {
             alertas.push({tipo:'confirmar_suc',folio:s.folio,sucursal:s.sucursal_nombre,id:s.id})
           }
         })
+        // Inventarios en conteo después de las 21:00 o sin cerrar al día siguiente (F8 y F9)
+        try{
+          let qi=supabase.from('log_inv_cabeceras').select('id,sucursal_codigo,sucursal_nombre,estado,es_historico,fecha_en_conteo,fecha_inicio_conteo,created_at')
+            .in('estado',['EN_CONTEO','CONCILIACION','EN_AUDITORIA']).eq('es_prueba',false)
+          if(cu.rol!=='admin') qi=qi.in('sucursal_codigo',familiaSuc(cu.sucursal_codigo)||[cu.sucursal_codigo])
+          const{data:invs}=await qi
+          ;(invs||[]).forEach(i=>{ const a=atencionInv(i); if(a) alertas.push({tipo:'inventario',folio:i.id,sucursal:i.sucursal_nombre||i.sucursal_codigo,id:i.id,txt:a.l}) })
+        }catch(e){ /* la campana sigue con las solicitudes */ }
         // Comparar con estado anterior — si hay nuevas urgentes, notificar
         const nuevasUrgentes=alertas.filter(a=>a.tipo==='urgente'&&!pendientesAlert.find(p=>p.id===a.id))
         if(nuevasUrgentes.length>0&&lastCheck!==null){
@@ -41726,7 +40793,7 @@ export function LogisticaApp({cu:cuErp, setAppActual}) {
           <div style={{position:'fixed',top:hdrH+6,right:16,width:320,background:'#fff',borderRadius:14,boxShadow:'0 8px 32px rgba(0,0,0,0.15)',zIndex:499,overflow:'hidden',border:'1px solid #E5E7EB'}}>
             <div style={{padding:'12px 16px',borderBottom:'1px solid #F4F5F7',display:'flex',justifyContent:'space-between',alignItems:'center'}}>
               <div style={{fontSize:14,fontWeight:700,color:'#1C1C1E'}}>
-                {pendientesAlert.length>0?`${pendientesAlert.length} pendiente(s)`:'Sin pendientes'}
+                {pendientesAlert.length>0?`${pendientesAlert.length} ${pendientesAlert.length===1?'pendiente':'pendientes'}`:'Sin pendientes'}
               </div>
               <div style={{display:'flex',alignItems:'center',gap:8}}>
                 <div style={{fontSize:11,color:'#767A83'}}>
@@ -41738,7 +40805,7 @@ export function LogisticaApp({cu:cuErp, setAppActual}) {
             {pendientesAlert.length===0?(
               <div style={{padding:'24px 16px',textAlign:'center',color:'#767A83',fontSize:13}}>
                 <div style={{fontSize:28,marginBottom:8}}>✅</div>
-                Sin solicitudes pendientes de tu atención
+                Nada pendiente de tu atención
               </div>
             ):(
               pendientesAlert.map((a,i)=>{
@@ -41748,12 +40815,14 @@ export function LogisticaApp({cu:cuErp, setAppActual}) {
                   recibir:          {c:'#6941C6',bg:'#6941C615',ic:'📥',l:'Esperando recepción'},
                   confirmar_suc:    {c:'#C4320A',bg:'#C4320A15',ic:'🏪',l:'Pendiente de confirmar'},
                   suc_sin_confirmar:{c:'#B25E09',bg:'#B25E0915',ic:'⏰',l:'Sucursal sin confirmar >12h'},
+                  inventario:       {c:'#B42318',bg:'#B4231815',ic:'📋',l:a.txt},
                 }
                 const cl=colores[a.tipo]||colores.demorada
                 return(
                   <div key={a.id||i}
                     onClick={()=>{
                       setShowAlertas(false)
+                      if(a.tipo==='inventario'){ setTab('inv'); return }
                       setTab('repo')
                       if(a.folio) setFolioAlerta(a.folio)
                     }}
