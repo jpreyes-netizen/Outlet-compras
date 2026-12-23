@@ -246,18 +246,16 @@ export async function guardarCosteoExcel(sb, c, ctx = {}) {
   const { error: e2 } = await sb.from('costeos_oc').update({ archivo_url: ref, archivo_nombre: nombre }).eq('id', c.id)
   return { blob, nombre, ref, error: e2 || null }
 }
-// Baja el Excel guardado. Si el costeo es anterior y no lo tiene, lo arma con lo registrado y lo deja guardado.
+// Baja el Excel guardado. La ruta es fija, así que se entrega el guardado aunque la pantalla todavía no sepa que existe.
+// Si el costeo es anterior y no lo tiene, lo arma con lo registrado y lo deja guardado.
 export async function bajarCosteoExcel(sb, { c, ref, nombre }) {
-  const path = rutaCosteo(ref) || rutaCosteo(c?.archivo_url)
-  let blob = null
-  if (path) {
-    const { data, error } = await sb.storage.from(BUCKET_COSTEOS).download(path)
-    if (data) blob = data
-    else if (!c) throw new Error(error?.message || 'no se encontró el archivo')
-  }
+  const path = rutaCosteo(ref) || rutaCosteo(c?.archivo_url) || `${c.oc_id}/${c.id}.xlsx`
+  const { data, error } = await sb.storage.from(BUCKET_COSTEOS).download(path)
+  let blob = data
   if (!blob) {
+    if (!c) throw new Error(error?.message || 'no se encontró el archivo')
     let fila = c
-    if (fila.productos_detalle === undefined) { const { data, error } = await sb.from('costeos_oc').select('*').eq('id', c.id).maybeSingle(); if (!data) throw new Error(error?.message || 'el costeo ya no está en el historial'); fila = data }
+    if (fila.productos_detalle === undefined) { const { data: f, error: e } = await sb.from('costeos_oc').select('*').eq('id', c.id).maybeSingle(); if (!f) throw new Error(e?.message || 'el costeo ya no está en el historial'); fila = f }
     blob = (await guardarCosteoExcel(sb, fila)).blob
   }
   const url = URL.createObjectURL(blob), a = document.createElement('a')
