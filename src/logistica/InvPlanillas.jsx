@@ -19,47 +19,18 @@
 
 import React, { useState, useEffect, useMemo, useRef } from 'react'
 import { supabase } from '../supabase'
-import { traerTodas } from '../paginar'
 import { LOGO_B64 } from './logo_b64.js'
 import { enLotes } from './invTomaNativa.js'
-import { sincronizarStockBsale, leerFotoBsale } from './invFotoBsale.js'
-import { subirDocumento } from './InvDocumentos.jsx'
 import {
   FORMA_AB, FORMA_FINAL, leerToma, armarPlanillas, avancePlanillas, formaSugerida, ordenarPlanillas,
-  categoriaDe, resumenFoto, cuadraFoto, resumenCategorias, lineasReconteo, ajusteBsale,
-  leerReporteStockBsale, compararFotoConReporte, costoDe, fueraDeTolerancia,
+  resumenCategorias, lineasReconteo, costoDe, leerCantidad, motivoReconteo,
   CAUSAS_EXCEPCION, resumenExcepciones, faltanteAlConfirmar, lineasSinFinal,
 } from './invPlanillas.js'
 import { armarPlanillaPdf, nombrePlanillaPdf } from './invPlanillaPdf.js'
+import { guardarToma, completarCostos, leerLineas, errorToma } from './invDatos.js'
+import { libroAjuste } from './invExportar.js'
+import { C, S, Boton, fN, fP, fHora, norm, num, descargarExcel, useAngosto } from './invUi.jsx'
 
-const C = {
-  navy: '#16213E', ink: '#1C1C1E', slate: '#6E6E73', gris: '#767A83', line: '#DADADF', suave: '#F4F5F7',
-  rojo: '#B42318', verde: '#1E7A44', azul: '#175CD3', ambar: '#B25E09', morado: '#6941C6',
-}
-const fN = n => new Intl.NumberFormat('es-CL').format(Math.round(Number(n) || 0))
-const fP = n => '$' + fN(n)
-const fHora = ts => { try { return new Date(ts).toLocaleString('es-CL', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) } catch { return '' } }
-const norm = s => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
-const num = v => (v === null || v === undefined || v === '' ? null : Number(v))
-
-const S = {
-  card: { background: '#fff', border: `1px solid ${C.line}`, borderRadius: 12, padding: 14, marginBottom: 12 },
-  input: { padding: '7px 10px', border: `1.5px solid ${C.line}`, borderRadius: 8, fontSize: 13, outline: 'none', fontFamily: 'inherit' },
-  th: { padding: '7px 10px', fontSize: 11, fontWeight: 700, color: C.slate, background: '#FAFBFC', borderBottom: `2px solid ${C.line}`, textAlign: 'left', whiteSpace: 'nowrap' },
-  td: { padding: '7px 10px', fontSize: 12.5, borderBottom: `1px solid ${C.suave}`, color: C.ink },
-  chip: (c, lleno) => ({ display: 'inline-block', padding: '2px 8px', borderRadius: 20, fontSize: 10.5, fontWeight: 700,
-    color: lleno ? '#fff' : c, background: lleno ? c : c + '18', whiteSpace: 'nowrap' }),
-}
-function Boton({ children, onClick, color = C.azul, lleno = true, chico, dis, title, style }) {
-  return (
-    <button type="button" onClick={dis ? undefined : onClick} disabled={dis} title={title}
-      style={{ padding: chico ? '5px 10px' : '8px 14px', borderRadius: 8, fontSize: chico ? 11.5 : 13, fontWeight: 700, fontFamily: 'inherit',
-        cursor: dis ? 'not-allowed' : 'pointer', opacity: dis ? 0.5 : 1, border: `1.5px solid ${color}`,
-        background: lleno ? color : '#fff', color: lleno ? '#fff' : color, ...style }}>
-      {children}
-    </button>
-  )
-}
 const ESTADO_PL = {
   PENDIENTE:     { l: 'Pendiente',     c: C.gris },
   EN_DIGITACION: { l: 'En digitación', c: C.ambar },
@@ -68,23 +39,7 @@ const ESTADO_PL = {
 }
 const nombreForma = f => (f === FORMA_FINAL ? 'Cantidad final' : 'Planilla A y B')
 
-// ── Datos ─────────────────────────────────────────────────────────────
-const errorToma = e => (/toma/.test(e?.message || '') && /(column|columna|schema cache)/i.test(e?.message || '')
-  ? 'Falta habilitar las planillas en la base de datos (columna "toma"). Avisa al administrador del ERP.'
-  : (e?.message || 'No se pudo guardar'))
-
-/** Lee la toma vigente del documento, aplica el cambio y la guarda. Devuelve la toma nueva. */
-export async function guardarToma(invId, mutar) {
-  const { data, error } = await supabase.from('log_inv_cabeceras').select('toma').eq('id', invId).single()
-  if (error) throw new Error(errorToma(error))
-  const t = JSON.parse(JSON.stringify(leerToma(data?.toma)))
-  const nueva = mutar(t) || t
-  const { error: e2 } = await supabase.from('log_inv_cabeceras').update({ toma: nueva }).eq('id', invId)
-  if (e2) throw new Error(errorToma(e2))
-  return nueva
-}
-
-let _pdf = null, _xlsx = null
+let _pdf = null
 async function cargarPdf() {
   if (!_pdf) {
     const [m1, m2] = await Promise.all([import('jspdf'), import('jspdf-autotable')])
@@ -95,38 +50,6 @@ async function cargarPdf() {
   }
   return _pdf
 }
-async function cargarXlsx() { if (!_xlsx) _xlsx = await import('xlsx'); return _xlsx }
-
-/**
- * Último costo conocido para las líneas que aparecieron en el conteo y no
- * tienen costo en la foto (el reporte de BSALE trae costo solo con stock).
- * Busca primero el costo con que ese producto quedó en un inventario
- * anterior y, si no hay, el del maestro de otra bodega.
- */
-export async function completarCostos(inv, lineas = []) {
-  const faltan = lineas.filter(d => !(costoDe(d) > 0) && num(d.stock_fisico) > 0)
-  if (!faltan.length) return { lineas, completadas: 0, sinCosto: 0 }
-  const skus = [...new Set(faltan.map(d => String(d.sku || '').trim()).filter(Boolean))]
-  const costo = new Map()
-  for (let i = 0; i < skus.length; i += 100) {
-    const lote = skus.slice(i, i + 100)
-    const { data: hist } = await supabase.from('log_inv_detalles').select('sku,costo_unitario,fecha_ultimo_conteo')
-      .in('sku', lote).gt('costo_unitario', 0).order('fecha_ultimo_conteo', { ascending: false }).limit(1000)
-    for (const h of hist || []) if (!costo.has(h.sku)) costo.set(h.sku, Math.round(Number(h.costo_unitario)))
-    const { data: otros } = await supabase.from('log_productos').select('sku,precio_costo').in('sku', lote).gt('precio_costo', 0)
-    for (const o of otros || []) if (!costo.has(o.sku)) costo.set(o.sku, Math.round(Number(o.precio_costo)))
-  }
-  const con = faltan.filter(d => costo.get(String(d.sku || '').trim()) > 0)
-  const rs = await enLotes(con, d => { const c = costo.get(String(d.sku).trim())
-    return supabase.from('log_inv_detalles').update({ costo_unitario: c, precio_costo_ref: c, tiene_precio_real: false }).eq('id', d.id) })
-  const ok = new Map(con.filter((d, i) => !rs[i]?.error).map(d => [d.id, costo.get(String(d.sku).trim())]))
-  return {
-    lineas: lineas.map(d => (ok.has(d.id) ? { ...d, costo_unitario: ok.get(d.id), precio_costo_ref: ok.get(d.id), tiene_precio_real: false } : d)),
-    completadas: ok.size, sinCosto: faltan.length - ok.size,
-  }
-}
-
-const leerLineas = invId => traerTodas(() => supabase.from('log_inv_detalles').select('*').eq('inventario_id', invId), ['sku', 'id'])
 
 /** Genera y descarga el PDF de las planillas entregadas ([{cat, lineas}] ya numeradas). */
 export async function descargarPlanillas(inv, planillas, { sucNombre, modo = 'conteo', completo = false } = {}) {
@@ -183,8 +106,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
 
   // ── Cantidades ──
   const guardarValor = async (d, texto) => {
-    const limpio = String(texto ?? '').trim().replace(',', '.')
-    const v = limpio === '' ? null : Number(limpio)
+    const v = leerCantidad(texto)
     if (v !== null && (!Number.isFinite(v) || v < 0)) { setEstadoFila(p => ({ ...p, [d.id]: 'error' })); return }
     if (num(d[`${campo}_cantidad`]) === v && !d.reconteo_completado) { setBorr(p => { const n = { ...p }; delete n[d.id]; return n }); return }
     const ts = new Date().toISOString()
@@ -327,7 +249,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
   }
   const agregarEncontrado = async () => {
     if (!pl || !enc) return
-    const cant = Number(String(enc.cant ?? '').replace(',', '.'))
+    const cant = leerCantidad(enc.cant)
     if (!Number.isFinite(cant) || cant <= 0) { setMsg('⚠️ Indica la cantidad encontrada.'); return }
     const prod = enc.sel
     const nombreManual = (enc.manual || '').trim()
@@ -870,255 +792,6 @@ export function InvImprimirPlanillas({ inv, cu, sucs = [], detalles = [], onClos
 }
 
 // ═════════════════════════════════════════════════════════════════════
-// Totales de control de la foto (R4)
-// ═════════════════════════════════════════════════════════════════════
-export function InvFotoControl({ inv, cu, detalles = [], esAdmin = false, onToma, codigoSucursal = () => null }) {
-  const [lineas, setLineas] = useState(detalles.length ? detalles : null)
-  const [b, setB] = useState({ skuConStock: '', unidades: '', valor: '' })
-  const [motivo, setMotivo] = useState('')
-  const [msg, setMsg] = useState('')
-  const [ocupado, setOcupado] = useState(false)
-  const [arch, setArch] = useState(null)        // reporte de BSALE subido: {nombre, fecha, filas}
-  const [just, setJust] = useState({})          // justificación por línea con diferencia (sku → texto)
-  const [maestroAt, setMaestroAt] = useState(null)   // cuándo se cargó el último archivo de stock (origen de los costos)
-  const [inactivos, setInactivos] = useState(null)   // SKU inactivos en BSALE
-  useEffect(() => {
-    let vivo = true
-    supabase.from('config_sistema').select('valor').eq('clave', 'log_ultima_sincronizacion_inv').maybeSingle()
-      .then(({ data }) => { if (vivo && data?.valor) setMaestroAt(data.valor) })
-    traerTodas(() => supabase.from('inv_sku_meta').select('sku,activo').eq('activo', false), ['sku'])
-      .then(d => { if (vivo) setInactivos(new Set(d.map(x => String(x.sku || '').trim().toUpperCase()))) }).catch(() => {})
-    return () => { vivo = false }
-  }, [])
-  const [recarga, setRecarga] = useState(0)
-  const archRef = useRef()
-  // Se vuelve a leer cuando cambia la foto (otra hora de corte) o llegan las líneas
-  useEffect(() => {
-    let vivo = true
-    leerLineas(inv.id).then(d => { if (vivo) setLineas(d) }).catch(e => { if (vivo) setMsg('❌ ' + e.message) })
-    return () => { vivo = false }
-  }, [inv.id, inv.foto_bsale_at, inv.fecha_corte_stock, detalles.length, recarga])
-  useEffect(() => { setArch(null) }, [inv.foto_bsale_at])   // foto nueva: el reporte se compara de nuevo
-  const toma = leerToma(inv.toma)
-  const ctl = toma.control || null
-  const r = useMemo(() => resumenFoto(lineas || []), [lineas])
-  const aNum = s => (String(s).trim() === '' ? null : Number(String(s).replace(/\./g, '').replace(',', '.')))
-  const digitado = { skuConStock: aNum(b.skuConStock), unidades: aNum(b.unidades), valor: aNum(b.valor) }
-  const completo = Object.values(digitado).every(v => v !== null && Number.isFinite(v))
-  const cmp = cuadraFoto(r, digitado)
-  const antesDeContar = ['BORRADOR', 'PRE_INVENTARIO'].includes(inv.estado)
-  // Reporte de stock de BSALE subido: se compara con la foto línea por línea
-  const hoyCL = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Santiago' })
-  const cA = useMemo(() => (arch && lineas ? compararFotoConReporte(lineas, arch.filas) : null), [arch, lineas])
-  const cmpA = cA ? cuadraFoto(r, cA.reporte) : null
-  const fechaOk = !arch || !arch.fecha || arch.fecha === hoyCL
-  const cuadraArchivo = !!cA && cA.difs.length === 0 && cA.fueraDelDoc.length === 0 && cmpA.okSku && cmpA.okUds && (cmpA.okVal || !arch.conValor) && fechaOk
-  const fFecha = f => (f ? f.split('-').reverse().join('-') : 'sin fecha')
-
-  const subirReporte = async file => {
-    if (!file) return
-    setOcupado(true); setMsg('Leyendo el reporte de BSALE...')
-    try {
-      const XLSX = await cargarXlsx()
-      const wb = XLSX.read(await file.arrayBuffer(), { type: 'array', cellStyles: false })
-      const hoja = wb.SheetNames.find(n => /reposi[ct]i?on/i.test(n)) || wb.SheetNames[0]
-      const raw = XLSX.utils.sheet_to_json(wb.Sheets[hoja], { header: 1, defval: null })
-      const rep = leerReporteStockBsale(raw, codigoSucursal, inv.sucursal_codigo)
-      if (rep.error) throw new Error(rep.error)
-      setArch({ nombre: file.name, file, ...rep }); setMsg('')
-    } catch (e) { setArch(null); setMsg('❌ ' + e.message) }
-    finally { setOcupado(false); if (archRef.current) archRef.current.value = '' }
-  }
-  const usarCostosDelReporte = async () => {
-    if (!cA?.costos.length) return
-    setOcupado(true); setMsg(`Actualizando el costo de ${cA.costos.length} línea(s)...`)
-    try {
-      const rs = await enLotes(cA.costos, c => supabase.from('log_inv_detalles')
-        .update({ costo_unitario: c.ahora, precio_costo_ref: c.ahora, tiene_precio_real: true }).eq('id', c.id))
-      const fallidas = rs.filter(x => x?.error).length
-      if (fallidas) throw new Error(`${fallidas} línea(s) no se pudieron actualizar. Reintenta.`)
-      try { onToma(await guardarToma(inv.id, t => { t.costos = { archivo: arch.nombre, fecha: arch.fecha, por: cu.nombre, at: new Date().toISOString(), lineas: cA.costos.length } })) } catch { /* el costo ya quedó en las líneas */ }
-      setMsg(`✅ Costo de ${cA.costos.length} línea(s) actualizado con el reporte de BSALE.`); setRecarga(x => x + 1)
-    } catch (e) { setMsg('❌ ' + e.message) }
-    finally { setOcupado(false) }
-  }
-  // Diferencias de la cuadratura: cada una se registra con su justificación
-  const difsArchivo = cA ? [...cA.difs.map(d => ({ sku: d.sku, producto: d.producto, foto: d.foto, bsale: d.bsale })),
-    ...cA.fueraDelDoc.map(f => ({ sku: f.sku, producto: '(no está en el documento)', foto: 0, bsale: f.qty }))] : []
-  const justCompleta = difsArchivo.length > 0 && difsArchivo.every(d => (just[d.sku] || '').trim().length >= 5)
-  const registrarArchivo = async conDiferencias => {
-    setOcupado(true)
-    try {
-      const control = {
-        erp: { skuConStock: r.skuConStock, unidades: r.unidades, valor: r.valor, lineas: r.lineas },
-        bsale: cA.reporte, cuadra: !conDiferencias, dif: { sku: cmpA.dSku, unidades: cmpA.dUds, valor: cmpA.dVal },
-        fuente: 'archivo', archivo: { nombre: arch.nombre, fecha: arch.fecha },
-        por: cu.nombre, at: new Date().toISOString(), foto_at: inv.foto_bsale_at || inv.fecha_corte_stock || null,
-        ...(conDiferencias ? { excepcion: { por: cu.nombre, motivo: `${difsArchivo.length} diferencia(s) explicada(s)`,
-          lineas: difsArchivo.map(d => ({ ...d, motivo: just[d.sku].trim() })) } } : {}),
-      }
-      onToma(await guardarToma(inv.id, t => { t.control = control }))
-      // El reporte usado queda como respaldo del inventario (cierre documental): nadie tiene que volver a subirlo
-      let guardado = false
-      if (arch?.file) { try { await subirDocumento({ inv, cu, file: arch.file, tipo: 'reporte_stock', nota: 'Guardado al validar la foto con BSALE' }); guardado = true } catch { /* no frena la validación */ } }
-      setMsg((conDiferencias ? `⚠️ Foto registrada con ${difsArchivo.length} diferencia(s) explicada(s), validada por ${cu.nombre}.` : '✅ Foto validada contra el reporte de BSALE, línea por línea.')
-        + (guardado ? ' El reporte quedó en Documentos del inventario.' : ''))
-    } catch (e) { setMsg('❌ ' + e.message) }
-    finally { setOcupado(false) }
-  }
-
-  const registrar = async excepcion => {
-    setOcupado(true)
-    try {
-      const control = {
-        erp: { skuConStock: r.skuConStock, unidades: r.unidades, valor: r.valor, lineas: r.lineas },
-        bsale: digitado, cuadra: !!cmp.cuadra, dif: { sku: cmp.dSku, unidades: cmp.dUds, valor: cmp.dVal },
-        por: cu.nombre, at: new Date().toISOString(), foto_at: inv.foto_bsale_at || inv.fecha_corte_stock || null,
-        ...(excepcion ? { excepcion: { por: cu.nombre, motivo: motivo.trim() } } : {}),
-      }
-      onToma(await guardarToma(inv.id, t => { t.control = control }))
-      setMsg(control.cuadra ? '✅ Foto validada: cuadra con BSALE.' : '⚠️ Registrado con diferencia, por excepción del administrador.')
-    } catch (e) { setMsg('❌ ' + e.message) }
-    finally { setOcupado(false) }
-  }
-  const Dato = ({ l, v, alerta }) => (
-    <div style={{ flex: 1, minWidth: 120, padding: '8px 10px', borderRadius: 8, background: alerta ? C.ambar + '12' : C.suave }}>
-      <div style={{ fontSize: 10, fontWeight: 700, color: C.slate, textTransform: 'uppercase' }}>{l}</div>
-      <div style={{ fontSize: 16, fontWeight: 800, color: alerta ? C.ambar : C.ink }}>{v}</div>
-    </div>
-  )
-  const lista = arr => arr.slice(0, 4).map(d => `${d.sku}`).join(', ') + (arr.length > 4 ? '…' : '')
-
-  return (
-    <div style={{ background: '#fff', border: `1.5px solid ${C.navy}30`, borderRadius: 10, padding: '12px 14px', marginBottom: 14 }}>
-      <div style={{ fontSize: 13, fontWeight: 800, color: C.navy, marginBottom: 2 }}>Totales de control de la foto</div>
-      <div style={{ fontSize: 11.5, color: C.slate, marginBottom: 8, lineHeight: 1.5 }}>
-        Antes de contar, compara estos totales con el reporte de stock de BSALE de la bodega en el mismo momento. Si no cuadran, no se empieza a contar.
-      </div>
-      {!lineas ? <div style={{ fontSize: 12, color: C.slate }}>⏳ Leyendo la foto...</div> : (
-        <>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
-            <Dato l="SKU con stock" v={fN(r.skuConStock)} />
-            <Dato l="Unidades" v={fN(r.unidades)} />
-            <Dato l="Valor" v={fP(r.valor)} />
-            <Dato l="Líneas del documento" v={fN(r.lineas)} />
-            <Dato l="Con stock y costo 0" v={fN(r.costoCero.length)} alerta={r.costoCero.length > 0} />
-            <Dato l="Costo fuera de rango" v={fN(r.costoFueraRango.length)} alerta={r.costoFueraRango.length > 0} />
-          </div>
-          {(r.costoCero.length > 0 || r.costoFueraRango.length > 0 || r.negativos.length > 0) && (
-            <div style={{ fontSize: 11.5, color: C.ambar, marginBottom: 8, lineHeight: 1.5 }}>
-              {r.costoCero.length > 0 && <div>Con stock y costo 0 (no suman valor): {lista(r.costoCero)}</div>}
-              {r.costoFueraRango.length > 0 && <div>Costo unitario fuera de rango (posible error de formato): {lista(r.costoFueraRango)}</div>}
-              {r.negativos.length > 0 && <div>{r.negativos.length} SKU con stock negativo en la foto: {lista(r.negativos)}</div>}
-            </div>
-          )}
-          <div style={{ fontSize: 11.5, color: C.slate, marginBottom: 8, lineHeight: 1.5 }}>
-            <strong>Costos con que se valoriza:</strong>{' '}
-            {toma.costos ? `reporte ${toma.costos.archivo} (${toma.costos.fecha ? toma.costos.fecha.split('-').reverse().join('-') : 'sin fecha'}), aplicado por ${toma.costos.por} el ${fHora(toma.costos.at)}`
-              : `los del maestro al crear el documento (${fHora(inv.created_at)}); último archivo de stock cargado: ${maestroAt ? fHora(maestroAt) : 'sin registro'}. Al cuadrar con el reporte del día puedes dejar sus costos en la foto.`}
-          </div>
-          {(() => { const ina = inactivos ? (lineas || []).filter(d => (Number(d.stock_sistema) || 0) > 0 && inactivos.has(String(d.sku || '').trim().toUpperCase())) : []
-            return ina.length > 0 ? (
-              <div style={{ padding: '8px 10px', borderRadius: 8, marginBottom: 8, fontSize: 12, background: C.rojo + '10', color: C.rojo, lineHeight: 1.5 }}>
-                <strong>{ina.length} producto(s) inactivo(s) en BSALE con stock: revisar.</strong> No aparecen en el reporte Reposición de stock y no se pueden vender. Actívalos en BSALE y vuelve a tomar la foto: {ina.slice(0, 6).map(d => `${d.producto} (${fN(d.stock_sistema)})`).join(' · ')}{ina.length > 6 ? ' …' : ''}
-              </div>) : null })()}
-          {ctl && (
-            <div style={{ padding: '8px 10px', borderRadius: 8, marginBottom: 8, fontSize: 12, fontWeight: 600,
-              background: (ctl.cuadra ? C.verde : C.ambar) + '15', color: ctl.cuadra ? C.verde : C.ambar }}>
-              {ctl.cuadra ? '✅ Validada: cuadra con BSALE' : `⚠️ Registrada con diferencia${ctl.excepcion ? ` (valida ${ctl.excepcion.por}: ${ctl.excepcion.motivo}${ctl.excepcion.lineas?.length ? ' — ' + ctl.excepcion.lineas.map(l => `${l.producto || l.sku}: ${l.motivo}`).join('; ') : ''})` : ''}`}
-              {' '}· {ctl.por} · {fHora(ctl.at)} · BSALE: {fN(ctl.bsale?.skuConStock)} SKU, {fN(ctl.bsale?.unidades)} unidades, {fP(ctl.bsale?.valor)}
-              {ctl.fuente === 'archivo' ? ` · contra el reporte ${ctl.archivo?.nombre || ''}, línea por línea` : ' · totales digitados'}
-            </div>
-          )}
-          {antesDeContar && (
-            <div style={{ padding: '10px 12px', borderRadius: 8, border: `1.5px solid ${C.verde}40`, background: C.verde + '08', marginBottom: 10 }}>
-              <div style={{ fontSize: 12, fontWeight: 800, color: C.verde, marginBottom: 2 }}>Cuadrar con el reporte de stock de BSALE (recomendado)</div>
-              <div style={{ fontSize: 11.5, color: C.slate, lineHeight: 1.5, marginBottom: 8 }}>
-                En BSALE: Reportes → Reposición de stock (Sucursal = la bodega, Attr. Producto = Sin filtro, Solo vendido = No). Descárgalo en el momento del corte y súbelo sin abrirlo ni modificarlo. El ERP revisa que sea de esta bodega y de hoy, y lo compara con la foto línea por línea.
-              </div>
-              <input ref={archRef} type="file" accept=".xlsx,.xls" style={{ display: 'none' }} onChange={e => subirReporte(e.target.files?.[0])} />
-              <Boton chico lleno={!arch} color={C.verde} dis={ocupado} onClick={() => archRef.current?.click()}>{arch ? 'Subir otro reporte' : 'Subir el reporte de stock de BSALE'}</Boton>
-              {cA && (
-                <div style={{ marginTop: 8, fontSize: 12, lineHeight: 1.6, color: C.ink }}>
-                  <div><strong>{arch.nombre}</strong> · fecha del reporte {fFecha(arch.fecha)} · {fN(cA.reporte.skuConStock)} SKU con stock, {fN(cA.reporte.unidades)} unidades{arch.conValor ? `, ${fP(cA.reporte.valor)}` : ''}</div>
-                  {!fechaOk && <div style={{ color: C.rojo, fontWeight: 700 }}>✕ El reporte es del {fFecha(arch.fecha)}: debe ser de hoy, descargado en el corte.</div>}
-                  {cA.difs.length > 0 && (
-                    <div style={{ color: C.rojo }}>
-                      <strong>✕ {cA.difs.length} SKU con cantidad distinta</strong> (foto → BSALE): {cA.difs.slice(0, 8).map(d => `${d.producto || d.sku} ${fN(d.foto)}→${fN(d.bsale)}`).join(' · ')}{cA.difs.length > 8 ? ' …' : ''}
-                    </div>
-                  )}
-                  {cA.fueraDelDoc.length > 0 && (
-                    <div style={{ color: C.rojo }}><strong>✕ {cA.fueraDelDoc.length} SKU con stock en BSALE que no están en el documento:</strong> {cA.fueraDelDoc.slice(0, 8).map(f => `${f.sku} (${fN(f.qty)})`).join(', ')}. Carga el archivo en el maestro y vuelve a tomar la foto.</div>
-                  )}
-                  {cA.difs.length === 0 && cA.fueraDelDoc.length === 0 && <div style={{ color: C.verde, fontWeight: 700 }}>✓ Cantidades iguales en las {fN(r.lineas)} líneas · SKU con stock fuera del documento: 0</div>}
-                  {arch.conValor && cA.difs.length === 0 && cA.fueraDelDoc.length === 0 && (cmpA.okVal
-                    ? <div style={{ color: C.verde, fontWeight: 700 }}>✓ Valor igual al de BSALE (diferencia {fP(Math.abs(cmpA.dVal))}, por redondeo de costos)</div>
-                    : (
-                      <div style={{ color: C.ambar }}>
-                        <strong>Valor distinto: foto {fP(r.valor)} · BSALE {fP(cA.reporte.valor)} (diferencia {cmpA.dVal > 0 ? '+' : '−'}{fP(Math.abs(cmpA.dVal))}).</strong> Las cantidades cuadran; la diferencia viene de {fN(cA.costos.length)} línea(s) cuyo costo no es el del reporte.
-                        <div style={{ marginTop: 4 }}><Boton chico color={C.ambar} dis={ocupado || !cA.costos.length} onClick={usarCostosDelReporte}>Usar los costos del reporte en la foto ({fN(cA.costos.length)} líneas)</Boton></div>
-                      </div>
-                    ))}
-                  <div style={{ marginTop: 8 }}>
-                    <Boton chico color={C.verde} dis={ocupado || !cuadraArchivo} onClick={() => registrarArchivo(false)}>Registrar validación con este reporte</Boton>
-                  </div>
-                  {!cuadraArchivo && fechaOk && difsArchivo.length > 0 && difsArchivo.length <= 40 && (
-                    <div style={{ marginTop: 10, padding: 10, borderRadius: 8, background: C.ambar + '10', border: `1.5px solid ${C.ambar}40` }}>
-                      <div style={{ fontSize: 12, fontWeight: 800, color: C.ambar, marginBottom: 4 }}>Registrar con diferencias explicadas</div>
-                      <div style={{ fontSize: 11.5, color: C.slate, marginBottom: 6 }}>
-                        Solo si cada diferencia tiene explicación (por ejemplo, una guía en curso). Cada línea lleva su justificación y queda con el nombre de quien valida. {esAdmin ? '' : 'Lo registra un administrador.'}
-                      </div>
-                      {difsArchivo.map(d => (
-                        <div key={d.sku} style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 4, fontSize: 12 }}>
-                          <span style={{ flex: 1 }}><strong>{d.producto || d.sku}</strong> <span style={{ color: C.slate }}>· foto {fN(d.foto)} → BSALE {fN(d.bsale)}</span></span>
-                          <input style={{ ...S.input, width: 300, fontSize: 12 }} placeholder="Justificación de esta diferencia" disabled={!esAdmin}
-                            value={just[d.sku] || ''} onChange={e => setJust(p => ({ ...p, [d.sku]: e.target.value }))} />
-                        </div>
-                      ))}
-                      {esAdmin && <Boton chico color={C.ambar} dis={ocupado || !justCompleta} onClick={() => registrarArchivo(true)}>Registrar con {difsArchivo.length} diferencia(s) explicada(s) — valida {cu.nombre}</Boton>}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-          {antesDeContar && (
-            <>
-              <div style={{ fontSize: 11, fontWeight: 700, color: C.slate, marginBottom: 4 }}>O DIGITA LOS TOTALES DEL REPORTE DE STOCK DE BSALE</div>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                {[['skuConStock', 'SKU con stock', cmp.dSku, cmp.okSku], ['unidades', 'Unidades', cmp.dUds, cmp.okUds], ['valor', 'Valor $', cmp.dVal, cmp.okVal]].map(([k, l, d, ok]) => (
-                  <div key={k}>
-                    <input style={{ ...S.input, width: 140, borderColor: digitado[k] === null ? C.line : ok ? C.verde : C.rojo }} placeholder={l} inputMode="numeric"
-                      value={b[k]} onChange={e => setB(p => ({ ...p, [k]: e.target.value.replace(/[^0-9.,-]/g, '') }))} />
-                    <div style={{ fontSize: 10.5, height: 14, color: ok ? C.verde : C.rojo, fontWeight: 600 }}>
-                      {digitado[k] === null ? '' : ok ? 'Cuadra' : `Diferencia ${d > 0 ? '+' : ''}${fN(d)}`}
-                    </div>
-                  </div>
-                ))}
-                <Boton chico color={C.verde} dis={ocupado || !completo || !cmp.cuadra} onClick={() => registrar(false)}
-                  title={completo && !cmp.cuadra ? 'No cuadra: revisa documentos pendientes en BSALE y vuelve a tomar la foto' : ''}>Registrar validación</Boton>
-              </div>
-              {completo && !cmp.cuadra && (
-                <div style={{ marginTop: 6, fontSize: 11.5, color: C.rojo, lineHeight: 1.5 }}>
-                  No cuadra. Revisa que no queden documentos pendientes de la bodega en BSALE, carga el archivo de stock del día (trae productos y costos nuevos) y vuelve a tomar la foto.
-                  {esAdmin && (
-                    <div style={{ display: 'flex', gap: 8, marginTop: 6, alignItems: 'center' }}>
-                      <input style={{ ...S.input, flex: 1 }} placeholder="Motivo para contar con la diferencia (solo administrador)" value={motivo} onChange={e => setMotivo(e.target.value)} />
-                      <Boton chico color={C.ambar} dis={ocupado || motivo.trim().length < 10} onClick={() => registrar(true)}>Registrar con diferencia</Boton>
-                    </div>
-                  )}
-                </div>
-              )}
-            </>
-          )}
-        </>
-      )}
-      {msg && <div style={{ marginTop: 8, fontSize: 12, fontWeight: 600, color: msg.startsWith('✅') ? C.verde : msg.startsWith('❌') ? C.rojo : C.ambar }}>{msg}</div>}
-    </div>
-  )
-}
-
-// ═════════════════════════════════════════════════════════════════════
 // Conciliación por categoría, hoja de reconteo y ajuste para BSALE (R3, R6)
 // ═════════════════════════════════════════════════════════════════════
 export function InvResumenCategorias({ inv, detalles = [], setDetalles = null, cu, sucs = [], puedeOp = false, catSel = null, onCat, onToma }) {
@@ -1170,67 +843,15 @@ export function InvResumenCategorias({ inv, detalles = [], setDetalles = null, c
     } catch (e) { setMsg('❌ ' + e.message) }
     finally { setOcupado(false) }
   }
-  const exportar = async comparar => {
+  const exportar = async () => {
     setOcupado(true)
     try {
-      let actual = null, horaBsale = null
-      if (comparar) {
-        if (!suc?.bsale_office_id) throw new Error(`${sucNombre} no tiene bodega BSALE asociada.`)
-        setMsg('⏳ Pidiendo a BSALE el stock de este minuto para compararlo con la foto (≈1 minuto)...')
-        const inicio = Date.now()
-        await sincronizarStockBsale(cu?.nombre)
-        const { filas: snap } = await leerFotoBsale(suc.bsale_office_id)
-        const corte = snap.reduce((m, x) => (x.updated_at > m ? x.updated_at : m), '')
-        if (!snap.length || !corte || new Date(corte).getTime() < inicio - 60000) throw new Error('BSALE no entregó el stock actual. Reintenta o exporta sin comparar.')
-        actual = new Map()
-        snap.forEach(x => { const k = String(x.sku || '').trim().toUpperCase(); if (k) actual.set(k, (actual.get(k) || 0) + (Number(x.qty) || 0)) })
-        horaBsale = corte
-      }
-      const { filas: aj, pendientes } = ajusteBsale(detalles, actual)
-      if (!aj.length) { setMsg(`No hay diferencias que ajustar${pendientes.length ? ` (${pendientes.length} línea(s) siguen con reconteo pendiente)` : ''}.`); return }
-      const XLSX = await cargarXlsx()
-      const cambiaron = aj.filter(f => f.cambio)
-      const cab = ['SKU', 'Producto', 'Categoría', 'Clase', 'Bodega', 'Foto', 'Conteo', 'Diferencia (conteo − foto)', 'Stock BSALE ahora', '¿Cambió desde la foto?', 'Ajuste a ingresar', 'Tipo de documento BSALE', 'Costo unitario', 'Monto', 'Causa']
-      const fila = f => [f.sku, f.producto, f.categoria, f.clase, sucNombre, f.foto, f.conteo, f.diferencia, f.stockBsale ?? '', f.cambio ? 'SÍ — revisar' : (comparar ? 'No' : 'No comparado'), f.ajuste, f.tipo, f.costo, f.monto, f.causa]
-      const wb = XLSX.utils.book_new()
-      const hoja = (nombre, datos, anchos) => { const ws = XLSX.utils.aoa_to_sheet(datos); ws['!cols'] = anchos.map(w => ({ wch: w })); XLSX.utils.book_append_sheet(wb, ws, nombre) }
-      const anchos = [18, 48, 26, 6, 14, 9, 9, 12, 12, 14, 11, 28, 11, 12, 30]
-      const sob = aj.filter(f => f.ajuste > 0), fal = aj.filter(f => f.ajuste < 0)
-      const exc = resumenExcepciones(detalles, toma)
-      const sobSinCosto = sob.filter(f => !(f.costo > 0)).length
-      hoja('Resumen', [
-        ['Ajuste de inventario para BSALE'], [],
-        ['Documento', inv.id + (inv.es_prueba ? ' (PRUEBA: no se ingresa en BSALE)' : '')], ['Bodega', sucNombre], ['Estado del documento', inv.estado],
-        ['Foto de stock', inv.fecha_corte_stock ? new Date(inv.fecha_corte_stock).toLocaleString('es-CL') : '—'],
-        ['Stock BSALE comparado', horaBsale ? new Date(horaBsale).toLocaleString('es-CL') : 'No comparado'],
-        ['Generado por', cu?.nombre || ''], ['Generado el', new Date().toLocaleString('es-CL')], [],
-        ['Recepción de stock (sobrantes)', sob.length, 'líneas', sob.reduce((s, f) => s + f.ajuste, 0), 'unidades', sob.reduce((s, f) => s + f.monto, 0)],
-        ['Consumo de stock (faltantes)', fal.length, 'líneas', fal.reduce((s, f) => s - f.ajuste, 0), 'unidades', fal.reduce((s, f) => s + f.monto, 0)],
-        ['Cambiaron en BSALE desde la foto', cambiaron.length, 'líneas (el ajuste se calculó sobre el stock actual)'],
-        ['Con reconteo pendiente (no incluidas)', pendientes.length, 'líneas'],
-        ['No inventariado por excepción (sin ajuste)', exc.productos, 'productos', exc.unidades, 'unidades', exc.valor],
-        ['Sobrantes sin costo', sobSinCosto, 'líneas (complétalos antes de ingresar la recepción)'], [],
-        ['El ajuste se ingresa por diferencia, no por total: Ajuste = conteo − foto.'],
-        ['Si el stock de BSALE cambió desde la foto, Ajuste = conteo − stock actual de BSALE, y la línea queda marcada para revisión.'],
-        ['Toda línea lleva causa: complétala antes de ingresar el ajuste.'],
-      ], [38, 16, 10, 12, 10, 14])
-      hoja('Ajuste', [cab, ...aj.map(fila)], anchos)
-      hoja('Recepción (sobrantes)', [['SKU', 'Producto', 'Cantidad', 'Costo unitario', 'Causa'], ...sob.map(f => [f.sku, f.producto, f.ajuste, f.costo, f.causa])], [18, 48, 10, 13, 30])
-      hoja('Consumo (faltantes)', [['SKU', 'Producto', 'Cantidad', 'Causa'], ...fal.map(f => [f.sku, f.producto, -f.ajuste, f.causa])], [18, 48, 10, 30])
-      if (cambiaron.length) hoja('Cambió en BSALE', [cab, ...cambiaron.map(fila)], anchos)
-      // Mismas columnas de la plantilla de carga masiva de stock de BSALE (SKU, Variante, Stock, Costo Neto, Serie, Moneda, Tipo de Cambio)
-      const cabBsale = ['SKU', 'Variante', 'Stock', 'Costo Neto', 'Serie', 'Moneda', 'Tipo de Cambio']
-      hoja('BSALE recepción', [cabBsale, ...sob.map(f => [f.sku, f.producto, f.ajuste, f.costo, ' ', null, null])], [18, 48, 10, 12, 8, 10, 14])
-      hoja('BSALE consumo', [cabBsale, ...fal.map(f => [f.sku, f.producto, -f.ajuste, 0, ' ', null, null])], [18, 48, 10, 12, 8, 10, 14])
-      if (exc.productos) hoja('No inventariado', [['SKU', 'Producto', 'Categoría', 'Stock del sistema', 'Costo unitario', 'Valor', 'Causa', 'Detalle', 'Informó', 'Fecha'],
-        ...exc.lineas.map(d => [d.sku, d.producto, categoriaDe(d), Number(d.stock_sistema) || 0, costoDe(d), Math.round((Number(d.stock_sistema) || 0) * costoDe(d)), d.excepcion?.causa || '', d.excepcion?.detalle || '', d.excepcion?.por || '', d.excepcion?.at ? new Date(d.excepcion.at).toLocaleString('es-CL') : '']),
-        [], ['Total', `${exc.productos} productos`, '', exc.unidades, '', exc.valor, `${exc.pctValor} % del valor de la foto`],
-        ['Validación', exc.validada ? `${exc.validada.por}: ${exc.validada.comentario}` : 'Pendiente']], [18, 48, 24, 12, 12, 14, 24, 30, 20, 18])
-      if (pendientes.length) hoja('Reconteo pendiente', [['SKU', 'Producto', 'Categoría'], ...pendientes.map(d => [d.sku, d.producto, categoriaDe(d)])], [18, 48, 26])
-      XLSX.writeFile(wb, `Ajuste_BSALE_${inv.id}${inv.es_prueba ? '_PRUEBA' : ''}.xlsx`)
-      setMsg(`✅ Ajuste exportado: ${sob.length} sobrante(s) y ${fal.length} faltante(s)`
-        + (comparar ? ` · ${cambiaron.length} SKU cambiaron en BSALE desde la foto` : ' · sin comparar con BSALE')
-        + (pendientes.length ? ` · ${pendientes.length} con reconteo pendiente quedaron fuera` : ''))
+      const libro = libroAjuste({ inv, lineas: detalles, sucNombre, usuario: cu?.nombre || '' })
+      await descargarExcel(libro.archivo, libro.hojas)
+      const t = libro.totales
+      setMsg(`✅ Exportado: ${fN(t.sobLineas)} sobrante(s) por ${fP(t.sobMonto)} y ${fN(t.falLineas)} faltante(s) por ${fP(t.falMonto)}`
+        + (libro.pendientes ? ` · ${libro.pendientes} con reconteo por digitar quedaron fuera del ajuste` : '')
+        + (libro.sinCosto ? ` · ${libro.sinCosto} sobrante(s) sin costo` : ''))
     } catch (e) { setMsg('❌ ' + e.message) }
     finally { setOcupado(false) }
   }
@@ -1240,17 +861,15 @@ export function InvResumenCategorias({ inv, detalles = [], setDetalles = null, c
     <div style={{ ...S.card, padding: 0, overflow: 'hidden' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', background: '#FAFBFC', borderBottom: `1px solid ${C.line}`, flexWrap: 'wrap' }}>
         <div style={{ fontSize: 13.5, fontWeight: 800, color: C.navy, cursor: 'pointer', flex: 1 }} onClick={() => setAbierto(v => !v)}>
-          {abierto ? '▾' : '▸'} Resumen por categoría · {filas.length} categorías · {filas.filter(f => f.revisada).length} revisadas
+          {abierto ? '▾' : '▸'} Resumen por categoría · {filas.length} {filas.length === 1 ? 'categoría' : 'categorías'}{enConciliacion ? ` · ${filas.filter(f => f.revisada).length} ${filas.filter(f => f.revisada).length === 1 ? 'revisada' : 'revisadas'}` : ''}
         </div>
         {catSel && <Boton chico lleno={false} color={C.gris} onClick={() => onCat(null)}>✕ Quitar filtro: {catSel}</Boton>}
         {puedeOp && sinCosto.length > 0 && setDetalles && <Boton chico lleno={false} color={C.rojo} dis={ocupado} onClick={completar}
           title="Productos que aparecieron en el conteo y no tienen costo en la foto: usa el último costo conocido">Completar {sinCosto.length} costo(s) faltante(s)</Boton>}
         {enConciliacion && puedeOp && <Boton chico lleno={false} color={C.ambar} dis={ocupado || tot.reconteo + tot.sinContar === 0} onClick={hojaReconteoTodas}>🖨️ Hojas de reconteo</Boton>}
         {puedeOp && (
-          <>
-            <Boton chico color={C.verde} dis={ocupado} onClick={() => exportar(true)} title="Compara el stock actual de BSALE con la foto y calcula el ajuste (≈1 minuto)">Exportar ajuste BSALE</Boton>
-            <Boton chico lleno={false} color={C.verde} dis={ocupado} onClick={() => exportar(false)} title="Usa solo la foto, sin consultar BSALE">Sin comparar</Boton>
-          </>
+          <Boton chico color={C.verde} dis={ocupado || !detalles.length} onClick={exportar}
+            title="Excel con el resumen, el inventario completo y las hojas de recepción y consumo para BSALE. Usa la foto guardada y lo digitado.">Exportar ajuste para BSALE</Boton>
         )}
       </div>
       {msg && <div style={{ padding: '7px 14px', fontSize: 12, fontWeight: 600, color: msg.startsWith('✅') ? C.verde : msg.startsWith('❌') ? C.rojo : C.ambar }}>{msg}</div>}
@@ -1336,9 +955,8 @@ export function InvReconteo({ inv, detalles = [], setDetalles, cu, sucs = [], pu
   const sucNombre = sucs.find(s => s.codigo === inv.sucursal_codigo)?.nombre || inv.sucursal_codigo
 
   const guardar = async (d, texto) => {
-    const limpio = String(texto ?? '').trim().replace(',', '.')
-    if (limpio === '') { setBorr(p => { const n = { ...p }; delete n[d.id]; return n }); return }
-    const v = Number(limpio)
+    const v = leerCantidad(texto)
+    if (v === null) { setBorr(p => { const n = { ...p }; delete n[d.id]; return n }); return }
     if (!Number.isFinite(v) || v < 0) { setMsg(`⚠️ Línea ${d.n}: cantidad no válida.`); return }
     if (quien.trim().length < 3) { setMsg('⚠️ Escribe quién recontó antes de ingresar cantidades.'); return }
     const ts = new Date().toISOString()
@@ -1366,6 +984,7 @@ export function InvReconteo({ inv, detalles = [], setDetalles, cu, sucs = [], pu
     const i = orden.findIndex(x => x.id === d.id), sig = orden[i + (e.key === 'ArrowUp' ? -1 : 1)]
     if (sig && refs.current[sig.id]) { e.preventDefault(); refs.current[sig.id].focus() }
   }
+  const chico = useAngosto()
   const original = d => (d.contador2_cantidad != null ? `A ${d.contador1_cantidad ?? '—'} · B ${d.contador2_cantidad}` : d.contador1_cantidad != null ? fN(d.contador1_cantidad) : '—')
 
   return (
@@ -1373,7 +992,7 @@ export function InvReconteo({ inv, detalles = [], setDetalles, cu, sucs = [], pu
       <div style={{ ...S.card, background: C.ambar + '10', border: `1.5px solid ${C.ambar}40` }}>
         <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
           <div style={{ flex: 1, minWidth: 260 }}>
-            <div style={{ fontSize: 14, fontWeight: 800, color: C.ambar }}>🔁 Reconteo — {nPend} pendiente(s) · {hechas.length} recontada(s)</div>
+            <div style={{ fontSize: 15, fontWeight: 800, color: C.ambar }}>{nPend > 0 ? `${nPend === 1 ? 'Falta 1 reconteo' : `Faltan ${fN(nPend)} reconteos`} por digitar` : 'Reconteo'}{hechas.length > 0 ? ` · ${fN(hechas.length)} ${hechas.length === 1 ? 'recontado' : 'recontados'}` : ''}</div>
             <div style={{ fontSize: 12, color: C.slate, marginTop: 2, lineHeight: 1.5 }}>
               Una sola cantidad por línea, con el nombre de quien recontó. El reconteo es ciego: el conteo original y el stock del sistema se muestran después de guardar.
             </div>
@@ -1387,29 +1006,23 @@ export function InvReconteo({ inv, detalles = [], setDetalles, cu, sucs = [], pu
         {msg && <div style={{ marginTop: 8, fontSize: 12, fontWeight: 600, color: msg.startsWith('✅') ? C.verde : msg.startsWith('❌') ? C.rojo : C.ambar }}>{msg}</div>}
       </div>
 
-      {nPend === 0 && <div style={{ ...S.card, textAlign: 'center', color: C.verde, fontWeight: 700 }}>✅ Sin reconteos pendientes</div>}
+      {nPend === 0 && <div style={{ ...S.card, textAlign: 'center', color: C.verde, fontWeight: 700 }}>{hechas.length ? '✅ Reconteos completos' : inv.estado === 'EN_CONTEO' ? 'Todavía no hay reconteos: se marcan al terminar el conteo o una categoría.' : '✅ Este inventario no tiene reconteos'}</div>}
       {pend.map(p => (
         <div key={p.cat} style={{ ...S.card, padding: 0, overflow: 'hidden' }}>
           <div style={{ padding: '8px 14px', background: '#FAFBFC', borderBottom: `1px solid ${C.line}`, fontSize: 13, fontWeight: 800, color: C.navy }}>{p.cat} · {p.lineas.length} línea(s)</div>
-          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-            <thead><tr>
-              <th style={{ ...S.th, width: 44, textAlign: 'center' }}>N°</th><th style={S.th}>Producto</th><th style={{ ...S.th, width: 150, textAlign: 'center' }}>RECONTEO</th>
-            </tr></thead>
-            <tbody>
-              {p.lineas.map((d, i) => (
-                <tr key={d.id} style={{ background: i % 2 ? '#FAFAFA' : '#fff' }}>
-                  <td style={{ ...S.td, textAlign: 'center', fontWeight: 800, color: C.navy }}>{d.n}</td>
-                  <td style={S.td}><div style={{ fontWeight: 500 }}>{d.producto}</div><div style={{ fontSize: 10, color: C.gris }}>{d.sku}</div></td>
-                  <td style={{ ...S.td, textAlign: 'center' }}>
-                    <input ref={el => { if (el) refs.current[d.id] = el; else delete refs.current[d.id] }} inputMode="decimal" disabled={!puedeOp} placeholder="—"
-                      value={borr[d.id] ?? ''} onChange={e => setBorr(x => ({ ...x, [d.id]: e.target.value.replace(/[^0-9.,]/g, '') }))}
-                      onBlur={e => guardar(d, e.target.value)} onKeyDown={e => alTeclear(e, d)}
-                      style={{ ...S.input, width: 84, textAlign: 'center', fontSize: 14, fontWeight: 700, borderColor: borr[d.id] ? C.ambar : C.line }} />
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          {p.lineas.map((d, i) => (
+            <label key={d.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: chico ? '10px 12px' : '8px 14px', background: i % 2 ? '#FAFAFA' : '#fff', borderBottom: `1px solid ${C.suave}`, cursor: puedeOp ? 'text' : 'default' }}>
+              <span style={{ width: 30, textAlign: 'center', fontWeight: 800, color: C.navy, flexShrink: 0 }}>{d.n}</span>
+              <span style={{ flex: 1, minWidth: 0 }}>
+                <span style={{ display: 'block', fontSize: chico ? 14 : 13, fontWeight: 600, lineHeight: 1.35 }}>{d.producto}</span>
+                <span style={{ display: 'block', fontSize: 11, color: C.slate }}>{d.sku} · <strong style={{ color: C.ambar }}>{motivoReconteo(d, toma)}</strong></span>
+              </span>
+              <input ref={el => { if (el) refs.current[d.id] = el; else delete refs.current[d.id] }} inputMode="decimal" disabled={!puedeOp} placeholder="Cantidad" aria-label={`Reconteo de ${d.producto}`}
+                value={borr[d.id] ?? ''} onChange={e => setBorr(x => ({ ...x, [d.id]: e.target.value.replace(/[^0-9.,]/g, '') }))}
+                onBlur={e => guardar(d, e.target.value)} onKeyDown={e => alTeclear(e, d)}
+                style={{ ...S.input, width: chico ? 96 : 110, height: chico ? 46 : 36, textAlign: 'center', fontSize: chico ? 18 : 15, fontWeight: 700, flexShrink: 0, borderColor: borr[d.id] ? C.ambar : C.line }} />
+            </label>
+          ))}
         </div>
       ))}
 
