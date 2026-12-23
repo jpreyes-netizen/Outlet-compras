@@ -13,7 +13,7 @@ import {
   diferenciaDe, esReconteoPendiente, fueraDeTolerancia, FORMA_FINAL,
 } from './invPlanillas.js'
 import { participantes } from './invParticipantes.js'
-import { causaDe } from './invInforme.js'
+import { causaDe, resultadoLinea } from './invInforme.js'
 import { fechaCL, fechaHoraCL } from './invFecha.js'
 
 const num = v => (v === null || v === undefined || v === '' ? null : Number(v))
@@ -81,7 +81,7 @@ export function libroAjuste({ inv = {}, lineas = [], sucNombre = '', usuario = '
     ['El ajuste es conteo menos foto. No consulta BSALE: lo vendido después del corte ya está descontado allá.'],
   ]
 
-  const inventario = [['SKU', 'Producto', 'Categoría', 'Foto', 'Conteo A', 'Conteo B', 'Reconteo', 'Final', 'Diferencia (unidades)', 'Costo unitario', 'Origen del costo', 'Diferencia ($)', 'Alerta', 'Causa']]
+  const inventario = [['SKU', 'Producto', 'Categoría', 'Foto', 'Conteo A', 'Conteo B', 'Reconteo', 'Final', 'Diferencia (unidades)', 'Costo unitario', 'Origen del costo', 'Diferencia ($)', 'Alerta', 'Causa', 'Resultado']]
   ordenarPlanillas(lineas, t).forEach(({ cat, lineas: ls }) => {
     const esFinal = formaPlanilla(t, cat) === FORMA_FINAL
     ls.forEach(d => {
@@ -89,7 +89,7 @@ export function libroAjuste({ inv = {}, lineas = [], sucNombre = '', usuario = '
       const rec = d.reconteo_completado ? num(d.reconteo_cantidad) ?? num(d.stock_fisico) : null
       inventario.push([d.sku, (d.hallazgo_inesperado ? '(+) ' : '') + (d.producto || d.sku), categoriaDe(d), num(d.stock_sistema) ?? 0,
         esFinal ? 'No aplica' : num(d.contador1_cantidad) ?? '', esFinal ? 'No aplica' : num(d.contador2_cantidad) ?? '', rec ?? '',
-        num(d.stock_fisico) ?? '', dif ?? '', c4(costo), origenCosto(d, t), dif === null ? '' : Math.round(dif * costo), alertaLinea(d, t), causaDe(d, t)])
+        num(d.stock_fisico) ?? '', dif ?? '', c4(costo), origenCosto(d, t), dif === null ? '' : Math.round(dif * costo), alertaLinea(d, t), causaDe(d, t), resultadoLinea(d, t)])
     })
   })
 
@@ -101,7 +101,7 @@ export function libroAjuste({ inv = {}, lineas = [], sucNombre = '', usuario = '
     totales: tot, pendientes: pendientes.length, sinContar: sinContar.length, sinCosto,
     hojas: [
       { nombre: '1 Resumen', filas: resumen, anchos: [46, 40, 14, 16] },
-      { nombre: '2 Inventario', filas: inventario, anchos: [18, 50, 26, 9, 10, 10, 10, 9, 12, 13, 28, 14, 20, 30] },
+      { nombre: '2 Inventario', filas: inventario, anchos: [18, 50, 26, 9, 10, 10, 10, 9, 12, 13, 28, 14, 20, 30, 16] },
       { nombre: '3 Ajuste positivo', filas: [cabecera, ...sob.map(f => filaBsale(f, c4(f.costo)))], anchos },
       // En el consumo BSALE valoriza con el costo de sus lotes: la columna Costo Neto de la plantilla va en 0, como hasta ahora
       { nombre: '4 Ajuste negativo', filas: [cabecera, ...fal.map(f => filaBsale(f, 0))], anchos },

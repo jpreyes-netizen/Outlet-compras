@@ -1,7 +1,7 @@
 // Informe del inventario: datos, causas, reconteos y PDF (D3 y D4). Datos inventados.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { causaDe, faltaInforme, diferenciasOrdenadas, reconteos, datosInforme, informeEnviado } from '../src/logistica/invInforme.js'
+import { causaDe, faltaInforme, diferenciasOrdenadas, reconteos, datosInforme, informeEnviado, resultadoLinea } from '../src/logistica/invInforme.js'
 
 const L = (id, sis, fis, costo, extra = {}) => ({ id, sku: 'S' + id, producto: 'PRODUCTO ' + id, tipo_producto: 'PISOS', cat_abcd: 'C', stock_sistema: sis, stock_fisico: fis, costo_unitario: costo, contador1_cantidad: fis, contador1_nombre: 'Pedro Soto y Luisa Vera', ...extra })
 const lineas = [
@@ -36,6 +36,13 @@ test('cada reconteo dice si corrigió un error de conteo o confirmó la diferenc
   assert.equal(r['5'].resultado, 'Confirmado: se ajusta')
   assert.equal(r['6'].resultado, 'Corregido: cuadra')
   assert.equal(r['5'].por, 'Marco Díaz')
+})
+
+test('cada línea termina en cuadra, corregido, confirmado o sin explicación', () => {
+  const t = { ...inv.toma, informe: { causas: { 2: { causa: 'Merma no registrada' }, 5: { causa: 'Sin explicación' } } } }
+  const r = Object.fromEntries(lineas.map(d => [d.id, resultadoLinea(d, t)]))
+  assert.equal(r['1'], 'Cuadra'); assert.equal(r['6'], 'Corregido'); assert.equal(r['2'], 'Confirmado'); assert.equal(r['5'], 'Sin explicación')
+  assert.equal(resultadoLinea({ ...lineas[1], requiere_reconteo: true, reconteo_completado: false }, t), 'Pendiente')
 })
 
 test('los totales del informe cuadran con las líneas', () => {

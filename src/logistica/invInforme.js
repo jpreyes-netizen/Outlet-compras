@@ -7,7 +7,7 @@
 // acciones, observaciones); el resto se completa solo. Los indicadores los
 // calcula la Dirección. Funciones puras (pruebas/invInforme.test.js).
 // ═══════════════════════════════════════════════════════════════════
-import { leerToma, diferenciaDe, conDiferencia, costoDe, categoriaDe, fueraDeTolerancia } from './invPlanillas.js'
+import { leerToma, diferenciaDe, conDiferencia, costoDe, categoriaDe, fueraDeTolerancia, esReconteoPendiente } from './invPlanillas.js'
 import { participantes } from './invParticipantes.js'
 import { metricas, estadoRevision, REVISION } from './invReglas.js'
 import { eriLineas, muestraAmbas, fechaInventario } from './invEri.js'
@@ -26,6 +26,14 @@ export function causaDe(d, toma) {
   if (c?.causa) return c.causa + (c.detalle ? `: ${c.detalle}` : '')
   if (d?.cruce_confirmado_con) return `${CAUSAS[0]}: con ${d.cruce_confirmado_con}`
   return String(d?.observacion || '').trim()
+}
+/** En qué terminó la línea (F10): cuadra; se corrigió al recontar; se ajusta; o se ajusta y queda en seguimiento. */
+export function resultadoLinea(d, toma) {
+  const t = leerToma(toma), dif = diferenciaDe(d)
+  if (t.excepciones[d.id]) return 'No inventariado'
+  if (dif === null || esReconteoPendiente(d)) return 'Pendiente'
+  if (dif === 0) return d.reconteo_completado ? 'Corregido' : 'Cuadra'
+  return t.informe?.causas?.[d.id]?.causa === SIN_EXPLICACION ? SIN_EXPLICACION : 'Confirmado'
 }
 /** Diferencias del documento, de mayor a menor monto. */
 export const diferenciasOrdenadas = (lineas = [], toma = null) => (lineas || []).filter(d => conDiferencia(d) && !leerToma(toma).excepciones[d.id])

@@ -57,7 +57,7 @@ export function InvDiferencias({ inv, detalles = [], puedeRecontar = false, onRe
   const alternar = cat => setCerradas(p => { const n = new Set(p); if (n.has(cat)) n.delete(cat); else n.add(cat); return n })
   const chip = d => {
     const dif = diferenciaDe(d)
-    const [t, c] = toma.excepciones[d.id] ? ['No inventariado', C.morado] : esReconteoPendiente(d) ? ['Falta recontar', C.ambar] : dif === null ? ['Sin cantidad', C.gris] : dif === 0 ? ['Cuadra', C.verde] : dif < 0 ? ['Faltante', C.rojo] : ['Sobrante', C.azul]
+    const [t, c] = toma.excepciones[d.id] ? ['No inventariado', C.morado] : esReconteoPendiente(d) ? ['Falta recontar', C.ambar] : dif === null ? ['Sin cantidad', C.gris] : dif === 0 ? [d.reconteo_completado ? 'Corregido' : 'Cuadra', C.verde] : dif < 0 ? ['Faltante', C.rojo] : ['Sobrante', C.azul]
     return <span style={S.chip(c)}>{t}</span>
   }
   const Recontar = ({ d }) => (!puedeRecontar || !conDiferencia(d) || toma.excepciones[d.id] ? null
