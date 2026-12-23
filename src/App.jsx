@@ -5616,7 +5616,7 @@ La OC original ${oc.id} quedó en estado "Dividida".`)
         {/* 23-dic-2026: el Excel de cada costeo se guarda solo al anexarlo */}
         {costeos.length>0&&veCosteo(cu)&&<div style={{background:"#F4F5F7",borderRadius:10,padding:12,marginBottom:8}}>
           <div style={{fontSize:13,fontWeight:600,color:"#1C1C1E"}}>Costeo de importación</div>
-          <div style={{fontSize:12,color:"#6E6E73"}}>El Excel se guarda solo al anexar el costeo a la OC{costeos.length>3?`. Los otros ${costeos.length-3} están en la pestaña Importación`:""}</div>
+          <div style={{fontSize:12,color:"#6E6E73"}}>El Excel se guarda solo al anexar el costeo a la OC{costeos.length>3?`. Hay ${costeos.length-3} más en la pestaña Importación`:""}</div>
           {costeos.slice(0,3).map(c=><div key={c.id} style={{display:"flex",alignItems:"center",gap:8,marginTop:8,padding:10,background:"#fff",borderRadius:8,border:"1px solid #1E7A4450"}}>
             <span style={{fontSize:16}}>📊</span>
             <div style={{flex:1,minWidth:0}}><div style={{fontSize:12,fontWeight:600,color:"#1C1C1E",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{nombreCosteo(c)}</div><div style={{fontSize:11,color:"#1E7A44"}}>✓ Anexado · {c.nombre_usuario||"—"}{c.id===costeoRef(costeos)?.id?" · es el costeo de referencia":""}</div></div>
