@@ -21,6 +21,7 @@
 
 import React, { useState, useMemo, useEffect } from 'react'
 import { supabase } from '../supabase'
+import { sugerirDocumentos } from './invCalce.js'
 
 const AJ = {
   navy:'#16213E', ink:'#1C1C1E', slate:'#6E6E73', line:'#DADADF', lineSoft:'#ECECEF',
@@ -248,7 +249,7 @@ function DocBsale({ tipo, inv, cu, requerido, opcional, resumen, puedeRegistrar,
           {tipo === 'consumo' && sugeridos.length > 0 && (
             <div style={{ border:`1px solid ${AJ.lineSoft}`, borderRadius:3, marginBottom:8 }}>
               <div style={{ fontSize:11, color:AJ.slate, padding:'6px 9px', background:AJ.bgHead }}>
-                Consumos de esta sucursal en BSALE cerca de la fecha del conteo
+                Consumos de esta bodega en BSALE desde el corte, con productos de este conteo
               </div>
               {sugeridos.map(m => (
                 <div key={m.id} style={{ display:'flex', gap:10, alignItems:'center', flexWrap:'wrap',
@@ -257,7 +258,12 @@ function DocBsale({ tipo, inv, cu, requerido, opcional, resumen, puedeRegistrar,
                   <span style={{ color:AJ.ink, flex:'1 1 160px', minWidth:0, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}
                     title={m.nota || ''}>{m.nota || 'Sin nota'}</span>
                   <span style={{ fontVariantNumeric:'tabular-nums' }}>{fmtN(m.total_unidades)} u · {fmtCLP(m.costo_total)}</span>
-                  {m.calza && <Pastilla c={AJ.verde}>Calza con los faltantes</Pastilla>}
+                  {m.calce.calza
+                    ? <Pastilla c={AJ.verde}>{m.calce.cortado ? 'Calza en las 50 líneas que entregó BSALE' : 'Calza: mismos productos y unidades'}</Pastilla>
+                    : <Pastilla c={AJ.ambar}>{m.calce.iguales} de {m.calce.productos} productos iguales</Pastilla>}
+                  {m.calce.calza && Math.abs(Number(m.costo_total) - resumen.valor) >= 1 && (
+                    <span style={{ color:AJ.slate }}>difiere en {fmtCLP(Number(m.costo_total) - resumen.valor)} del conteo</span>
+                  )}
                   <button type="button" onClick={() => usar(m)} style={{ ...btn('outline'), padding:'3px 9px' }}>Usar</button>
                 </div>
               ))}
@@ -317,7 +323,9 @@ export default function InvAjusteRespaldo({ inv, detalles = [], cu, onRefresh, o
   const diasDesde = fechaInv ? Math.floor((Date.now() - new Date(fechaInv + 'T12:00:00')) / 86400000) : 0
   const consumoAbierto = ev.requiereConsumo && !ev.consumoOk && puedeRegistrar
 
-  const [sugeridos, setSugeridos] = useState([])
+  const [sugeridos, setSugeridos] = useState({ docs:[], skuDe:new Map() })
+  // Fecha del corte: un consumo anterior a la foto no puede ser el de este conteo
+  const corte = inv?.fecha_corte_stock ? new Date(inv.fecha_corte_stock).toLocaleDateString('en-CA', { timeZone:'America/Santiago' }) : fechaInv
   const [verExcepcion, setVerExcepcion] = useState(false)
   const [motivoEx, setMotivoEx] = useState('')
   const [errorEx, setErrorEx] = useState('')
@@ -326,24 +334,25 @@ export default function InvAjusteRespaldo({ inv, detalles = [], cu, onRefresh, o
     if (!inv?.id || !fechaInv || !consumoAbierto) return
     let vivo = true
     ;(async () => {
+      // Con el detalle de cada consumo: se compara producto a producto, no por el total de unidades (D2)
       const { data } = await supabase.from('log_mermas')
-        .select('id,bsale_consumption_id,fecha,nota,tipo,total_unidades,costo_total')
-        .eq('sucursal_codigo', inv.sucursal_codigo)
-        .gte('fecha', sumarDias(fechaInv, -2)).lte('fecha', sumarDias(fechaInv, 15))
-        .order('fecha').limit(60)
-      if (vivo) setSugeridos(data || [])
+        .select('id,bsale_consumption_id,fecha,nota,tipo,total_unidades,costo_total,log_mermas_items(sku,bsale_variant_id,cantidad)')
+        .eq('sucursal_codigo', inv.sucursal_codigo).gte('fecha', corte).lte('fecha', sumarDias(corte, 15)).order('fecha').limit(60)
+      const docs = (data || []).map(m => ({ ...m, items: m.log_mermas_items || [] }))
+      const vids = [...new Set(docs.flatMap(d => d.items.map(i => Number(i.bsale_variant_id))).filter(Boolean))]
+      const skuDe = new Map()
+      for (let i = 0; i < vids.length; i += 300) {
+        const { data: v } = await supabase.from('inv_sku_meta').select('sku,variant_id').in('variant_id', vids.slice(i, i + 300))
+        ;(v || []).forEach(x => skuDe.set(String(x.variant_id), x.sku))
+      }
+      if (vivo) setSugeridos({ docs, skuDe })
     })().catch(() => {})
     return () => { vivo = false }
-  }, [inv?.id, inv?.sucursal_codigo, fechaInv, consumoAbierto])
+  }, [inv?.id, inv?.sucursal_codigo, corte, consumoAbierto]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Solo consumos que se parecen al conteo: calzan las unidades o la nota habla del inventario
-  const candidatos = useMemo(() => sugeridos.map(m => {
-    const calza = Math.round(Number(m.total_unidades) || 0) === Math.round(res.falt.unid)
-    const habla = /INVENT|C[IÍ]CLIC|CONTEO/i.test(String(m.nota || ''))
-    const dist = Math.abs((new Date(m.fecha) - new Date(fechaInv)) / 86400000)
-    return { ...m, calza, puntaje:(calza ? 2 : 0) + (habla ? 1 : 0), dist }
-  }).filter(m => m.puntaje > 0).sort((a, b) => b.puntaje - a.puntaje || a.dist - b.dist).slice(0, 4),
-  [sugeridos, res.falt.unid, fechaInv])
+  const faltantes = useMemo(() => detalles.filter(d => d.stock_fisico !== null && Number(d.stock_fisico) - Number(d.stock_sistema || 0) < 0)
+    .map(d => ({ sku:d.sku, unidades:Number(d.stock_sistema || 0) - Number(d.stock_fisico) })), [detalles])
+  const candidatos = useMemo(() => sugerirDocumentos(sugeridos.docs, faltantes, { corte, skuDe:sugeridos.skuDe }), [sugeridos, faltantes, corte])
 
   // Con el respaldo completo, el documento ya no queda "pendiente de sincronizar"
   const guardado = async fresca => {

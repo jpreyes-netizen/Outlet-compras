@@ -28,7 +28,8 @@
 //   BONO TRIMESTRAL Cálculo del bono por bodega y trimestre
 //
 // Métricas (definición única, usada en todas las pestañas):
-//   ERI estricto      líneas con diferencia 0 / líneas contadas
+//   ERI estricto      líneas con diferencia 0 / líneas contadas. Meta 95 %, mínimo
+//                     85 %. Desde enero de 2027 sin las líneas 0/0 (invEri.js)
 //   ERI tolerancia    admite ±0% (A), ±2% (B), ±5% (C) del stock sistema
 //   Exactitud valor.  100 − descuadre bruto %
 //   Pérdida neta %    (faltantes − sobrantes) valorizados / valor sistema
@@ -54,6 +55,7 @@ import React, { useState, useEffect, useMemo } from 'react'
 import { supabase } from '../supabase'
 import { evaluarRespaldo } from './InvAjusteRespaldo.jsx'
 import { css } from './ui_compartida.jsx'
+import { ERI_META, ERI_MINIMO, entraEnEri, esCero, sinCero } from './invEri.js'
 
 // ── Tokens institucionales ──────────────────────────────────────────────────
 export const IV = {
@@ -127,11 +129,14 @@ const usaCref = d => !(Number(d.costo_unitario) > 0) && !(Number(d.precio_costo_
 export const costoDe = d => { const c = costoBruto(d); return c > 0 && c <= COSTO_MAX ? c : null }
 
 // ── Semáforos ───────────────────────────────────────────────────────────────
-export const semERI   = v => vacio(v) ? IV.slate : v >= 90 ? IV.verde : v >= 70 ? IV.ambar : IV.rojo
+export const semERI   = v => vacio(v) ? IV.slate : v >= ERI_META ? IV.verde : v >= ERI_MINIMO ? IV.ambar : IV.rojo
 export const semPerd  = v => vacio(v) ? IV.slate : v <= 0.5 ? IV.verde : v <= 1 ? IV.ambar : IV.rojo
 export const semDesc  = v => vacio(v) ? IV.slate : v <= 2 ? IV.verde : v <= 5 ? IV.ambar : IV.rojo
 export const semDias  = v => vacio(v) ? IV.rojo : v <= 90 ? IV.verde : v <= 180 ? IV.ambar : IV.rojo
 const tinte = c => c === IV.verde ? IV.tVerde : c === IV.ambar ? IV.tAmbar : c === IV.rojo ? IV.tRojo : IV.bgHead
+
+// Hasta diciembre de 2026 el ERI incluye las 0/0: se dice cuánto da sin ellas (F13)
+const textoSinCero = M => M.eriN === M.contadas && M.eriSinCero !== null ? ` Sin los productos en 0 que se contaron en 0 es ${fmtP(M.eriSinCero)}.` : ''
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Motor de métricas — una sola definición para todo el módulo
@@ -140,7 +145,8 @@ export function calcular(ds, abc, cabIdx, precioDe) {
   const o = {lineas:ds.length, contadas:0, cuadran:0, dentroTol:0, faltN:0, sobrN:0,
     faltUds:0, sobrUds:0, valorSis:0, valorFis:0, faltVal:0, sobrVal:0,
     faltVenta:0, sobrVenta:0, lineasDif:0, conPrecio:0,
-    lineasCosto:0, sinCosto:0, outliers:0, cruces:0, conCref:0}
+    lineasCosto:0, sinCosto:0, outliers:0, cruces:0, conCref:0,
+    cero:0, eriN:0, eriOk:0, eriTolOk:0}   // cero: 0 en el sistema y 0 contado (ver invEri.js)
   for (const d of ds) {
     if (d.stock_fisico === null || d.stock_fisico === undefined) continue
     o.contadas++
@@ -150,7 +156,11 @@ export function calcular(ds, abc, cabIdx, precioDe) {
     if (exacto) o.cuadran++
     const cls = abc?.get(`${cabIdx?.[d.inventario_id]?.sucursal_codigo}|${claveSku(d)}`) || 'C'
     const tol = cls === 'A' ? 0 : cls === 'B' ? 0.02 : 0.05
-    if (exacto || Math.abs(dif) <= tol * Math.max(sis, 1)) o.dentroTol++
+    const enTol = exacto || Math.abs(dif) <= tol * Math.max(sis, 1)
+    if (enTol) o.dentroTol++
+    const cero = esCero(d)
+    if (cero) o.cero++
+    if (!(cero && sinCero(fechaEf(cabIdx?.[d.inventario_id])))) { o.eriN++; if (exacto) o.eriOk++; if (enTol) o.eriTolOk++ }
     if (dif < 0) { o.faltN++; o.faltUds += -dif } else if (dif > 0) { o.sobrN++; o.sobrUds += dif }
     if (d.cruce_confirmado_con) o.cruces++
     const c = costoDe(d)
@@ -168,8 +178,9 @@ export function calcular(ds, abc, cabIdx, precioDe) {
     o.valorFis += (Number(d.stock_fisico) || 0) * c
     if (dif < 0) o.faltVal += -dif * c; else if (dif > 0) o.sobrVal += dif * c
   }
-  o.eri       = o.contadas ? o.cuadran / o.contadas * 100 : null
-  o.eriTol    = o.contadas ? o.dentroTol / o.contadas * 100 : null
+  o.eri       = o.eriN ? o.eriOk / o.eriN * 100 : null
+  o.eriTol    = o.eriN ? o.eriTolOk / o.eriN * 100 : null
+  o.eriSinCero = o.cero && o.contadas > o.cero ? (o.cuadran - o.cero) / (o.contadas - o.cero) * 100 : null
   o.perdNeta  = o.faltVal - o.sobrVal
   o.balance   = o.sobrVal - o.faltVal
   o.descuadre = o.faltVal + o.sobrVal
@@ -730,15 +741,15 @@ export function mermaSobreVenta(D, padreDe) {
 export function diagnosticar(D, riesgo, puedeVerCostos, nombreSuc, extra = {}) {
   const H = [], M = D.M
   if (M.eri !== null) {
-    const sev = M.eri < 70 ? 'rojo' : M.eri < 90 ? 'ambar' : 'verde'
+    const sev = M.eri < ERI_MINIMO ? 'rojo' : M.eri < ERI_META ? 'ambar' : 'verde'
     H.push({sev, tab:'exactitud',
       t: sev === 'verde' ? `Exactitud sobre la meta: ${fmtP(M.eri)} de las líneas cuadran`
        : `Exactitud ${sev === 'rojo' ? 'crítica' : 'bajo la meta'}: ${fmtP(M.eri)} de las líneas cuadran`,
-      d: `Meta 90% · clase mundial 95%. Con tolerancia ABC sube a ${fmtP(M.eriTol)}.`})
+      d: `Meta ${ERI_META}%, mínimo ${ERI_MINIMO}%. Con tolerancia ABC sube a ${fmtP(M.eriTol)}.${textoSinCero(M)}`})
   }
   const cats = D.porCat.filter(c => c.contadas >= 15 && c.eri !== null).sort((a, b) => a.eri - b.eri)
   if (cats.length >= 2 && M.eri !== null && cats[0].eri < M.eri - 10)
-    H.push({sev:cats[0].eri < 70 ? 'rojo' : 'ambar', tab:'exactitud',
+    H.push({sev:cats[0].eri < ERI_MINIMO ? 'rojo' : 'ambar', tab:'exactitud',
       t:`Categoría más débil: ${cats[0].k} (${fmtP(cats[0].eri)})`,
       d:`${fmtN(cats[0].contadas - cats[0].cuadran)} de ${fmtN(cats[0].contadas)} líneas con diferencia.`})
   const sucsOk = D.porSuc.filter(s => s.contadas >= 15 && s.eri !== null).sort((a, b) => a.eri - b.eri)
@@ -818,7 +829,7 @@ export function TabExactitud({D, nombreSuc, setSuc, abrirFicha, puedeVerCostos})
   if (vista !== 'inventario') filas.sort((a, b) => (a.eri ?? 999) - (b.eri ?? 999))
   return (<>
     <Strip>
-      <Kpi l="ERI estricto" v={fmtP(M.eri)} c={semERI(M.eri)} s={`${fmtN(M.cuadran)} de ${fmtN(M.contadas)} cuadran`}/>
+      <Kpi l="ERI estricto" v={fmtP(M.eri)} c={semERI(M.eri)} s={`${fmtN(M.eriOk)} de ${fmtN(M.eriN)} cuadran${M.eriN === M.contadas && M.eriSinCero !== null ? ` · ${fmtP(M.eriSinCero)} sin las 0/0` : ''}`}/>
       <Kpi l="ERI con tolerancia" v={fmtP(M.eriTol)} c={semERI(M.eriTol)} s={`${fmtN(M.dentroTol)} dentro de tolerancia`}/>
       <Kpi l="Faltantes" v={fmtN(M.faltN)} c={IV.rojo} s={`${fmtN(M.faltUds)} unidades`}/>
       <Kpi l="Sobrantes" v={fmtN(M.sobrN)} c={IV.ambar} s={`${fmtN(M.sobrUds)} unidades`}/>
@@ -1077,14 +1088,14 @@ export function GrafMensual({meses}) {
 export function GrafMatriz({pts}) {
   const H = 340, pl = 52, pr = 18, pt = 26, pb = 38, cw = GW - pl - pr, ch = H - pt - pb
   const xs = pts.map(p => p.eri), ys = pts.map(p => p.perd)
-  const x0 = Math.max(0, Math.floor((Math.min(90, ...xs) - 6) / 10) * 10)
+  const x0 = Math.max(0, Math.floor((Math.min(ERI_META, ...xs) - 6) / 10) * 10)
   const tk = niceTicks(Math.max(-5, Math.min(-1, ...ys)), Math.min(8, Math.max(2, ...ys)), 5)
   const y0 = tk[0], y1 = tk[tk.length - 1]
   const X = v => pl + (v - x0) / (100 - x0) * cw
   const Y = v => pt + (y1 - v) / (y1 - y0) * ch
   const vmax = Math.max(1, ...pts.map(p => p.valor))
   const R = v => 5 + 20 * Math.sqrt(v / vmax)
-  const cuad = p => p.eri >= 90 ? (p.perd <= 1 ? IV.verde : IV.ambar) : (p.perd <= 1 ? IV.ambar : IV.rojo)
+  const cuad = p => p.eri >= ERI_META ? (p.perd <= 1 ? IV.verde : IV.ambar) : (p.perd <= 1 ? IV.ambar : IV.rojo)
   const pos = pts.map(p => {
     const fuera = p.perd > y1 || p.perd < y0
     const yv = Math.min(y1, Math.max(y0, p.perd))
@@ -1113,15 +1124,15 @@ export function GrafMatriz({pts}) {
   })
   return (
     <svg viewBox={`0 0 ${GW} ${H}`} width="100%" role="img" style={{display:'block'}}>
-      <rect x={X(90)} y={Y(1)} width={X(100) - X(90)} height={Y(y0) - Y(1)} fill={IV.tVerde}/>
-      <rect x={X(x0)} y={Y(y1)} width={X(90) - X(x0)} height={Y(1) - Y(y1)} fill={IV.tRojo}/>
-      <rect x={X(x0)} y={Y(1)} width={X(90) - X(x0)} height={Y(y0) - Y(1)} fill={IV.tAmbar} opacity="0.55"/>
-      <rect x={X(90)} y={Y(y1)} width={X(100) - X(90)} height={Y(1) - Y(y1)} fill={IV.tAmbar} opacity="0.55"/>
+      <rect x={X(ERI_META)} y={Y(1)} width={X(100) - X(ERI_META)} height={Y(y0) - Y(1)} fill={IV.tVerde}/>
+      <rect x={X(x0)} y={Y(y1)} width={X(ERI_META) - X(x0)} height={Y(1) - Y(y1)} fill={IV.tRojo}/>
+      <rect x={X(x0)} y={Y(1)} width={X(ERI_META) - X(x0)} height={Y(y0) - Y(1)} fill={IV.tAmbar} opacity="0.55"/>
+      <rect x={X(ERI_META)} y={Y(y1)} width={X(100) - X(ERI_META)} height={Y(1) - Y(y1)} fill={IV.tAmbar} opacity="0.55"/>
       {[['CRÍTICO', X(x0) + 8, Y(y1) + 14, 'start', IV.rojo], ['PÉRDIDA PUNTUAL', X(100) - 8, Y(y1) + 14, 'end', IV.ambar],
         ['REGISTRO DESORDENADO', X(x0) + 8, Y(y0) - 8, 'start', IV.ambar], ['BAJO CONTROL', X(100) - 8, Y(y0) - 8, 'end', IV.verde]]
         .map(([t, x, yy, a, c]) => <text key={t} x={x} y={yy} textAnchor={a} fontSize="10" fontWeight="800" letterSpacing="0.8" fill={c} opacity="0.9">{t}</text>)}
       {tk.map(t => <line key={t} x1={pl} x2={pl + cw} y1={Y(t)} y2={Y(t)} stroke="#fff" strokeOpacity="0.7"/>)}
-      <line x1={X(90)} x2={X(90)} y1={pt} y2={pt + ch} stroke={IV.slate} strokeDasharray="4 3"/>
+      <line x1={X(ERI_META)} x2={X(ERI_META)} y1={pt} y2={pt + ch} stroke={IV.slate} strokeDasharray="4 3"/>
       <line x1={pl} x2={pl + cw} y1={Y(1)} y2={Y(1)} stroke={IV.slate} strokeDasharray="4 3"/>
       <line x1={pl} x2={pl + cw} y1={Y(0)} y2={Y(0)} stroke={IV.slate} strokeOpacity="0.5"/>
       <text x={pl + cw - 4} y={Y(1) - 4} textAnchor="end" fontSize="9.5" fontWeight="700" fill={IV.slate}>límite 1%</text>
@@ -1368,14 +1379,14 @@ export function TabResultado({D, nombreSuc, anio, periodo, suc, scope, ventaSuc,
     <div style={{display:'grid', gridTemplateColumns:'minmax(0,1.15fr) minmax(0,1fr)', gap:18, marginBottom:20}}>
       <div>
         <Titular t={(() => {
-          const crit = matriz.filter(p => p.eri < 90 && p.perd > 1)
-          const des = matriz.filter(p => p.eri < 90 && p.perd <= 1)
+          const crit = matriz.filter(p => p.eri < ERI_META && p.perd > 1)
+          const des = matriz.filter(p => p.eri < ERI_META && p.perd <= 1)
           return crit.length ? `${crit.length} ${eje === 'categoria' ? 'categorías' : 'bodegas'} en zona crítica: baja exactitud y pérdida sobre 1%`
             : des.length ? `${des.length} de ${matriz.length} con registro desordenado: no pierden plata, pierden control`
             : 'Todo bajo control'
-        })()} s="Exactitud contra pérdida neta · el tamaño es el valor contado · líneas de meta en 90% y 1%"/>
+        })()} s="Exactitud contra pérdida neta · el tamaño es el valor contado · líneas de meta en 95% y 1%"/>
         <Caja><div style={{padding:'10px 8px 4px'}}>{matriz.length ? <GrafMatriz pts={matriz}/> : <Vacio t="Sin datos suficientes"/>}</div>
-          <Lectura como="Cada círculo es una categoría: hacia la derecha cuadra más, hacia arriba pierde más plata; el tamaño es cuánto vale lo contado. La línea vertical es la meta de 90% y la horizontal el límite de 1% de pérdida."
+          <Lectura como="Cada círculo es una categoría: hacia la derecha cuadra más, hacia arriba pierde más plata; el tamaño es cuánto vale lo contado. La línea vertical es la meta de 95% y la horizontal el límite de 1% de pérdida."
             buscar="Círculos grandes arriba a la izquierda (crítico): mucha plata, poca exactitud y pérdida. Abajo a la izquierda no pierden plata, pero el registro está desordenado."/></Caja>
       </div>
       <div>
@@ -1728,10 +1739,10 @@ export function TabComparar({cabs, nombreSuc, sucsDisp, puedeVerCostos, suc}) {
 //   · el inventario general de referencia es el de la misma bodega
 //   · la clase A+B se calcula por valor (el campo cat_abcd viene vacío)
 // ═══════════════════════════════════════════════════════════════════════════
-export function calcularBono(trimDets, genDets) {
+export function calcularBono(trimDets, genDets, fecha = null) {
   const conC = trimDets.filter(d => d.stock_fisico !== null && d.stock_fisico !== undefined)
-  const cuad = conC.filter(d => Math.round(Number(d.diferencia) || 0) === 0)
-  const eriTrim = conC.length ? Math.round(cuad.length / conC.length * 100) : 0
+  const conE = conC.filter(d => entraEnEri(d, fecha))
+  const eriTrim = conE.length ? Math.round(conE.filter(d => Math.round(Number(d.diferencia) || 0) === 0).length / conE.length * 100) : 0
   const cv = d => (Number(d.stock_sistema) || 0) * (costoDe(d) || 0)
   const valorGenTotal = genDets.reduce((s, d) => s + cv(d), 0)
   const skusCont = new Set(conC.map(d => claveSku(d)))
@@ -1802,7 +1813,7 @@ export function TabBono({cabs, detsAnio, anio, suc, periodo, sucsDisp, nombreSuc
       <Vacio t="El bono se calcula por bodega" s="Elige la bodega a evaluar."/>
     </div>
   )
-  const B = calcularBono(trimDets, genDets || [])
+  const B = calcularBono(trimDets, genDets || [], fin)
   const colorBono = !B.cumpleFiltroTrim || !B.cumpleCobAB ? IV.rojo : B.bonoTrim >= 300000 ? IV.verde : B.bonoTrim > 0 ? IV.ambar : IV.rojo
   const colorCob = B.pctCobertura === null ? IV.slate : B.pctCobertura >= 80 ? IV.verde : B.pctCobertura >= 60 ? IV.ambar : IV.rojo
   const labelCob = B.pctCobertura === null ? 'Sin inventario general de referencia'
@@ -1874,7 +1885,7 @@ export function TabBono({cabs, detsAnio, anio, suc, periodo, sucsDisp, nombreSuc
             <table style={{width:'100%', borderCollapse:'collapse'}}>
               <thead><tr><th style={th()}>Fecha</th><th style={th()}>Categorías</th><th style={th(true)}>Líneas</th><th style={th(true)}>ERI</th></tr></thead>
               <tbody>{cics.map(c => {
-                const m = calcular(trimDets.filter(d => d.inventario_id === c.id), null, null)
+                const m = calcular(trimDets.filter(d => d.inventario_id === c.id), null, {[c.id]:c})
                 const cats = Array.isArray(c.categorias_asignadas) && c.categorias_asignadas.length ? c.categorias_asignadas.join(', ') : (c.categoria_asignada || '—')
                 return (
                   <tr key={c.id}>
@@ -2270,7 +2281,7 @@ export function InvFicha({invId, cu, sucs = [], soloSuc = null, onBack}) {
       d:'Reforzar el conteo ciego: los dos contadores no deben ver el número del otro ni el del sistema.'})
     if (valorOk && M.pctPerd !== null && M.pctPerd > 1) rec.push({sev:'rojo', t:`Pérdida neta de ${fmtP(M.pctPerd, 2)}: sobre el límite del 1%`,
       d:'Partir por las diferencias más grandes de la tabla: confirmar el conteo y buscar el documento que las explica.'})
-    if (M.eri !== null && M.eri < 70) {
+    if (M.eri !== null && M.eri < ERI_MINIMO) {
       const peores = Object.entries(agrupar(contadas, d => d.tipo_producto || 'Sin categoría'))
         .map(([k, ds]) => ({k, e:ds.filter(d => Math.round(Number(d.diferencia) || 0) === 0).length / ds.length * 100, n:ds.length}))
         .filter(x => x.n >= 5).sort((a, b) => a.e - b.e).slice(0, 2)
@@ -2399,7 +2410,7 @@ export function InvFicha({invId, cu, sucs = [], soloSuc = null, onBack}) {
             ['Este conteo', M.eri, true],
             ...(Mc ? [[`Anterior comparable · ${fechaEf(R.comparable.cab)}`, Mc.eri]] : []),
             ...(R.eriProm !== null ? [[`Promedio de los últimos ${R.hist.length}`, R.eriProm]] : []),
-            ['Meta', 90],
+            ['Meta', ERI_META],
           ].map(([l, v, este]) => (
             <div key={l} style={{display:'flex', alignItems:'center', gap:10, padding:'5px 0'}}>
               <div style={{fontSize:11.5, minWidth:170, color:este ? IV.ink : IV.slate, fontWeight:este ? 800 : 600}}>{l}</div>
@@ -2704,10 +2715,10 @@ export function marcarArrastres(dets, cabIdx) {
 // Balance ajustado = balance − rebajas previas (lo que se rebajó antes de contar
 // habría aparecido como desaparición).
 // ═══════════════════════════════════════════════════════════════════════════
-const vacioFila = () => ({desUds:0, desVal:0, apaUds:0, apaVal:0, rebUds:0, rebVal:0, arrUds:0, arrVal:0, lineas:0, cuadran:0})
-function sumarFila(t, d, c, arrastre) {
+const vacioFila = () => ({desUds:0, desVal:0, apaUds:0, apaVal:0, rebUds:0, rebVal:0, arrUds:0, arrVal:0, lineas:0, eriN:0, eriOk:0})
+function sumarFila(t, d, c, arrastre, fecha) {
   const dif = Number(d.diferencia) || 0
-  t.lineas++; if (Math.round(dif) === 0) t.cuadran++
+  t.lineas++; if (entraEnEri(d, fecha)) { t.eriN++; if (Math.round(dif) === 0) t.eriOk++ }
   if (dif < 0) { t.desUds += -dif; if (c !== null) t.desVal += -dif * c }
   else if (dif > 0) { t.apaUds += dif; if (c !== null) t.apaVal += dif * c }
   if (arrastre) { t.arrUds += dif; if (c !== null) t.arrVal += dif * c }
@@ -2723,7 +2734,7 @@ export function construirLibro(detsP, cabsP, reb, arrastres) {
     ds.forEach(d => {
       const cat = d.tipo_producto || 'Sin categoría', c = costoDe(d), ar = arrastres.has(d)
       const t = cats[cat] || (cats[cat] = vacioFila())
-      sumarFila(t, d, c, ar); sumarFila(tot, d, c, ar)
+      sumarFila(t, d, c, ar, fechaEf(cab)); sumarFila(tot, d, c, ar, fechaEf(cab))
       const r = rebPorLinea.get(d)
       if (r) { t.rebUds += r.q; t.rebVal += r.val; tot.rebUds += r.q; tot.rebVal += r.val }
     })
@@ -3136,7 +3147,7 @@ export function TabLibro({D, nombreSuc, puedeVerCostos, abrirFicha}) {
             return (
               <tr key={f.cab.id} onClick={abrirFicha ? () => abrirFicha(f.cab.id) : undefined} style={{cursor:abrirFicha ? 'pointer' : 'default'}}>
                 <td style={td()}><div style={{fontWeight:700, fontSize:12.5}}>{nombreSuc(f.cab.sucursal_codigo)} · {fechaEf(f.cab)}</div>
-                  <div style={{fontSize:10.5, color:IV.slate}}>{f.cab.id} · {fmtN(t.lineas)} líneas · ERI {fmtP(t.lineas ? t.cuadran / t.lineas * 100 : null, 0)}</div></td>
+                  <div style={{fontSize:10.5, color:IV.slate}}>{f.cab.id} · {fmtN(t.lineas)} líneas · ERI {fmtP(t.eriN ? t.eriOk / t.eriN * 100 : null, 0)}</div></td>
                 <td style={td(true, {color:IV.rojo})}>{fv(t, 'des') ? (aV ? fmtCLP(-t.desVal) : `−${fmtN(t.desUds)}`) : '—'}</td>
                 <td style={td(true, {color:IV.verde})}>{fv(t, 'apa') ? (aV ? fmtCLP(t.apaVal) : `+${fmtN(t.apaUds)}`) : '—'}</td>
                 <td style={td(true, {fontWeight:700, color:b < 0 ? IV.rojo : b > 0 ? IV.verde : IV.slate})}>{fm(b)}</td>
@@ -3176,13 +3187,13 @@ export function GrafMesERI({meses}) {
   const Y = v => MPT + ch - v / 100 * ch
   return (
     <svg viewBox={`0 0 ${GW} ${MH}`} width="100%" role="img" style={{display:'block'}}>
-      {[0, 50, 70, 90, 100].map(t => (
+      {[0, 50, ERI_MINIMO, ERI_META].map(t => (
         <g key={t}>
-          <line x1={MPL} x2={MPL + cw} y1={Y(t)} y2={Y(t)} stroke={t === 90 ? IV.verde : IV.lineSoft} strokeDasharray={t === 90 ? '5 3' : 'none'}/>
-          <text x={MPL - 8} y={Y(t)} textAnchor="end" dominantBaseline="middle" fontSize="10.5" fill={t === 90 ? IV.verde : IV.slate} fontWeight={t === 90 ? 700 : 400}>{t}%</text>
+          <line x1={MPL} x2={MPL + cw} y1={Y(t)} y2={Y(t)} stroke={t === ERI_META ? IV.verde : IV.lineSoft} strokeDasharray={t === ERI_META ? '5 3' : 'none'}/>
+          <text x={MPL - 8} y={Y(t)} textAnchor="end" dominantBaseline="middle" fontSize="10.5" fill={t === ERI_META ? IV.verde : IV.slate} fontWeight={t === ERI_META ? 700 : 400}>{t}%</text>
         </g>
       ))}
-      <text x={MPL + cw - 4} y={Y(90) - 5} textAnchor="end" fontSize="10" fontWeight="700" fill={IV.verde}>meta 90%</text>
+      <text x={MPL + cw - 4} y={Y(ERI_META) - 5} textAnchor="end" fontSize="10" fontWeight="700" fill={IV.verde}>meta {ERI_META}%</text>
       <text x={MPL - 8} y={MH - 13} textAnchor="end" fontSize="9.5" fontWeight="700" fill={IV.slate}>líneas</text>
       {MES.map((m, i) => {
         const x = meses[i + 1], cx = MPL + band * i + band / 2
@@ -3306,7 +3317,7 @@ export function MapaMeses({D, cabIdx, nombreSuc, puedeVerCostos}) {
         </div>
       )}
       <div style={{display:'flex', gap:14, flexWrap:'wrap', padding:'8px 14px', borderTop:`1px solid ${IV.lineSoft}`, fontSize:10.5, color:IV.slate}}>
-        {met === 'eri' ? [[IV.tVerde, IV.verde, '90% o más: sobre la meta'], [IV.tAmbar, IV.ambar, '70% a 89%: aceptable'], [IV.tRojo, IV.rojo, 'menos de 70%: crítico']]
+        {met === 'eri' ? [[IV.tVerde, IV.verde, '95% o más: sobre la meta'], [IV.tAmbar, IV.ambar, '85% a 94%: bajo la meta'], [IV.tRojo, IV.rojo, 'menos de 85%: crítico']]
           .map(([bg, c, l]) => <span key={l} style={{display:'inline-flex', alignItems:'center', gap:6}}>
             <span style={{width:14, height:12, background:bg, border:`1px solid ${c}55`}}/>{l}</span>)
           : [['rgba(180,35,24,0.55)', 'rojo: desaparece más de lo que aparece'], ['rgba(30,122,68,0.55)', 'verde: aparece más de lo que desaparece'], [IV.bgHead, 'más intenso = más grande']]
@@ -3358,9 +3369,9 @@ export function conclusionesBodega(D, riesgo, puedeVerCostos, nombreSuc, cabIdx)
     if (viejas) B.push({c:IV.ambar, t:`${viejas} categoría${viejas === 1 ? '' : 's'} sin contar hace más de 180 días.`})
     const accion = rb.length && puedeVerCostos ? 'Revisar el respaldo de las rebajas registradas antes de los conteos.'
       : cr.length ? 'Corregir en BSALE los códigos cruzados antes de ajustar.'
-      : peorE && peorE.eri < 70 ? `Recontar ${peorE.k} y revisar su ubicación en bodega.`
+      : peorE && peorE.eri < ERI_MINIMO ? `Recontar ${peorE.k} y revisar su ubicación en bodega.`
       : viejas ? 'Programar el conteo de las categorías atrasadas.'
-      : s.eri !== null && s.eri >= 90 ? 'Mantener la rutina de conteos cíclicos.' : 'Aumentar la frecuencia de cíclicos en las categorías con más errores.'
+      : s.eri !== null && s.eri >= ERI_META ? 'Mantener la rutina de conteos cíclicos.' : 'Aumentar la frecuencia de cíclicos en las categorías con más errores.'
     return {k:s.k, nombre:nombreSuc(s.k), s, B, accion}
   })
 }
@@ -3395,8 +3406,8 @@ export function TabPanorama(ctx) {
   const titular = puedeVerCostos && M.valorSis > 0
     ? `${frasePeriodo(periodo, anio)} se hicieron ${D.cabsP.length} conteos: cuadró el ${fmtP(M.eri, 0)} de los productos y el balance fue ${fmtSM(M.balance)}.`
     : `${frasePeriodo(periodo, anio)} se hicieron ${D.cabsP.length} conteos: cuadró el ${fmtP(M.eri, 0)} de los productos y el balance fue de ${bu > 0 ? '+' : ''}${fmtN(bu)} unidades.`
-  const bajada = M.eri === null ? '' : M.eri >= 90 ? 'La exactitud está sobre la meta del 90%.'
-    : `La meta es 90%: ${Math.round((100 - M.eri) / 10)} de cada 10 productos todavía no cuadran.` +
+  const bajada = M.eri === null ? '' : M.eri >= ERI_META ? `La exactitud está sobre la meta del ${ERI_META}%.`
+    : `La meta es ${ERI_META}%: ${Math.round((100 - M.eri) / 10) || 'menos de 1'} de cada 10 productos todavía no cuadran.` +
       (M.compens !== null && M.compens >= 70 && puedeVerCostos ? ' Lo que falta y lo que sobra casi se compensan: el problema es más de registro que de pérdida.' : '')
 
   async function descargar() {
@@ -3422,9 +3433,9 @@ export function TabPanorama(ctx) {
 
     <div style={{display:'grid', gridTemplateColumns:`repeat(${puedeVerCostos && M.valorSis > 0 ? 4 : 3},minmax(0,1fr))`, gap:10, marginBottom:20}}>
       <Tarjeta titulo="Exactitud" valor={fmtP(M.eri, 0)} color={semERI(M.eri)}
-        estado={M.eri >= 90 ? 'SOBRE LA META' : M.eri >= 70 ? 'BAJO LA META' : 'CRÍTICO'}
+        estado={M.eri >= ERI_META ? 'SOBRE LA META' : M.eri >= ERI_MINIMO ? 'BAJO LA META' : 'CRÍTICO'}
         delta={P && P.eri !== null && M.eri !== null ? M.eri - P.eri : null}
-        explica={`${Math.round((M.eri || 0) / 10)} de cada 10 productos contados cuadraron exacto con el sistema. Meta: 90%.`}
+        explica={`${Math.round((M.eri || 0) / 10)} de cada 10 productos contados cuadraron exacto con el sistema. Meta: ${ERI_META}%.`}
         onClick={() => setTab('exactitud')}/>
       <Tarjeta titulo="Balance en unidades" valor={`${bu > 0 ? '+' : ''}${fmtN(bu)}`} color={bu < 0 ? IV.rojo : IV.verde}
         estado={bu < 0 ? 'FALTA MÁS DE LO QUE SOBRA' : 'SOBRA MÁS DE LO QUE FALTA'}
@@ -3481,7 +3492,7 @@ export function TabPanorama(ctx) {
           <Caja>
             <div style={{padding:'10px 14px 0', fontSize:13, fontWeight:800, color:IV.ink}}>Exactitud mes a mes</div>
             <div style={{padding:'4px 8px'}}><GrafMesERI meses={D.porMes}/></div>
-            <Lectura como="Cada barra es un mes. Su altura y el número sobre ella muestran qué porcentaje de los productos contados ese mes cuadró con el sistema. Verde está sobre la meta del 90% (línea punteada), ámbar entre 70% y 89%, rojo bajo 70%. La fila de abajo dice cuántos productos se contaron cada mes."
+            <Lectura como="Cada barra es un mes. Su altura y el número sobre ella muestran qué porcentaje de los productos contados ese mes cuadró con el sistema. Verde está sobre la meta del 95% (línea punteada), ámbar entre 85% y 94%, rojo bajo 85%. La fila de abajo dice cuántos productos se contaron cada mes."
               buscar="Si las barras suben mes a mes, el control está mejorando. Un mes con pocas líneas contadas pesa poco: no saques conclusiones de un mes con 20 productos."/>
           </Caja>
         </div>
@@ -3635,7 +3646,7 @@ export async function generarInformePDF({D, cabIdx, nombreSuc, puedeVerCostos, c
   if (bajada) parrafo(bajada, 9.5, SLATE)
   y += 2
   const kpis = [
-    ['EXACTITUD', fmtP(M.eri, 0), `${Math.round((M.eri || 0) / 10)} de cada 10 productos cuadran · meta 90%`, rgbDe(semERI(M.eri))],
+    ['EXACTITUD', fmtP(M.eri, 0), `${Math.round((M.eri || 0) / 10)} de cada 10 productos cuadran · meta ${ERI_META}%`, rgbDe(semERI(M.eri))],
     ['BALANCE EN UNIDADES', `${bu > 0 ? '+' : ''}${fmtN(bu)}`, `desaparecen ${fmtN(M.faltUds)} · aparecen ${fmtN(M.sobrUds)}`, bu < 0 ? ROJO : VERDE],
     ...(puedeVerCostos && M.valorSis > 0 ? [['BALANCE EN COSTO', fmtSM(M.balance), `desaparece ${fmtM(M.faltVal)} · aparece ${fmtM(M.sobrVal)}`, M.balance < 0 ? ROJO : VERDE]] : []),
     ['CONTEOS', fmtN(D.cabsP.length), `${fmtN(M.contadas)} productos contados`, NAVY],
@@ -3702,7 +3713,7 @@ export async function generarInformePDF({D, cabIdx, nombreSuc, puedeVerCostos, c
   const notaDe = Object.fromEntries(D.porInv.map(x => [x.cab.id, x.nota?.nota || '']))
   tabla(['Fecha', 'Bodega', 'Tipo', 'Líneas', 'Exactitud', 'Nota', 'Balance uds', ...(puedeVerCostos ? ['Balance $', 'Acumulado $'] : ['Acumulado uds'])],
     (D.libro?.filas || []).map(f => {
-      const ex = f.tot.lineas ? f.tot.cuadran / f.tot.lineas * 100 : null
+      const ex = f.tot.eriN ? f.tot.eriOk / f.tot.eriN * 100 : null
       return [fechaEf(f.cab), nombreSuc(f.cab.sucursal_codigo), f.cab.tipo_inventario === 'GENERAL' ? 'General' : 'Cíclico',
         fmtN(f.tot.lineas), fmtP(ex, 0), notaDe[f.cab.id] || '', `${balFila(f.tot, 'uds') > 0 ? '+' : ''}${fmtN(balFila(f.tot, 'uds'))}`,
         ...(puedeVerCostos ? [fmtCLP(balFila(f.tot, 'valor')), fmtCLP(balAjustado(f.acum, 'valor'))] : [`${fmtN(balAjustado(f.acum, 'uds'))}`])]
@@ -3732,7 +3743,7 @@ export async function generarInformePDF({D, cabIdx, nombreSuc, puedeVerCostos, c
   // ── Cómo interpretar ──
   titulo('Cómo interpretar este informe')
   ;[
-    'Exactitud: de cada 100 productos contados, cuántos cuadraron exacto con el sistema. La meta es 90%.',
+    'Exactitud: de cada 100 productos contados, cuántos cuadraron exacto con el sistema. La meta es 95%. Desde enero de 2027 no cuentan los productos en 0 en el sistema que se contaron en 0.',
     'Desaparecen: unidades que el sistema decía tener y no estaban. Aparecen: unidades que estaban y el sistema no registraba. Balance: aparecen menos desaparecen.',
     'Balance en costo: las mismas unidades valorizadas al costo del producto. Un balance cercano a cero con mucha desaparición y aparición indica desorden de registro, no ausencia de pérdida.',
     'Cruce de código: producto que falta en un código y sobra en otro parecido en el mismo conteo; es un error de registro.',

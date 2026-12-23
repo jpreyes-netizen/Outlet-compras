@@ -34,6 +34,7 @@
 import { useState, useEffect, useMemo, useCallback, createContext, useContext } from 'react'
 import { supabase } from '../supabase'
 import { FONT } from './ui_compartida.jsx'
+import { eriResumen, muestraAmbas } from './invEri.js'
 import { DataGrid } from '../finanzas/conciliacion/DataGrid'
 
 // ── Paleta (la misma del menú de Logística) ─────────────────────────────────
@@ -112,7 +113,7 @@ export const KPIS = [
     def: 'Bajas pendientes de respaldo con más de 3 días, de cualquier fecha. Se mide al momento.' },
   { k: 'inv_eri', area: 'inv', rol: 'efect', tipo: 'pct', meta: 95, tol: 10,
     l: 'Exactitud de inventario', c: 'Exactitud', falta: 'líneas con diferencia',
-    def: 'Líneas contadas sin diferencia / líneas contadas, en inventarios cerrados con fecha de conteo en el período.' },
+    def: 'Líneas contadas sin diferencia / líneas contadas, en inventarios cerrados con fecha de conteo en el período. Desde enero de 2027 no cuentan las que estaban en 0 y se contaron en 0.' },
   { k: 'inv_resp', area: 'inv', rol: 'resp', tipo: 'pct', meta: 100, tol: 10,
     l: 'Ajustes BSALE respaldados', c: 'Ajustes respaldados', falta: 'inventarios con ajuste sin respaldo',
     def: 'Inventarios del período con diferencias cuyo ajuste o consumo en BSALE está respaldado / inventarios del período con diferencias.' },
@@ -347,9 +348,9 @@ export async function cargarPeriodo(p, fams, codigos, conRepoTotal) {
       const aj = await traerTodo(() => enSuc(supabase.from('v_inv_ajuste_pendiente')
         .select('id,sucursal_codigo,tipo_inventario,fecha,estado_respaldo,dif_neta_clp,dif_abs_clp')
         .gte('fecha', p.desde).lte('fecha', p.hasta), codigos).order('fecha').order('id'))
-      const res = await traerPorIds(t => supabase.from('v_inv_resumen').select('inventario_id,lineas_conciliadas,lineas_cuadran').in('inventario_id', t), aj.map(r => r.id))
+      const res = await traerPorIds(t => supabase.from('v_inv_resumen').select('*').in('inventario_id', t), aj.map(r => r.id))
       const m = Object.fromEntries(res.map(r => [r.inventario_id, r]))
-      return aj.map(r => ({ ...r, conc: Number(m[r.id]?.lineas_conciliadas) || 0, cuad: Number(m[r.id]?.lineas_cuadran) || 0 }))
+      return aj.map(r => { const e = eriResumen(m[r.id], r.fecha); return { ...r, conc: e.base, cuad: e.cuadran, eri0: muestraAmbas(r.fecha) ? e.limpio : null } })
     },
     bit: () => traerTodo(() => enSuc(supabase.from('v_log_bit_cumplimiento')
       .select('sucursal_codigo,fecha,obligatorio,estado_registro,validado_at,responsable_nombre')
@@ -821,8 +822,8 @@ export function fuenteDe(k, fam, per, foto, det, { hoy = hoyCL(), ahora = Date.n
     case 'inv_eri': case 'inv_resp':
       if (!d.inv) { falta = 'inv'; break }
       rows = d.inv.filter(enF).map(r => ({ id: r.id, fecha: r.fecha, suc: nomSuc(r.sucursal_codigo), inv: r.id, tipo: r.tipo_inventario === 'GENERAL' ? 'General' : 'Cíclico', conc: r.conc, cuad: r.cuad,
-        eri: r.conc ? fP(100 * r.cuad / r.conc) : '—', resp: RESP_INV[r.estado_respaldo] || r.estado_respaldo || '—', abs: Number(r.dif_abs_clp) || 0 }))
-      cols = [C_('fecha', 'Conteo', 92, { fecha: true }), C_('suc', 'Ubicación', 130), C_('inv', 'Inventario', 170), C_('tipo', 'Tipo', 84), C_('conc', 'Líneas contadas', 116, num), C_('cuad', 'Sin diferencia', 110, num), C_('eri', 'Exactitud', 90, num), C_('resp', 'Ajuste en BSALE', 150), C_('abs', 'Dif. absoluta $', 120, plata('abs'))]
+        eri: r.conc ? fP(100 * r.cuad / r.conc) : '—', eri0: r.eri0 === null ? '—' : fP(r.eri0), resp: RESP_INV[r.estado_respaldo] || r.estado_respaldo || '—', abs: Number(r.dif_abs_clp) || 0 }))
+      cols = [C_('fecha', 'Conteo', 92, { fecha: true }), C_('suc', 'Ubicación', 130), C_('inv', 'Inventario', 170), C_('tipo', 'Tipo', 84), C_('conc', 'Líneas contadas', 116, num), C_('cuad', 'Sin diferencia', 110, num), C_('eri', 'Exactitud', 90, num), C_('eri0', 'Sin las 0/0', 100, num), C_('resp', 'Ajuste en BSALE', 150), C_('abs', 'Dif. absoluta $', 120, plata('abs'))]
       break
     case 'inv_back':
       if (!ft.ajPend) { falta = 'ajPend'; break }

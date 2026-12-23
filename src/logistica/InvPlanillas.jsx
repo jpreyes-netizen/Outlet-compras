@@ -23,13 +23,14 @@ import { LOGO_B64 } from './logo_b64.js'
 import { enLotes } from './invTomaNativa.js'
 import {
   FORMA_AB, FORMA_FINAL, leerToma, armarPlanillas, avancePlanillas, formaSugerida, ordenarPlanillas,
-  resumenCategorias, lineasReconteo, costoDe, leerCantidad, motivoReconteo,
+  resumenCategorias, lineasReconteo, leerCantidad, motivoReconteo,
   CAUSAS_EXCEPCION, resumenExcepciones, faltanteAlConfirmar, lineasSinFinal,
 } from './invPlanillas.js'
 import { armarPlanillaPdf, nombrePlanillaPdf } from './invPlanillaPdf.js'
-import { guardarToma, completarCostos, leerLineas, errorToma } from './invDatos.js'
+import { guardarToma, leerLineas, errorToma } from './invDatos.js'
+import SelectorPersonas from './InvPersonas.jsx'
 import { libroAjuste } from './invExportar.js'
-import { C, S, Boton, fN, fP, fHora, norm, num, descargarExcel, useAngosto } from './invUi.jsx'
+import { C, S, Boton, fN, fP, fHora, norm, num, descargarExcel, useAngosto, cargarPdf } from './invUi.jsx'
 
 const ESTADO_PL = {
   PENDIENTE:     { l: 'Pendiente',     c: C.gris },
@@ -38,18 +39,6 @@ const ESTADO_PL = {
   REVISADA:      { l: 'Revisada',      c: C.verde },
 }
 const nombreForma = f => (f === FORMA_FINAL ? 'Cantidad final' : 'Planilla A y B')
-
-let _pdf = null
-async function cargarPdf() {
-  if (!_pdf) {
-    const [m1, m2] = await Promise.all([import('jspdf'), import('jspdf-autotable')])
-    const jsPDF = typeof m1.jsPDF === 'function' ? m1.jsPDF : typeof m1.default === 'function' ? m1.default : m1.default?.jsPDF
-    const fn = typeof m2.default === 'function' ? m2.default : typeof m2.default?.default === 'function' ? m2.default.default
-      : typeof m2.autoTable === 'function' ? m2.autoTable : null
-    _pdf = { jsPDF, autoTable: (doc, o) => (fn ? fn(doc, o) : doc.autoTable(o)) }
-  }
-  return _pdf
-}
 
 /** Genera y descarga el PDF de las planillas entregadas ([{cat, lineas}] ya numeradas). */
 export async function descargarPlanillas(inv, planillas, { sucNombre, modo = 'conteo', completo = false } = {}) {
@@ -62,7 +51,7 @@ export async function descargarPlanillas(inv, planillas, { sucNombre, modo = 'co
 // ═════════════════════════════════════════════════════════════════════
 // Digitación por planilla
 // ═════════════════════════════════════════════════════════════════════
-export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, onRecargar }) {
+export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, onRecargar, trabajadores = [] }) {
   const toma = useMemo(() => leerToma(inv.toma), [inv.toma])
   const planillas = useMemo(() => armarPlanillas(detalles, toma), [detalles, toma])
   const avance = useMemo(() => avancePlanillas(planillas), [planillas])
@@ -112,7 +101,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
     const ts = new Date().toISOString()
     const cambios = {
       [`${campo}_cantidad`]: v,
-      [`${campo}_nombre`]: v === null ? null : (conto.trim() || cu.nombre),
+      [`${campo}_nombre`]: v === null ? null : conto.trim(),
       [`${campo}_at`]: v === null ? null : ts,
       fecha_ultimo_conteo: ts,
       // Si la línea estaba confirmada en 0, digitar una cantidad deja sin efecto esa confirmación
@@ -149,9 +138,17 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
     const t = await aplicarToma(tt => { libres.forEach(([cat, f]) => { tt.planillas[cat] = { ...(tt.planillas[cat] || {}), forma: f } }) })
     if (t) setMsg(`✅ Forma sugerida aplicada a ${libres.length} planilla(s) sin digitar: A y B donde hay productos clase A, cantidad final en el resto.`)
   }
-  const guardarConto = async () => {
-    if (!pl || (pl.meta[claveConto] || '') === conto.trim()) return
-    await aplicarToma(t => { t.planillas[pl.cat] = { ...(t.planillas[pl.cat] || {}), [claveConto]: conto.trim() } })
+  // Quién contó: se elige de la lista de trabajadores. Queda en la planilla y en las líneas
+  // ya digitadas: con eso se sabe si quien cierra también contó (C6).
+  const elegirConto = async nombres => {
+    if (!pl) return
+    setConto(nombres)
+    await aplicarToma(t => { t.planillas[pl.cat] = { ...(t.planillas[pl.cat] || {}), [claveConto]: nombres } })
+    const ids = pl.lineas.filter(d => num(d[`${campo}_cantidad`]) !== null && d[`${campo}_nombre`] !== nombres).map(d => d.id)
+    if (!ids.length || !nombres) return
+    for (let i = 0; i < ids.length; i += 200) await supabase.from('log_inv_detalles').update({ [`${campo}_nombre`]: nombres }).in('id', ids.slice(i, i + 200))
+    const set = new Set(ids)
+    setDetalles(prev => prev.map(d => (set.has(d.id) ? { ...d, [`${campo}_nombre`]: nombres } : d)))
   }
   const terminar = async () => {
     if (!pl) return
@@ -267,7 +264,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
         stock_sistema: Number(prod?.stock_actual) || 0,
         costo_unitario: costo, precio_costo_ref: costo, tiene_precio_real: costo > 0,
         stock_fisico: null,
-        [`${campo}_cantidad`]: cant, [`${campo}_nombre`]: conto.trim() || cu.nombre, [`${campo}_at`]: ts,
+        [`${campo}_cantidad`]: cant, [`${campo}_nombre`]: conto.trim(), [`${campo}_at`]: ts,
         obs_contador: 'Producto encontrado: no estaba en la planilla', obs_contador_nombre: cu.nombre, obs_contador_at: ts,
         fecha_ultimo_conteo: ts,
       }
@@ -500,9 +497,8 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
                   )}
                   <div style={{ flex: 1, minWidth: 200 }}>
                     <div style={{ fontSize: 10.5, fontWeight: 700, color: C.slate, marginBottom: 3 }}>{esFinal ? 'PAREJA QUE CONTÓ' : `QUIÉN CONTÓ LA PLANILLA ${colReal}`}</div>
-                    <input style={{ ...S.input, width: '100%', boxSizing: 'border-box' }} placeholder="Nombre(s) de la hoja firmada" value={conto}
-                      disabled={terminada} onChange={e => setConto(e.target.value)} onBlur={guardarConto} />
-                    <div style={{ fontSize: 10.5, color: C.slate, marginTop: 3 }}>Digita: {cu.nombre}</div>
+                    <SelectorPersonas valor={conto} onCambio={elegirConto} trabajadores={trabajadores} dis={terminada || ocupado} falta texto={esFinal ? 'Agregar a la pareja' : 'Agregar a quien contó'} />
+                    <div style={{ fontSize: 11, color: conto ? C.slate : C.rojo, fontWeight: conto ? 400 : 700, marginTop: 4 }}>{conto ? `Digita: ${cu.nombre}` : 'Primero indica quién contó: aparece en la hoja firmada.'}</div>
                   </div>
                 </div>
                 <div style={{ fontSize: 11.5, color: C.slate, marginBottom: 8, lineHeight: 1.5 }}>
@@ -536,7 +532,7 @@ export default function InvDigitacion({ inv, detalles, setDetalles, cu, onToma, 
                             </td>
                             <td style={{ ...S.td, textAlign: 'center' }}>
                               <input ref={el => { if (el) refs.current[d.id] = el; else delete refs.current[d.id] }}
-                                inputMode="decimal" value={valor} disabled={terminada} placeholder="—"
+                                inputMode="decimal" value={valor} disabled={terminada || !conto} placeholder="—"
                                 onChange={e => setBorr(p => ({ ...p, [d.id]: e.target.value.replace(/[^0-9.,]/g, '') }))}
                                 onBlur={e => { if (borr[d.id] !== undefined) guardarValor(d, e.target.value) }}
                                 onKeyDown={e => alTeclear(e, i)}
@@ -794,7 +790,7 @@ export function InvImprimirPlanillas({ inv, cu, sucs = [], detalles = [], onClos
 // ═════════════════════════════════════════════════════════════════════
 // Conciliación por categoría, hoja de reconteo y ajuste para BSALE (R3, R6)
 // ═════════════════════════════════════════════════════════════════════
-export function InvResumenCategorias({ inv, detalles = [], setDetalles = null, cu, sucs = [], puedeOp = false, catSel = null, onCat, onToma }) {
+export function InvResumenCategorias({ inv, detalles = [], cu, sucs = [], puedeOp = false, catSel = null, onCat, onToma }) {
   const [abierto, setAbierto] = useState(true)
   const [msg, setMsg] = useState('')
   const [ocupado, setOcupado] = useState(false)
@@ -807,16 +803,6 @@ export function InvResumenCategorias({ inv, detalles = [], setDetalles = null, c
     faltUds: a.faltUds + f.faltUds, faltMonto: a.faltMonto + f.faltMonto, sobUds: a.sobUds + f.sobUds, sobMonto: a.sobMonto + f.sobMonto, neto: a.neto + f.neto }),
     { lineas: 0, contadas: 0, sinContar: 0, reconteo: 0, faltUds: 0, faltMonto: 0, sobUds: 0, sobMonto: 0, neto: 0 })
   const enConciliacion = inv.estado === 'CONCILIACION'
-  const sinCosto = detalles.filter(d => !(costoDe(d) > 0) && num(d.stock_fisico) > 0)
-  const completar = async () => {
-    setOcupado(true)
-    try {
-      const r = await completarCostos(inv, detalles)
-      if (setDetalles) setDetalles(r.lineas)
-      setMsg(`✅ ${r.completadas} línea(s) valorizadas con su último costo conocido${r.sinCosto ? ` · ${r.sinCosto} sin ningún costo registrado: ingrésalo a mano o corrígelo en BSALE` : ''}.`)
-    } catch (e) { setMsg('❌ ' + e.message) }
-    finally { setOcupado(false) }
-  }
 
   const hojaReconteo = async cat => {
     const p = planillas.find(x => x.cat === cat)
@@ -864,8 +850,6 @@ export function InvResumenCategorias({ inv, detalles = [], setDetalles = null, c
           {abierto ? '▾' : '▸'} Resumen por categoría · {filas.length} {filas.length === 1 ? 'categoría' : 'categorías'}{enConciliacion ? ` · ${filas.filter(f => f.revisada).length} ${filas.filter(f => f.revisada).length === 1 ? 'revisada' : 'revisadas'}` : ''}
         </div>
         {catSel && <Boton chico lleno={false} color={C.gris} onClick={() => onCat(null)}>✕ Quitar filtro: {catSel}</Boton>}
-        {puedeOp && sinCosto.length > 0 && setDetalles && <Boton chico lleno={false} color={C.rojo} dis={ocupado} onClick={completar}
-          title="Productos que aparecieron en el conteo y no tienen costo en la foto: usa el último costo conocido">Completar {sinCosto.length} costo(s) faltante(s)</Boton>}
         {enConciliacion && puedeOp && <Boton chico lleno={false} color={C.ambar} dis={ocupado || tot.reconteo + tot.sinContar === 0} onClick={hojaReconteoTodas}>🖨️ Hojas de reconteo</Boton>}
         {puedeOp && (
           <Boton chico color={C.verde} dis={ocupado || !detalles.length} onClick={exportar}
@@ -934,10 +918,10 @@ export function InvResumenCategorias({ inv, detalles = [], setDetalles = null, c
 // ═════════════════════════════════════════════════════════════════════
 // Reconteo: un solo lugar y una sola cantidad por línea (ensayo 15-12)
 // ═════════════════════════════════════════════════════════════════════
-export function InvReconteo({ inv, detalles = [], setDetalles, cu, sucs = [], puedeOp = false }) {
+export function InvReconteo({ inv, detalles = [], setDetalles, sucs = [], puedeOp = false, trabajadores = [] }) {
   const toma = useMemo(() => leerToma(inv.toma), [inv.toma])
   const planillas = useMemo(() => ordenarPlanillas(detalles, toma), [detalles, toma])
-  const [quien, setQuien] = useState(cu?.nombre || '')
+  const [quien, setQuien] = useState('')         // se elige: el nombre de quien digita no es el de quien recontó
   const [borr, setBorr] = useState({})
   const [msg, setMsg] = useState('')
   const [ocupado, setOcupado] = useState(false)
@@ -958,7 +942,7 @@ export function InvReconteo({ inv, detalles = [], setDetalles, cu, sucs = [], pu
     const v = leerCantidad(texto)
     if (v === null) { setBorr(p => { const n = { ...p }; delete n[d.id]; return n }); return }
     if (!Number.isFinite(v) || v < 0) { setMsg(`⚠️ Línea ${d.n}: cantidad no válida.`); return }
-    if (quien.trim().length < 3) { setMsg('⚠️ Escribe quién recontó antes de ingresar cantidades.'); return }
+    if (!quien) { setMsg('⚠️ Primero indica quién recontó.'); return }
     const ts = new Date().toISOString()
     const cambios = { stock_fisico: v, reconteo_cantidad: v, reconteo_by: quien.trim(), reconteo_at: ts, requiere_reconteo: false, reconteo_completado: true, fecha_ultimo_conteo: ts }
     const { error } = await supabase.from('log_inv_detalles').update(cambios).eq('id', d.id)
@@ -999,7 +983,7 @@ export function InvReconteo({ inv, detalles = [], setDetalles, cu, sucs = [], pu
           </div>
           <div>
             <div style={{ fontSize: 10.5, fontWeight: 700, color: C.slate, marginBottom: 3 }}>QUIÉN RECONTÓ</div>
-            <input style={{ ...S.input, width: 220 }} value={quien} disabled={!puedeOp} onChange={e => setQuien(e.target.value)} placeholder="Nombre(s)" />
+            <SelectorPersonas valor={quien} onCambio={v => { setQuien(v); setMsg('') }} trabajadores={trabajadores} dis={!puedeOp} falta={nPend > 0} texto="Agregar a quien recontó" />
           </div>
           {puedeOp && <Boton chico lleno={false} color={C.ambar} dis={ocupado || !nPend} onClick={imprimir}>🖨️ Hojas de reconteo</Boton>}
         </div>
@@ -1017,7 +1001,7 @@ export function InvReconteo({ inv, detalles = [], setDetalles, cu, sucs = [], pu
                 <span style={{ display: 'block', fontSize: chico ? 14 : 13, fontWeight: 600, lineHeight: 1.35 }}>{d.producto}</span>
                 <span style={{ display: 'block', fontSize: 11, color: C.slate }}>{d.sku} · <strong style={{ color: C.ambar }}>{motivoReconteo(d, toma)}</strong></span>
               </span>
-              <input ref={el => { if (el) refs.current[d.id] = el; else delete refs.current[d.id] }} inputMode="decimal" disabled={!puedeOp} placeholder="Cantidad" aria-label={`Reconteo de ${d.producto}`}
+              <input ref={el => { if (el) refs.current[d.id] = el; else delete refs.current[d.id] }} inputMode="decimal" disabled={!puedeOp || !quien} placeholder="Cantidad" aria-label={`Reconteo de ${d.producto}`}
                 value={borr[d.id] ?? ''} onChange={e => setBorr(x => ({ ...x, [d.id]: e.target.value.replace(/[^0-9.,]/g, '') }))}
                 onBlur={e => guardar(d, e.target.value)} onKeyDown={e => alTeclear(e, d)}
                 style={{ ...S.input, width: chico ? 96 : 110, height: chico ? 46 : 36, textAlign: 'center', fontSize: chico ? 18 : 15, fontWeight: 700, flexShrink: 0, borderColor: borr[d.id] ? C.ambar : C.line }} />
@@ -1099,13 +1083,13 @@ export function InvExcepciones({ inv, detalles = [], cu, esAdmin = false, onToma
       )}
       {e.validada ? (
         <div style={{ marginTop: 8, fontSize: 12, fontWeight: 600, color: C.verde }}>✅ Validadas por {e.validada.por} el {fHora(e.validada.at)}: "{e.validada.comentario}"</div>
-      ) : inv.estado === 'CERRADO' ? null : esAdmin ? (
+      ) : inv.estado === 'CERRADO' ? <div style={{ marginTop: 8, fontSize: 12, fontWeight: 600, color: C.ambar }}>Las valida el Director al dar conforme en la revisión.</div> : esAdmin ? (
         <div style={{ display: 'flex', gap: 8, marginTop: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           <input style={{ ...S.input, flex: 1, minWidth: 260 }} placeholder="Comentario de validación del Director (obligatorio, mínimo 15 caracteres)" value={comentario} onChange={ev => setComentario(ev.target.value)} />
           <Boton chico color={C.morado} dis={ocupado || comentario.trim().length < 15} onClick={validar}>Validar excepciones</Boton>
         </div>
       ) : (
-        <div style={{ marginTop: 8, fontSize: 12, fontWeight: 600, color: C.ambar }}>Pendiente: el Director de Operaciones debe validarlas con comentario antes de cerrar. Después se cuentan en un cíclico aparte.</div>
+        <div style={{ marginTop: 8, fontSize: 12, fontWeight: 600, color: C.ambar }}>No frenan el cierre: quedan en revisión del Director y se cuentan después en un cíclico aparte.</div>
       )}
       {msg && <div style={{ marginTop: 6, fontSize: 12, fontWeight: 600, color: C.rojo }}>{msg}</div>}
     </div>
