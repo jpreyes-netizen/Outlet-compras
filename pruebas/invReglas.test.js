@@ -55,6 +55,13 @@ test('C6 · quien contó o recontó no cierra; quien solo digitó cierra, pero n
   assert.deepEqual([otro.puedeCerrar, otro.puedeAutorizar, otro.puedeRevisar], [true, true, true])
   assert.equal(permisosPersona({ ...inv, cerrado_por: 'Juan Otro' }, ls, 'Juan Otro').puedeRevisar, false)
 })
+test('C6 · la pareja escrita con guion se reconoce; confirmar en 0 no impide cerrar', () => {
+  const inv = { toma: { planillas: { PISOS: { pareja: 'Ana Soto- Luis Vera', f: { por: 'Pía Rojas' } } } } }
+  const cero = [L(1, 4, 0, 1, { reconteo_by: 'Pía Rojas', reconteo_completado: true, reconteo_cantidad: 0 })]
+  assert.equal(permisosPersona(inv, cero, 'ANA SOTO').puedeCerrar, false); assert.equal(permisosPersona(inv, cero, 'Luis Vera').puedeCerrar, false)
+  const pia = permisosPersona(inv, cero, 'Pía Rojas')
+  assert.deepEqual([pia.puedeCerrar, pia.puedeAutorizar], [true, false])
+})
 test('C6 · un nombre suelto no basta para decir que es la misma persona', () => {
   assert.equal(mismaPersona('Ana', 'Ana Soto'), false); assert.equal(mismaPersona('Ana Soto', 'Ana Díaz'), false)
   assert.equal(mismaPersona('CRISTIAN DIAZ', 'Cristian Díaz'), true); assert.equal(mismaPersona('Ana Soto', 'Ana Soto Díaz'), true)
