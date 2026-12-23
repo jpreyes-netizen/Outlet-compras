@@ -4,25 +4,31 @@ import{supabase,signIn,signOut,getSession}from'./supabase'
 import * as XLSX from 'xlsx'
 import jsPDF from 'jspdf'
 import autoTablePlugin from 'jspdf-autotable'
-import{FinanzasApp}from'./finanzas/FinanzasApp'
 import{AppHub}from'./finanzas/AppHub'
-import{AdminApp}from'./admin/AdminApp'
-import{PostventaApp}from'./postventa/PostventaApp'
-import{RrhhApp}from'./rrhh/RrhhApp'
 import{deepLink}from'./core/deeplink'
-import{InventarioApp}from'./inventario/InventarioApp'
-import{AgenteApp}from'./agente/AgenteApp'
-import{ProyectosApp,PmoGestion}from'./proyectos/ProyectosApp'
-import{LogisticaApp}from'./logistica/LogisticaApp'
-import{ComercialApp}from'./comercial/ComercialApp'
-import{ProcesosApp}from'./procesos/ProcesosApp'
-import{ComprasOpApp}from'./compras_op/ComprasOpApp'
+import{porPartes,MarcoApp}from'./core/cargaPorApp'
 import{OCFacturasLibro}from'./OCFacturasLibro'
 import{CostosRealesTab}from'./CostosRealesTab'
 import{QuiebresAbast,useQuiebresPendientes,useQuiebresSku,SENAL_COLOR}from'./QuiebresAbast'
 import{MenuSuperior,MenuMovil,menuVisible}from'./components/MenuErp'
 import{DataGrid}from'./finanzas/conciliacion/DataGrid'
 import{ResponsiveContainer as RcResp,LineChart as RcLineChart,Line as RcLine,BarChart as RcBarChart,Bar as RcBar,XAxis as RcX,YAxis as RcY,CartesianGrid as RcGrid,Tooltip as RcTip,ReferenceLine as RcRef,ComposedChart as RcComposed}from'recharts'
+
+/* ═══ APLICACIONES ═══ Cada una se baja al entrar (23-dic-2026, F14). Abastecimiento es este archivo. */
+const FinanzasApp=porPartes(()=>import('./finanzas/FinanzasApp'),'FinanzasApp')
+const AdminApp=porPartes(()=>import('./admin/AdminApp'),'AdminApp')
+const PostventaApp=porPartes(()=>import('./postventa/PostventaApp'),'PostventaApp')
+const RrhhApp=porPartes(()=>import('./rrhh/RrhhApp'),'RrhhApp')
+const InventarioApp=porPartes(()=>import('./inventario/InventarioApp'),'InventarioApp')
+const AgenteApp=porPartes(()=>import('./agente/AgenteApp'),'AgenteApp')
+const ProyectosApp=porPartes(()=>import('./proyectos/ProyectosApp'),'ProyectosApp')
+const PmoGestion=porPartes(()=>import('./proyectos/ProyectosApp'),'PmoGestion')
+const LogisticaApp=porPartes(()=>import('./logistica/LogisticaApp'),'LogisticaApp')
+const ComercialApp=porPartes(()=>import('./comercial/ComercialApp'),'ComercialApp')
+const ProcesosApp=porPartes(()=>import('./procesos/ProcesosApp'),'ProcesosApp')
+const ComprasOpApp=porPartes(()=>import('./compras_op/ComprasOpApp'),'ComprasOpApp')
+// La última aplicación usada (o la del enlace) empieza a bajar mientras se revisa la sesión.
+try{({finanzas:FinanzasApp,admin:AdminApp,postventa:PostventaApp,rrhh:RrhhApp,inventario:InventarioApp,agente:AgenteApp,proyectos:ProyectosApp,logistica:LogisticaApp,comercial:ComercialApp,procesos:ProcesosApp,compras_op:ComprasOpApp})[deepLink?.app||localStorage.getItem("outlet_app_actual")]?.precargar()}catch(e){}
 
 /* ═══ HELPERS ═══ */
 const fmt=n=>new Intl.NumberFormat("es-CL",{style:"currency",currency:"CLP",maximumFractionDigits:0}).format(n||0)
@@ -707,18 +713,18 @@ export default function App(){
 
   if(cu&&!appActual)return<AppHub cu={cu} onSelect={v=>{setAppActual(v);try{localStorage.setItem("outlet_app_actual",v)}catch(e){}}} onLogout={async()=>{try{await signOut()}catch(e){}try{localStorage.removeItem("erp_cu_id")}catch(e){}try{localStorage.removeItem("outlet_app_actual")}catch(e){}setCu(null);setAppActual(null)}}/>
 
-  if(appActual==="finanzas")return<FinanzasApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/>
+  if(appActual==="finanzas")return<MarcoApp><FinanzasApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/></MarcoApp>
 
-  if(appActual==="admin")return<AdminApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/>
-  if(appActual==="postventa")return<PostventaApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/>
-  if(appActual==="rrhh")return<RrhhApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/>
-  if(appActual==="inventario")return<InventarioApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/>
-  if(appActual==="agente")return<AgenteApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/>
-  if(appActual==="proyectos")return<ProyectosApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/>
-  if(appActual==="logistica")return<LogisticaApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/>
-  if(appActual==="comercial")return<ComercialApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/>
-  if(appActual==="procesos")return<ProcesosApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/>
-  if(appActual==="compras_op")return<ComprasOpApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/>
+  if(appActual==="admin")return<MarcoApp><AdminApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/></MarcoApp>
+  if(appActual==="postventa")return<MarcoApp><PostventaApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/></MarcoApp>
+  if(appActual==="rrhh")return<MarcoApp><RrhhApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/></MarcoApp>
+  if(appActual==="inventario")return<MarcoApp><InventarioApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/></MarcoApp>
+  if(appActual==="agente")return<MarcoApp><AgenteApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/></MarcoApp>
+  if(appActual==="proyectos")return<MarcoApp><ProyectosApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/></MarcoApp>
+  if(appActual==="logistica")return<MarcoApp><LogisticaApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/></MarcoApp>
+  if(appActual==="comercial")return<MarcoApp><ComercialApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/></MarcoApp>
+  if(appActual==="procesos")return<MarcoApp><ProcesosApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/></MarcoApp>
+  if(appActual==="compras_op")return<MarcoApp><ComprasOpApp cu={cu} setAppActual={v=>{setAppActual(v);try{if(v)localStorage.setItem("outlet_app_actual",v);else localStorage.removeItem("outlet_app_actual")}catch(e){}}}/></MarcoApp>
 
   if(!cmpListo)return<div style={{minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",background:"#F4F5F7"}}><div style={{textAlign:"center"}}><div style={{fontSize:26,marginBottom:8}}>📦</div><div style={{fontSize:18,fontWeight:700,color:"#1C1C1E"}}>Abastecimiento</div><div style={{fontSize:13,color:"#6E6E73",marginTop:4}}>Cargando datos…</div></div></div>
 
@@ -766,7 +772,7 @@ export default function App(){
     {tab==="nueva"&&<SolView cart={cart} setCart={setCart} provs={provs} users={users} sucursales={sucursales} cu={cu} setOcs={setOcs} addFirma={addFirma} goOC={()=>setTab("ordenes")} ocs={ocs} config={config} notificarFlujo={notificarFlujo} v2App={v2App}/>}
     {tab==="ordenes"&&<OCListView ocs={ocs} firmas={firmas} pagos={pagos} updOC={updOC} addFirma={addFirma} setDet={setDet} cu={cu} h={h} provs={provs} setOcs={setOcs} notificarFlujo={notificarFlujo} ROL_POR_ESTADO={ROL_POR_ESTADO}/>}
     {tab==="flujograma"&&<FlujogramaView ocs={ocs} provs={provs} sucursales={sucursales} users={users} setDet={setDet}/>}
-    {tab==="gestion"&&<PmoGestion cu={cu} area="negocios"/>}
+    {tab==="gestion"&&<MarcoApp chico><PmoGestion cu={cu} area="negocios"/></MarcoApp>}
     {tab==="config"&&<ConfigView config={config} saveConfig={saveConfig} params={params} setParams={setParams} paramsABCD={paramsABCD} setParamsABCD={setParamsABCD} provs={provs} setProvs={setProvs} users={users} setUsers={setUsers} sucursales={sucursales} setSucursales={setSucursales} h={h} configTab={configTab} setConfigTab={setConfigTab} loadAll={loadAll} cu={cu}/>}
 
     <FichaOC show={!!det} onClose={()=>setDet(null)} oc={det} provs={provs}>{det&&<ErrBound zona={`detalle de ${det.id}`}><OCDetView key={det.id} oc={det} firmas={firmas.filter(f=>f.oc_id===det.id)} pagos={pagos.filter(p=>p.oc_id===det.id)} provs={provs} updOC={updOC} addFirma={addFirma} setPagos={setPagos} close={()=>{setDet(null);loadAll()}} cu={cu} h={h} config={config} notificarFlujo={notificarFlujo} ROL_POR_ESTADO={ROL_POR_ESTADO} setTab={setTab}/></ErrBound>}</FichaOC>
