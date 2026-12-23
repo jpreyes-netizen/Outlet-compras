@@ -21,6 +21,7 @@
 
 import React, { useState } from 'react'
 import { supabase } from '../supabase'
+import { leerDirectorInv, useDirectorInv, puedeSobreCerrado, MSG_SOLO_DIRECTOR } from './InvAnular.jsx'
 
 const CF = {
   navy:'#16213E', ink:'#1C1C1E', slate:'#6E6E73', line:'#DADADF',
@@ -121,6 +122,7 @@ export async function corregirFechaInventario({ inv, cu, nueva, motivo, sb = sup
   if (cu?.rol !== 'admin' || cu?._simulado)
     throw new Error('Solo un administrador de Logística puede corregir la fecha.')
   if (inv.estado !== 'CERRADO') throw new Error('Solo se corrige la fecha de inventarios cerrados.')
+  if (!puedeSobreCerrado(cu, await leerDirectorInv(sb))) throw new Error(MSG_SOLO_DIRECTOR)
 
   const campo  = inv.fecha_ejecucion_real ? 'fecha_ejecucion_real' : 'fecha_planificada'
   const actual = String(inv[campo] || '').slice(0, 10)
@@ -183,8 +185,9 @@ export default function InvCorregirFecha({ inv, cu, onCorregida }) {
   const [motivo, setMotivo]       = useState('')
   const [error, setError]         = useState('')
   const [guardando, setGuardando] = useState(false)
+  const dirId = useDirectorInv()
 
-  if (cu?.rol !== 'admin' || cu?._simulado || inv?.estado !== 'CERRADO') return null
+  if (inv?.estado !== 'CERRADO' || !puedeSobreCerrado(cu, dirId)) return null
 
   const campo   = inv.fecha_ejecucion_real ? 'fecha_ejecucion_real' : 'fecha_planificada'
   const actual  = String(inv[campo] || '').slice(0, 10)
@@ -206,7 +209,7 @@ export default function InvCorregirFecha({ inv, cu, onCorregida }) {
     <div style={{ marginTop:6 }}>
       <button type="button" style={btn('link')}
         onClick={() => { setNueva(actual); setMotivo(''); setError(''); setAbierto(true) }}
-        title="Solo administradores de Logística. El cambio queda en el historial del inventario.">
+        title="Solo el Director de Operaciones. El cambio queda en el historial del inventario.">
         Corregir fecha
       </button>
     </div>

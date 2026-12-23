@@ -28223,7 +28223,7 @@ function InvImportadorHistorico({cu, sucs, onBack, onImportado}) {
       if (anulado) {
         try {
           if (cabCreada) await supabase.from('log_inv_cabeceras').delete().eq('id', newId) // sus líneas caen en cascada
-          await restaurarInventario({ inv: {...ant, estado:'ANULADO'}, cu,
+          await restaurarInventario({ inv: {...ant, estado:'ANULADO', reemplazado_por:newId}, cu,
             motivo: `Se deshace el reemplazo: falló la carga de ${newId}` })
           txt += ` · ${ant.id} se restauró y sigue vigente.`
         } catch (eR) {
