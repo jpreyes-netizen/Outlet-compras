@@ -13,10 +13,10 @@
 //   · Hojas de conteo firmadas (1, 2 y 3 en limpio)   siempre
 //   · Hojas de reconteo                                 si hubo líneas recontadas
 //   · Excel Reposición de stock usado para cuadrar      si se registró la cuadratura de la foto
-//   · Checklist de pre-inventario en papel              siempre
+//   · Checklist de pre-inventario                       en el ERP o, si se hizo en papel, el archivo
 //   · Comprobantes BSALE (recepción y consumo)          según sobrantes y faltantes;
 //                                                       se toman de "Respaldo del ajuste"
-//   · Informe de cierre                                 siempre
+//   · Informe de cierre                                 en el ERP o como archivo
 //
 // Plazo: días hábiles de Outlet (no se trabaja domingo ni los días de la tabla
 // feriados con opera = false: irrenunciables, 17-sep, 24 y 31-dic).
@@ -46,7 +46,7 @@ export const REQUISITOS = [
   { k: 'hojas_conteo',   l: 'Hojas de conteo firmadas (1, 2 y 3 en limpio)', doc: 'hojas_conteo' },
   { k: 'hojas_reconteo', l: 'Hojas de reconteo', doc: 'hojas_reconteo', na: 'no hubo reconteo' },
   { k: 'reporte_stock',  l: 'Excel Reposición de stock usado para cuadrar la foto', doc: 'reporte_stock', na: 'no se registró cuadratura' },
-  { k: 'checklist',      l: 'Checklist de pre-inventario en papel', doc: 'checklist' },
+  { k: 'checklist',      l: 'Checklist de pre-inventario', doc: 'checklist' },
   { k: 'comprobantes',   l: 'Comprobantes BSALE (recepción y consumo)', na: 'sin diferencias' },
   { k: 'informe_cierre', l: 'Informe de cierre del jefe de bodega', doc: 'informe_cierre' },
 ]
@@ -169,6 +169,9 @@ export function evaluarCierre(inv, ctx = {}) {
     if (r.k === 'comprobantes') {
       return { ...r, aplica: true, ok: bsale.ok, at: bsale.at, archivos: [], falta: bsale.falta, avisos: bsale.avisos || [], fuente: 'Respaldo del ajuste' }
     }
+    // Hecho en el ERP: el informe del jefe enviado y el checklist digital no se suben en papel (D4 y D6)
+    const enErp = r.k === 'informe_cierre' ? leerToma(inv?.toma).informe?.enviado_at : r.k === 'checklist' && inv?.checklist_pre_completado ? inv.checklist_completado_at : null
+    if (enErp) return { ...r, aplica: true, ok: true, at: enErp, archivos: [], fuente: r.k === 'informe_cierre' ? 'Enviado en el ERP' : 'Completado en el ERP' }
     const archivos = docs.filter(d => contenidoDe(d).has(r.doc))
       .sort((a, b) => String(a.subido_at || '').localeCompare(String(b.subido_at || '')))
     return { ...r, aplica: true, ok: archivos.length > 0, at: archivos[0]?.subido_at || null, archivos }

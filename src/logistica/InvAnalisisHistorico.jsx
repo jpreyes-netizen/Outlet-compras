@@ -6,7 +6,7 @@
 //   · PÉRDIDA (bruto)  Σ |diferencia| × costo, sólo faltantes
 //   · NETO             sobrantes − faltantes (si ≈ 0 con bruto alto, hay
 //                      errores que se compensan, no pérdida real)
-//   · ERI %            SKUs que cuadran / SKUs contados
+//   · ERI %            SKUs que cuadran / SKUs contados (regla en invEri.js)
 //   · UNIDADES         diferencia en unidades
 //
 // Pestañas adicionales:
@@ -19,6 +19,8 @@
 import React, { useState, useEffect } from 'react'
 import { supabase } from '../supabase'
 import { css, Bt } from './ui_compartida.jsx'
+import { entraEnEri, ERI_META, ERI_MINIMO } from './invEri.js'
+import { esParcial } from './invAlcance.js'
 
 const MES_L = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic']
 const fmtCLP = (n) => n == null || isNaN(Number(n)) ? '—'
@@ -39,7 +41,7 @@ const td = { padding: '6px 8px', fontSize: 11.5, borderBottom: '1px solid #F4F5F
 
 const METRICAS = {
   balance:  { l: 'BALANCE $ · uds',  hint: 'Qué faltó y qué sobró, en plata y en unidades. ▼ rojo = falta · ▲ verde = sobra' },
-  eri:      { l: 'ERI %',            hint: 'Líneas que cuadran exacto sobre líneas contadas. Estándar de clase mundial: ≥95%' },
+  eri:      { l: 'ERI %',            hint: 'Líneas que cuadran exacto sobre líneas contadas. Meta: 90 %. Desde enero de 2027 no cuentan las que estaban en 0 y se contaron en 0' },
   merma:    { l: 'MERMA %',          hint: 'Pérdida neta por cada $100 de inventario contado. Comparable entre meses de distinta cobertura' },
   descuadre:{ l: 'DESCUADRE %',      hint: 'Faltantes MÁS sobrantes sobre el inventario contado. Mide el desorden total del registro: el neto puede dar 0 con la mitad del stock mal anotado' },
 }
@@ -66,7 +68,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
       // Cabeceras: sin inventarios de prueba
       const { data: c, error: e1 } = await supabase.from('log_inv_cabeceras')
         .select('id,sucursal_codigo,sucursal_nombre,tipo_inventario,estado,fecha_planificada,' +
-                'fecha_corte_stock,fecha_ejecucion_real,created_at,categoria_asignada,es_prueba,es_historico,foto_bsale_skus')
+                'fecha_corte_stock,fecha_ejecucion_real,created_at,categoria_asignada,es_prueba,es_historico,foto_bsale_skus,alcance:toma->alcance')
         .or('es_prueba.is.null,es_prueba.eq.false')
         .neq('estado', 'ANULADO')   // los anulados no cuentan en el análisis
         .limit(5000)
@@ -108,6 +110,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
   const cabsFil = cabs.filter(c => {
     if (sucSel !== 'todas' && c.sucursal_codigo !== sucSel) return false
     if (soloCerrados && String(c.estado || '').toUpperCase() !== 'CERRADO') return false
+    if (esParcial(c)) return false   // los parciales se miden aparte: Análisis › Exactitud › Tipo
     return true
   })
   const cabById = {}; cabsFil.forEach(c => { cabById[c.id] = c })
@@ -117,7 +120,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
   const mesLabel = (k) => { const [y, m] = k.split('-'); return `${MES_L[Number(m) - 1]} ${y.slice(2)}` }
 
   // Matriz tipología × mes
-  const vacio = () => ({ lineas: 0, contadas: 0, cuadran: 0, perdida: 0, sobrante: 0, uds: 0, udsF: 0, udsS: 0, sinCosto: 0, valorInv: 0 })
+  const vacio = () => ({ lineas: 0, contadas: 0, cuadran: 0, perdida: 0, sobrante: 0, uds: 0, udsF: 0, udsS: 0, sinCosto: 0, valorInv: 0, eriN: 0, eriOk: 0 })
   const mat = {}, totMes = {}, tot = vacio()
   meses.forEach(m => { totMes[m] = vacio() })
 
@@ -136,6 +139,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
       o.valorInv += Number(d.total_neto_inventario || 0)
       if (!contada) return
       o.contadas++
+      if (entraEnEri(d, `${m}-01`)) { o.eriN++; if (dif === 0) o.eriOk++ }
       if (dif === 0) { o.cuadran++; return }
       o.uds += dif
       if (dif < 0) o.udsF += Math.abs(dif); else o.udsS += dif
@@ -149,7 +153,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
     if (metrica === 'balance')   return c.sobrante - c.perdida
     if (metrica === 'merma')     return c.valorInv > 0 ? ((c.perdida - c.sobrante) / c.valorInv * 100) : null
     if (metrica === 'descuadre') return c.valorInv > 0 ? ((c.perdida + c.sobrante) / c.valorInv * 100) : null
-    return c.contadas > 0 ? Math.round(c.cuadran / c.contadas * 100) : null
+    return c.eriN > 0 ? Math.round(c.eriOk / c.eriN * 100) : null
   }
 
   const fmtCelda = (v) => {
@@ -161,7 +165,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
   }
   const colorCelda = (v, c) => {
     if (v === null || v === undefined) return '#C9CDD4'
-    if (metrica === 'eri')       return v >= 95 ? '#248A3D' : v >= 85 ? '#B25E09' : '#C93400'
+    if (metrica === 'eri')       return v >= ERI_META ? '#248A3D' : v >= ERI_MINIMO ? '#B25E09' : '#C93400'
     if (metrica === 'merma')     return v <= 0 ? '#248A3D' : v <= 1 ? '#248A3D' : v <= 3 ? '#B25E09' : '#C93400'
     if (metrica === 'descuadre') return v <= 2 ? '#248A3D' : v <= 6 ? '#B25E09' : '#C93400'
     return v > 0 ? '#248A3D' : v < 0 ? '#C93400' : '#767A83'   // balance: neto
@@ -222,14 +226,14 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
   // Es la lectura que antes había que deducir mirando tres columnas a la vez.
   const diagnosticar = (tip) => {
     const g = Object.values(mat[tip] || {}).reduce((a, c) => ({
-      contadas: a.contadas + c.contadas, cuadran: a.cuadran + c.cuadran,
+      contadas: a.contadas + c.contadas, cuadran: a.cuadran + c.cuadran, eriN: a.eriN + c.eriN, eriOk: a.eriOk + c.eriOk,
       perdida: a.perdida + c.perdida, sobrante: a.sobrante + c.sobrante,
-    }), { contadas: 0, cuadran: 0, perdida: 0, sobrante: 0 })
+    }), { contadas: 0, cuadran: 0, eriN: 0, eriOk: 0, perdida: 0, sobrante: 0 })
     if (g.contadas === 0) return { l: 'sin conteo', c: '#C9CDD4', bg: 'transparent', det: 'No se ha contado esta tipología' }
-    const eri = g.cuadran / g.contadas * 100
+    const eri = g.eriN ? g.eriOk / g.eriN * 100 : 100
     const compensa = g.perdida > 0 ? g.sobrante / g.perdida : 0
     const netoT = g.sobrante - g.perdida
-    if (eri >= 95 && Math.abs(netoT) < 200000)
+    if (eri >= ERI_META && Math.abs(netoT) < 200000)
       return { l: 'SANO', c: '#248A3D', bg: '#1E7A4412', det: 'Registro confiable, sin desvío relevante' }
     if (compensa >= 0.6)
       return { l: 'ERROR DE SKU', c: '#6941C6', bg: '#6941C615',
@@ -237,7 +241,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
     if (g.perdida > 0 && compensa < 0.25 && g.perdida >= 500000)
       return { l: 'PÉRDIDA REAL', c: '#C93400', bg: '#B4231812',
                det: 'Faltantes sin sobrantes que los expliquen: la mercadería no está. Revisar despachos sin registrar, mermas no declaradas y accesos.' }
-    if (eri < 85)
+    if (eri < ERI_MINIMO)
       return { l: 'REGISTRO DÉBIL', c: '#B25E09', bg: '#B25E0912',
                det: `Solo ${Math.round(eri)}% de las líneas cuadra, con impacto bajo. Suele ser unidad de medida (metros vs tiras) o conteo apurado.` }
     return { l: 'REVISAR', c: '#767A83', bg: '#F7F8FA', det: 'Patrón mixto, conviene mirar el detalle' }
@@ -274,7 +278,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
   const fondoCelda = (v, c) => {
     if (v === null || v === undefined || !c || c.contadas === 0) return 'transparent'
     let sev = 0
-    if (metrica === 'eri') sev = v >= 95 ? 0 : v >= 85 ? 0.35 : v >= 70 ? 0.6 : 1
+    if (metrica === 'eri') sev = v >= ERI_META ? 0 : v >= 80 ? 0.35 : v >= ERI_MINIMO ? 0.6 : 1
     else if (metrica === 'merma' || metrica === 'descuadre') sev = Math.min(1, Math.abs(v) / (metrica === 'descuadre' ? 10 : 5))
     else {
       const maxAbs = Math.max(...Object.values(mat).flatMap(o =>
@@ -288,7 +292,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
   }
 
   // KPIs del período
-  const eriGlobal = tot.contadas > 0 ? Math.round(tot.cuadran / tot.contadas * 100) : 0
+  const eriGlobal = tot.eriN > 0 ? Math.round(tot.eriOk / tot.eriN * 100) : 0
   const cobertura = tot.lineas > 0 ? Math.round(tot.contadas / tot.lineas * 100) : 0
   const neto = tot.sobrante - tot.perdida
 
@@ -327,7 +331,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
         o[`${mesLabel(m)} sobrante$`]  = c ? Math.round(c.sobrante) : ''
         o[`${mesLabel(m)} faltanteUds`] = c ? c.udsF : ''
         o[`${mesLabel(m)} sobranteUds`] = c ? c.udsS : ''
-        o[`${mesLabel(m)} ERI%`]        = c && c.contadas ? Math.round(c.cuadran / c.contadas * 100) : ''
+        o[`${mesLabel(m)} ERI%`]        = c && c.eriN ? Math.round(c.eriOk / c.eriN * 100) : ''
         o[`${mesLabel(m)} descuadre%`]  = c && c.valorInv > 0 ? Number(((c.perdida + c.sobrante) / c.valorInv * 100).toFixed(1)) : ''
       })
       return o
@@ -390,8 +394,8 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
             ? '⚠ errores que se compensan' : 'variación real')}
         {kpi('DESCUADRE', tot.valorInv > 0 ? ((tot.perdida + tot.sobrante) / tot.valorInv * 100).toFixed(1) + '%' : '—',
           '#6941C6', 'desorden total: faltantes + sobrantes s/ inventario')}
-        {kpi('ERI', eriGlobal + '%', eriGlobal >= 95 ? '#248A3D' : eriGlobal >= 85 ? '#B25E09' : '#C93400',
-          `${fmtN(tot.cuadran)} de ${fmtN(tot.contadas)} cuadran`)}
+        {kpi('ERI', eriGlobal + '%', eriGlobal >= ERI_META ? '#248A3D' : eriGlobal >= ERI_MINIMO ? '#B25E09' : '#C93400',
+          `${fmtN(tot.eriOk)} de ${fmtN(tot.eriN)} cuadran`)}
         {kpi('COBERTURA', cobertura + '%', cobertura >= 90 ? '#248A3D' : '#B25E09',
           `${fmtN(tot.lineas - tot.contadas)} líneas sin contar`)}
       </div>
@@ -643,7 +647,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
         const c = detalle.tipo === null ? totMes[detalle.mes] : mat[detalle.tipo]?.[detalle.mes]
         if (!c) return null
         const netoC = c.sobrante - c.perdida
-        const eriC = c.contadas > 0 ? Math.round(c.cuadran / c.contadas * 100) : null
+        const eriC = c.eriN > 0 ? Math.round(c.eriOk / c.eriN * 100) : null
         const mermaC = c.valorInv > 0 ? ((c.perdida - c.sobrante) / c.valorInv * 100) : null
         const descC = c.valorInv > 0 ? ((c.perdida + c.sobrante) / c.valorInv * 100) : null
         // Líneas de origen: los conteos que componen esta celda
@@ -705,7 +709,7 @@ export function InvAnalisisHistorico({ cu, sucs, onBack }) {
               <div style={{ border: '1px solid #EFEFF4', borderRadius: 10, padding: 4, marginBottom: 12 }}>
                 {filaF('BALANCE', `${fmtM(c.sobrante)} sobrante − ${fmtM(c.perdida)} faltante`,
                   fmtM(netoC) + ` · ${c.uds > 0 ? '+' : ''}${fmtN(c.uds)}u`, metrica === 'balance')}
-                {filaF('ERI %', `${fmtN(c.cuadran)} cuadran ÷ ${fmtN(c.contadas)} contadas`,
+                {filaF('ERI %', `${fmtN(c.eriOk)} cuadran ÷ ${fmtN(c.eriN)} contadas`,
                   eriC === null ? '—' : eriC + '%', metrica === 'eri')}
                 {filaF('MERMA %', `(${fmtM(c.perdida)} − ${fmtM(c.sobrante)}) ÷ ${fmtM(c.valorInv)} inventario`,
                   mermaC === null ? '—' : mermaC.toFixed(1) + '%', metrica === 'merma')}
