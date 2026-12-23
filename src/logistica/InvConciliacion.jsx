@@ -16,7 +16,7 @@ import { InvResumenCategorias, InvExcepciones } from './InvPlanillas.jsx'
 import { guardarToma, completarCostos, guardarCostoManual } from './invDatos.js'
 import {
   leerToma, categoriaDe, costoDe, diferenciaDe, conDiferencia, fueraDeTolerancia, reconteosPendientes, diferenciasSinRecontar,
-  esReconteoPendiente, lineasSinFinal, leerCantidad, tolerancias,
+  esReconteoPendiente, lineasSinFinal, leerCantidad, tolerancias, formaPlanilla, FORMA_FINAL,
 } from './invPlanillas.js'
 import { origenCosto } from './invExportar.js'
 import { lineasPorCostear, lineasSinCosto } from './invCostos.js'
@@ -42,6 +42,8 @@ export function InvDiferencias({ inv, detalles = [], puedeRecontar = false, onRe
   const [cerradas, setCerradas] = useState(() => new Set())
   const chico = useAngosto()
   const toma = leerToma(inv.toma)
+  // Registrada como cantidad final hay un solo conteo: no se muestra como "A" (F1)
+  const esFinal = cat => formaPlanilla(toma, cat) === FORMA_FINAL
   const pasa = FILTROS.find(f => f[0] === filtro)[2]
   const grupos = useMemo(() => {
     const n = norm(busca.trim()), g = new Map()
@@ -100,7 +102,7 @@ export function InvDiferencias({ inv, detalles = [], puedeRecontar = false, onRe
           )) : (
             <div style={{ overflowX: 'auto' }}>
               <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                <thead><tr>{['Producto', 'Foto', 'A', 'B', 'Reconteo', 'Final', 'Dif.', 'Dif. $', 'Estado', ''].map((h, i) => <th key={i} style={{ ...S.th, textAlign: i > 0 && i < 8 ? 'right' : 'left' }}>{h}</th>)}</tr></thead>
+                <thead><tr>{['Producto', 'Foto', ...(esFinal(g.cat) ? ['Conteo'] : ['A', 'B']), 'Reconteo', 'Final', 'Dif.', 'Dif. $', 'Estado', ''].map((h, i, t) => <th key={i} style={{ ...S.th, textAlign: i > 0 && i < t.length - 2 ? 'right' : 'left' }}>{h}</th>)}</tr></thead>
                 <tbody>{g.ls.map(d => { const dif = diferenciaDe(d), critica = dif && fueraDeTolerancia(d, d.stock_fisico), mov = toma.movimientos?.[d.id], c = !dif ? C.ink : dif < 0 ? C.rojo : C.azul
                   const nd = { ...S.td, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }
                   return (
@@ -108,7 +110,7 @@ export function InvDiferencias({ inv, detalles = [], puedeRecontar = false, onRe
                       <td style={S.td}><div style={{ fontWeight: 600, lineHeight: 1.35 }}>{d.hallazgo_inesperado ? '(+) ' : ''}{d.producto}</div>
                         <div style={{ fontSize: 10.5, color: C.slate }}>{d.sku} · clase {d.cat_abcd || 'D'}{critica ? <strong style={{ color: C.rojo }}> · crítica</strong> : ''}{d.cruce_confirmado_con ? <strong style={{ color: C.morado }}> · cruce con {d.cruce_confirmado_con}</strong> : ''}</div>
                         {mov && <div style={{ fontSize: 11, color: C.ambar, fontWeight: 600 }}>Se movió durante el conteo: la foto decía {fN(mov.foto)} y BSALE {fN(mov.actual)}</div>}</td>
-                      <td style={nd}>{fN(d.stock_sistema)}</td><td style={nd}>{d.contador1_cantidad ?? '—'}</td><td style={nd}>{d.contador2_cantidad ?? '—'}</td>
+                      <td style={nd}>{fN(d.stock_sistema)}</td><td style={nd}>{d.contador1_cantidad ?? '—'}</td>{!esFinal(g.cat) && <td style={nd}>{d.contador2_cantidad ?? '—'}</td>}
                       <td style={nd}>{d.reconteo_completado ? fN(d.reconteo_cantidad ?? d.stock_fisico) : '—'}</td><td style={{ ...nd, fontWeight: 700 }}>{dif === null ? '—' : fN(d.stock_fisico)}</td>
                       <td style={{ ...nd, fontWeight: 800, color: c }}>{dif === null ? '—' : fU(dif)}</td><td style={{ ...nd, fontWeight: 700, color: c }}>{dif === null ? '—' : costoDe(d) > 0 || dif === 0 ? fPs(difPesos(d)) : 'sin costo'}</td>
                       <td style={S.td}>{chip(d)}</td><td style={{ ...S.td, textAlign: 'right' }}><Recontar d={d} /></td>

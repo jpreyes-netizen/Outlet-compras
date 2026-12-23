@@ -881,14 +881,14 @@ export function InvResumenCategorias({ inv, detalles = [], cu, sucs = [], puedeO
                 <tr key={f.cat} style={{ background: catSel === f.cat ? C.azul + '10' : i % 2 ? '#FAFAFA' : '#fff' }}>
                   <td style={{ ...S.td, fontWeight: 700, cursor: onCat ? 'pointer' : 'default', color: onCat ? C.azul : C.ink }}
                     onClick={onCat ? () => onCat(catSel === f.cat ? null : f.cat) : undefined} title={onCat ? 'Ver el detalle de esta categoría' : ''}>{f.cat}</td>
-                  <td style={{ ...S.td, textAlign: 'right' }}>{fN(f.lineas)}</td>
-                  <td style={{ ...S.td, textAlign: 'right' }}>{num2(f.sinContar, C.gris)}{f.excepcion > 0 && <span style={{ ...S.chip(C.morado), marginLeft: 4 }}>{f.excepcion} exc.</span>}</td>
-                  <td style={{ ...S.td, textAlign: 'right' }}>{num2(f.reconteo, C.ambar)}</td>
-                  <td style={{ ...S.td, textAlign: 'right' }}>{num2(f.faltUds, C.rojo)}</td>
-                  <td style={{ ...S.td, textAlign: 'right' }}>{f.faltMonto ? <span style={{ color: C.rojo, fontWeight: 700 }}>−{fP(f.faltMonto)}</span> : '—'}</td>
-                  <td style={{ ...S.td, textAlign: 'right' }}>{num2(f.sobUds, C.ambar)}</td>
-                  <td style={{ ...S.td, textAlign: 'right' }}>{f.sobMonto ? <span style={{ color: C.ambar, fontWeight: 700 }}>+{fP(f.sobMonto)}</span> : '—'}</td>
-                  <td style={{ ...S.td, textAlign: 'right', fontWeight: 700, color: f.neto < 0 ? C.rojo : f.neto > 0 ? C.ambar : C.gris }}>{f.neto ? (f.neto > 0 ? '+' : '−') + fP(Math.abs(f.neto)) : '—'}</td>
+                  <td style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap' }}>{fN(f.lineas)}</td>
+                  <td style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap' }}>{num2(f.sinContar, C.gris)}{f.excepcion > 0 && <span style={{ ...S.chip(C.morado), marginLeft: 4 }}>{f.excepcion} exc.</span>}</td>
+                  <td style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap' }}>{num2(f.reconteo, C.ambar)}</td>
+                  <td style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap' }}>{num2(f.faltUds, C.rojo)}</td>
+                  <td style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap' }}>{f.faltMonto ? <span style={{ color: C.rojo, fontWeight: 700 }}>−{fP(f.faltMonto)}</span> : '—'}</td>
+                  <td style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap' }}>{num2(f.sobUds, C.ambar)}</td>
+                  <td style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap' }}>{f.sobMonto ? <span style={{ color: C.ambar, fontWeight: 700 }}>+{fP(f.sobMonto)}</span> : '—'}</td>
+                  <td style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 700, color: f.neto < 0 ? C.rojo : f.neto > 0 ? C.ambar : C.gris }}>{f.neto ? (f.neto > 0 ? '+' : '−') + fP(Math.abs(f.neto)) : '—'}</td>
                   <td style={S.td}>
                     {f.revisada ? <span style={S.chip(C.verde)}>Revisada · {toma.planillas[f.cat]?.rev?.por || ''}</span>
                       : f.reconteo + f.sinContar > 0 ? <span style={S.chip(C.ambar)}>Con pendientes</span>
@@ -908,14 +908,14 @@ export function InvResumenCategorias({ inv, detalles = [], cu, sucs = [], puedeO
               ))}
               <tr style={{ background: C.suave }}>
                 <td style={{ ...S.td, fontWeight: 800 }}>TOTAL</td>
-                <td style={{ ...S.td, textAlign: 'right', fontWeight: 800 }}>{fN(tot.lineas)}</td>
-                <td style={{ ...S.td, textAlign: 'right', fontWeight: 800 }}>{fN(tot.sinContar)}</td>
-                <td style={{ ...S.td, textAlign: 'right', fontWeight: 800 }}>{fN(tot.reconteo)}</td>
-                <td style={{ ...S.td, textAlign: 'right', fontWeight: 800 }}>{fN(tot.faltUds)}</td>
-                <td style={{ ...S.td, textAlign: 'right', fontWeight: 800, color: C.rojo }}>−{fP(tot.faltMonto)}</td>
-                <td style={{ ...S.td, textAlign: 'right', fontWeight: 800 }}>{fN(tot.sobUds)}</td>
-                <td style={{ ...S.td, textAlign: 'right', fontWeight: 800, color: C.ambar }}>+{fP(tot.sobMonto)}</td>
-                <td style={{ ...S.td, textAlign: 'right', fontWeight: 800 }}>{(tot.neto > 0 ? '+' : tot.neto < 0 ? '−' : '') + fP(Math.abs(tot.neto))}</td>
+                <td style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 800 }}>{fN(tot.lineas)}</td>
+                <td style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 800 }}>{fN(tot.sinContar)}</td>
+                <td style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 800 }}>{fN(tot.reconteo)}</td>
+                <td style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 800 }}>{fN(tot.faltUds)}</td>
+                <td style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 800, color: C.rojo }}>−{fP(tot.faltMonto)}</td>
+                <td style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 800 }}>{fN(tot.sobUds)}</td>
+                <td style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 800, color: C.ambar }}>+{fP(tot.sobMonto)}</td>
+                <td style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 800 }}>{(tot.neto > 0 ? '+' : tot.neto < 0 ? '−' : '') + fP(Math.abs(tot.neto))}</td>
                 <td style={S.td} colSpan={2} />
               </tr>
             </tbody>
