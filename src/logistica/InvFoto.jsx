@@ -364,7 +364,7 @@ export default function InvFotoPasos({ inv, setInv, cu, sucs = [], detalles = []
 
         {Paso({ n: 2, ok: ok2, titulo: 'Subir el reporte de BSALE', activo: ok1 && !ok2, children: (<>
           <div style={{ ...texto, marginBottom: 10 }}>
-            En BSALE: Reportes → Reposición de stock. Sucursal: {suc?.nombre || 'la bodega'} · Attr. Producto: Sin filtro · Solo vendido: No. Súbelo completo, sin borrar categorías{cats ? `: aquí se comparan solo ${cats.join(', ')}` : ''}.
+            En BSALE: Reportes → Reposición de stock. Sucursal: {suc?.nombre || 'la bodega'} · Attr. Producto: Sin filtro · Solo vendido: No. Súbelo completo, sin borrar categorías{parcial ? ': aquí se comparan solo los productos de este documento' : cats ? `: aquí se comparan solo ${cats.join(', ')}` : ''}.
           </div>
           {puedeFoto && (ok1 || falloFoto) ? (
             <div role="button" tabIndex={0}

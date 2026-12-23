@@ -51,9 +51,17 @@ export const categoriaDe = d => String(d?.tipo_producto ?? '').trim().toUpperCas
 
 export const costoDe = d => (n0(d?.costo_unitario) > 0 ? n0(d.costo_unitario) : n0(d?.precio_costo_ref))
 
+/**
+ * Tolerancias que rigen (F7). Se editan en Configuración; al abrir un documento
+ * que ya partió se usan las que quedaron guardadas en él.
+ */
+let toleranciasVigentes = UMBRAL_ABC
+export const usarTolerancias = t => { toleranciasVigentes = t && t.D ? t : UMBRAL_ABC }
+export const tolerancias = () => toleranciasVigentes
+
 /** ¿La diferencia entre la cantidad y la foto supera la tolerancia de su clase? */
-export function fueraDeTolerancia(d, cantidad) {
-  const u = UMBRAL_ABC[d?.cat_abcd] || UMBRAL_ABC.D
+export function fueraDeTolerancia(d, cantidad, tol = toleranciasVigentes) {
+  const u = tol[d?.cat_abcd] || tol.D
   const dif = Math.abs(n0(cantidad) - n0(d?.stock_sistema))
   if (dif > u.uds) return true
   const costo = costoDe(d)
@@ -619,6 +627,3 @@ export function seInventaria(prod, { excluidas = CATEGORIAS_EXCLUIDAS, inactivos
   if (inactivos && inactivos.has(kSku(prod?.sku)) && n0(prod?.stock_actual) <= 0) return false
   return true
 }
-
-/** Umbrales de auditoría (R9). En conteos chicos el % de productos con error no sirve. */
-export const UMBRAL_AUDITORIA = { pctPerdida: 0.5, pctSkuError: 5, difClaseA: 500000, minProductos: 20, perdidaChico: 100000 }

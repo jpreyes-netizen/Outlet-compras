@@ -13,6 +13,7 @@ import {
   diferenciaDe, esReconteoPendiente, fueraDeTolerancia, FORMA_FINAL,
 } from './invPlanillas.js'
 import { participantes } from './invParticipantes.js'
+import { causaDe } from './invInforme.js'
 import { fechaCL, fechaHoraCL } from './invFecha.js'
 
 const num = v => (v === null || v === undefined || v === '' ? null : Number(v))
@@ -88,7 +89,7 @@ export function libroAjuste({ inv = {}, lineas = [], sucNombre = '', usuario = '
       const rec = d.reconteo_completado ? num(d.reconteo_cantidad) ?? num(d.stock_fisico) : null
       inventario.push([d.sku, (d.hallazgo_inesperado ? '(+) ' : '') + (d.producto || d.sku), categoriaDe(d), num(d.stock_sistema) ?? 0,
         esFinal ? 'No aplica' : num(d.contador1_cantidad) ?? '', esFinal ? 'No aplica' : num(d.contador2_cantidad) ?? '', rec ?? '',
-        num(d.stock_fisico) ?? '', dif ?? '', c4(costo), origenCosto(d, t), dif === null ? '' : Math.round(dif * costo), alertaLinea(d, t), String(d.observacion || '').trim()])
+        num(d.stock_fisico) ?? '', dif ?? '', c4(costo), origenCosto(d, t), dif === null ? '' : Math.round(dif * costo), alertaLinea(d, t), causaDe(d, t)])
     })
   })
 

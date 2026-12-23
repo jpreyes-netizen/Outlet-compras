@@ -76,3 +76,16 @@ export async function descargarExcel(archivo, hojas) {
   })
   XLSX.writeFile(wb, archivo)
 }
+
+let _pdf = null
+/** jsPDF y autotable, solo cuando se genera un PDF. */
+export async function cargarPdf() {
+  if (!_pdf) {
+    const [m1, m2] = await Promise.all([import('jspdf'), import('jspdf-autotable')])
+    const jsPDF = typeof m1.jsPDF === 'function' ? m1.jsPDF : typeof m1.default === 'function' ? m1.default : m1.default?.jsPDF
+    const fn = typeof m2.default === 'function' ? m2.default : typeof m2.default?.default === 'function' ? m2.default.default
+      : typeof m2.autoTable === 'function' ? m2.autoTable : null
+    _pdf = { jsPDF, autoTable: (doc, o) => (fn ? fn(doc, o) : doc.autoTable(o)) }
+  }
+  return _pdf
+}
