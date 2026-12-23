@@ -765,7 +765,7 @@ export default function App(){
     {tab==="equiv"&&<EquivalenciasAbast cu={cu} v2App={v2App} recargar={recargarV2} irRepo={sku=>{try{localStorage.setItem("erp_repo_q",JSON.stringify(sku))}catch(e){}setTab("repo")}}/>}
     {tab==="plan"&&<PlanComprasView setCart={setCart} setTab={setTab} cart={cart}/>}
     {tab==="transito"&&<TransitoView ocs={ocs} provs={provs} config={config} setDet={setDet}/>}
-    {tab==="finanzas"&&<FinanzasView ocs={ocs} provs={provs} pagos={pagos} setPagos={setPagos} config={config} cu={cu} h={h}/>}
+    {tab==="finanzas"&&<FinanzasView ocs={ocs} provs={provs} pagos={pagos} setPagos={setPagos} addFirma={addFirma} config={config} cu={cu} h={h}/>}
     {tab==="nueva"&&<SolView cart={cart} setCart={setCart} provs={provs} users={users} sucursales={sucursales} cu={cu} setOcs={setOcs} addFirma={addFirma} goOC={()=>setTab("ordenes")} ocs={ocs} config={config} notificarFlujo={notificarFlujo} v2App={v2App}/>}
     {tab==="ordenes"&&<OCListView ocs={ocs} firmas={firmas} pagos={pagos} updOC={updOC} addFirma={addFirma} setDet={setDet} cu={cu} h={h} provs={provs} setOcs={setOcs} notificarFlujo={notificarFlujo} ROL_POR_ESTADO={ROL_POR_ESTADO}/>}
     {tab==="flujograma"&&<FlujogramaView ocs={ocs} provs={provs} sucursales={sucursales} users={users} setDet={setDet}/>}
@@ -3407,7 +3407,7 @@ function OCListView({ocs,firmas,pagos,updOC,addFirma,setDet,cu,h,provs,setOcs,no
         return{...oc,tipo:isImp?"IMP":"NAC",isImp,prov_nombre:pv?.nombre||oc.proveedor_id||"",
           fase:`${faseVis(oc)||0}/${fases.length}`,pagoTxt,pgPag,pgTot,recepTxt,
           facs:facsOC.get(oc.id)||[],docsList:allDocs,firmasN:firmas.filter(fi=>fi.oc_id===oc.id).length,
-          dProforma,dFactura,dPacking,dGuia:[...dGuiaDocs,...recGuias],dRecep:recArchivos,recsN:recsAll.length,dBlDin,dOtros,
+          dProforma,dFactura,dPacking,dGuia:[...dGuiaDocs,...recGuias],dRecep:recArchivos,recsN:recsAll.length,dBlDin,dOtros:[...dOtros,...compsPago(pg)],
           costeoP:cts.has("proyectado"),costeoF:cts.has("final")}
       })
       const sval=(r,k)=>{
@@ -4212,6 +4212,21 @@ function hocPartir(a){
 function hocRel(d){const s=(Date.now()-d.getTime())/1000;if(s<60)return"recién";if(s<3600)return`hace ${Math.round(s/60)} min`;if(s<86400)return`hace ${Math.round(s/3600)} h`;const dd=Math.round(s/86400);return dd===1?"ayer":`hace ${dd} días`}
 function hocDur(ms){const h=ms/3600000;if(h<1)return`${Math.max(1,Math.round(ms/60000))} min`;if(h<24)return`${Math.round(h)} h`;const d=h/24;return`${d<10?d.toFixed(1).replace(".",","):Math.round(d)} d`}
 const HocPill=({estado})=>{const st=STS[estado]||{c:"#6E6E73",bg:"#F4F5F7"};return <span style={{fontSize:11,fontWeight:700,padding:"2px 8px",borderRadius:6,color:st.c,background:st.bg,whiteSpace:"nowrap"}}>{estado}</span>}
+/* 23-dic-2026: el comprobante de un pago vive en su cuota (tabla pagos) y los documentos de la OC lo toman de ahí.
+   No se copia a documentos_import: contaría como documento para cerrar la OC y aparecería como documento sin validar. */
+const compsPago=pagos=>(pagos||[]).filter(p=>p.comprobante_url).sort((a,b)=>String(a.fecha_pago||"").localeCompare(String(b.fecha_pago||""))||(a.orden||0)-(b.orden||0)).map(p=>({id:p.id,nombre_archivo:p.comprobante_nombre||"Comprobante de pago",url_archivo:p.comprobante_url,pago:p}))
+function ComprobantesPagoOC({pagos}){
+  const cs=compsPago(pagos)
+  return <div style={{background:"#F4F5F7",borderRadius:10,padding:12,marginBottom:8}}>
+    <div style={{fontSize:13,fontWeight:600,color:"#1C1C1E"}}>Comprobantes de pago</div>
+    <div style={{fontSize:12,color:"#6E6E73"}}>{cs.length?"":"Todavía no hay. "}Se agregan solos al registrar un pago en Pagos, Historial o Finanzas</div>
+    {cs.map(({id,nombre_archivo,url_archivo,pago:p})=><div key={id} style={{display:"flex",alignItems:"center",gap:8,marginTop:8,padding:10,background:"#fff",borderRadius:8,border:"1px solid #1E7A4450"}}>
+      <span style={{fontSize:16}}>{/\.pdf$/i.test(nombre_archivo)?"📄":"🖼"}</span>
+      <div style={{flex:1,minWidth:0}}><div style={{fontSize:12,fontWeight:600,color:"#1C1C1E",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{nombre_archivo}</div><div style={{fontSize:11,color:"#1E7A44"}}>✓ {p.concepto||"Pago"} · {p.moneda==="USD"?fUD(p.monto,2):fmt(p.monto)}{p.fecha_pago?` · pagado el ${String(p.fecha_pago).slice(0,10).split("-").reverse().join("-")}`:""}{p.observaciones_pago?` · ${p.observaciones_pago}`:""}</div></div>
+      <button onClick={()=>window.open(url_archivo,"_blank","noopener")} style={{padding:"6px 12px",borderRadius:6,fontSize:12,fontWeight:600,background:"#1D4E89",color:"#fff",border:"none",cursor:"pointer",flexShrink:0}}>👁 Ver</button>
+    </div>)}
+  </div>
+}
 /* 19-oct-2026: registro de pago con comprobante, compartido por la pestaña Pagos y el Historial de la OC
    (misma regla que Finanzas: comprobante obligatorio; cuota pagada o pago parcial; documento de la OC; firma en la bitácora) */
 function RegistroPagoModal({oc,cuotas=[],pagoId,setPagos,addFirma,onClose}){
@@ -4242,7 +4257,6 @@ function RegistroPagoModal({oc,cuotas=[],pagoId,setPagos,addFirma,onClose}){
         const{error}=await supabase.from('pagos').update(up).eq('id',cuota.id);if(error)throw error
         setPagos&&setPagos(prev=>prev.map(p=>p.id===cuota.id?{...p,...up}:p))
       }
-      await supabase.from('documentos_import').insert({id:uid(),oc_id:oc.id,tipo:`comprobante_pago_${cuota.etapa||"pago"}`,nombre_archivo:r.fileName,url,descripcion:`Comprobante: ${cuota.concepto||"cuota"} — ${cuota.moneda||"CLP"} ${fN(monto)} — ${r.fecha}`})
       await addFirma(oc.id,`Pago registrado con comprobante · ${cuota.concepto||"cuota"}${parcial?" (parcial)":""} · ${cuota.moneda||"CLP"} ${fN(monto)} · pagado el ${r.fecha}${r.obs?` · ${r.obs}`:""}`,{comentario:url})
       onClose()
     }catch(e){alert("No se registró el pago: "+(e.message||e));setRegPago(x=>x?{...x,subiendo:false}:x)}
@@ -5607,6 +5621,7 @@ La OC original ${oc.id} quedó en estado "Dividida".`)
       <div style={{fontSize:14,fontWeight:700,marginBottom:8}}>📁 Documentos de la OC</div>
       <FileUpload tipo="proforma" label="Proforma / Cotización" desc="Documento del proveedor con precios y condiciones"/>
       <FileUpload tipo="factura" label="Factura del proveedor" desc="Factura o boleta del proveedor"/>
+      <ComprobantesPagoOC pagos={pagos}/>
       <FileUpload tipo="guia_despacho" label="Guía de despacho" desc="Guía de transporte o despacho"/>
       {isI&&<>
         <div style={{fontSize:12,fontWeight:700,color:"#223058",marginTop:14,marginBottom:6,textTransform:"uppercase"}}>📋 Documentos de importación</div>
@@ -9349,7 +9364,7 @@ function ModalConciliar({hito,TC_USD,provs,cu,onClose,onVinculado}){
 }
 
 /* ═══ FINANZAS v2 ═══ */
-function FinanzasView({ocs,provs,pagos,setPagos,config={},cu,h:hp}){
+function FinanzasView({ocs,provs,pagos,setPagos,addFirma,config={},cu,h:hp}){
   const TC_USD=Number(config.tc_usd)||950
   const isFinAdmin=cu&&["admin","dir_general","dir_finanzas"].includes(cu.rol)
   const canPay=cu&&(isFinAdmin||["analista"].includes(cu.rol))
@@ -9577,19 +9592,21 @@ function FinanzasView({ocs,provs,pagos,setPagos,config={},cu,h:hp}){
       // Si ya hay pago y es parcial, crear nuevo registro hijo
       if(h.pago_id&&esParcial){
         const np={id:uid(),oc_id:h.oc_id,concepto:h.label+" (parcial)",monto:montoReal,moneda:h.moneda,fecha_pago:pagoForm.fecha,estado:"Pagado",etapa:h.hito,hito_padre_id:h.pago_id,es_parcial:true,comprobante_url:compUrl,comprobante_nombre:pagoForm.fileName,observaciones_pago:pagoForm.obs||null,aprobado_por:cu?.id}
-        await supabase.from('pagos').insert(np)
+        const{error}=await supabase.from('pagos').insert(np);if(error)throw error
         setPagos(prev=>[...prev,np])
       }else if(h.pago_id){
-        await supabase.from('pagos').update({estado:"Pagado",fecha_pago:pagoForm.fecha,monto:montoReal,comprobante_url:compUrl,comprobante_nombre:pagoForm.fileName,observaciones_pago:pagoForm.obs||null,es_parcial:esParcial}).eq('id',h.pago_id)
-        setPagos(prev=>prev.map(p=>p.id===h.pago_id?{...p,estado:"Pagado",fecha_pago:pagoForm.fecha,monto:montoReal,comprobante_url:compUrl,comprobante_nombre:pagoForm.fileName,es_parcial:esParcial}:p))
+        const up={estado:"Pagado",fecha_pago:pagoForm.fecha,monto:montoReal,comprobante_url:compUrl,comprobante_nombre:pagoForm.fileName,observaciones_pago:pagoForm.obs||null,es_parcial:esParcial}
+        const{error}=await supabase.from('pagos').update(up).eq('id',h.pago_id);if(error)throw error
+        setPagos(prev=>prev.map(p=>p.id===h.pago_id?{...p,...up}:p))
       }else{
         const np={id:uid(),oc_id:h.oc_id,concepto:h.label,monto:montoReal,moneda:h.moneda,fecha_pago:pagoForm.fecha,estado:"Pagado",etapa:h.hito,es_parcial:esParcial,comprobante_url:compUrl,comprobante_nombre:pagoForm.fileName,observaciones_pago:pagoForm.obs||null,aprobado_por:cu?.id}
-        await supabase.from('pagos').insert(np)
+        const{error}=await supabase.from('pagos').insert(np);if(error)throw error
         setPagos(prev=>[...prev,np])
       }
-      await supabase.from('documentos_import').insert({id:uid(),oc_id:h.oc_id,tipo:`comprobante_pago_${h.hito}`,nombre_archivo:pagoForm.fileName,url:compUrl,descripcion:`Comprobante: ${h.label} — ${h.moneda} ${fN(montoReal)} — ${pagoForm.fecha}${pagoForm.obs?` — ${pagoForm.obs}`:""}`})
       setPagoModal(null)
-    }catch(e){alert("Error inesperado: "+e.message)}
+      // El pago ya quedó: si la firma falla, addFirma lo avisa
+      await addFirma(h.oc_id,`Pago registrado con comprobante · ${h.label}${esParcial?" (parcial)":""} · ${h.moneda} ${fN(montoReal)} · pagado el ${pagoForm.fecha}${pagoForm.obs?` · ${pagoForm.obs}`:""}`,{comentario:compUrl}).catch(()=>{})
+    }catch(e){alert("No se registró el pago: "+(e.message||e))}
     setPagoForm(p=>({...p,uploading:false}))
   }
 
@@ -9611,17 +9628,18 @@ function FinanzasView({ocs,provs,pagos,setPagos,config={},cu,h:hp}){
       const histAnterior=editModal.historial_edicion||[]
       const nuevoHist=[...histAnterior,{fecha:hoy(),hora:hora(),editado_por:cu?.nombre,monto_anterior:editModal.monto,fecha_anterior:editModal.fecha_pago,obs_anterior:editModal.observaciones_pago}]
       const upd={monto:montoNuevo,fecha_pago:editForm.fecha,observaciones_pago:editForm.obs||null,editado_por:cu?.nombre,fecha_edicion:new Date().toISOString(),historial_edicion:nuevoHist}
-      if(cambiaMonto&&editForm.file){
+      if(editForm.file){ // 23-dic-2026: el comprobante nuevo se guarda aunque el monto no cambie
         const ext=editForm.fileName.split(".").pop()||"pdf"
         const san=s=>(s||"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/[^a-zA-Z0-9._-]/g,"_")
         const path=`${san(editModal.oc_id)}/edit_${Date.now()}.${ext}`
         const{error:upErr}=await supabase.storage.from('comprobantes').upload(path,editForm.file,{upsert:true})
-        if(!upErr){const{data:urlData}=supabase.storage.from('comprobantes').getPublicUrl(path);upd.comprobante_url=urlData?.publicUrl||"";upd.comprobante_nombre=editForm.fileName}
+        if(upErr)throw new Error("no se pudo subir el comprobante: "+upErr.message)
+        upd.comprobante_url=supabase.storage.from('comprobantes').getPublicUrl(path)?.data?.publicUrl||"";upd.comprobante_nombre=editForm.fileName
       }
-      await supabase.from('pagos').update(upd).eq('id',editModal.id)
+      const{error}=await supabase.from('pagos').update(upd).eq('id',editModal.id);if(error)throw error
       setPagos(prev=>prev.map(p=>p.id===editModal.id?{...p,...upd}:p))
       setEditModal(null)
-    }catch(e){alert("Error: "+e.message)}
+    }catch(e){alert("No se guardó el cambio: "+(e.message||e))}
   }
 
   // ─── Fila de hito compartida ─────────────────────────────────
@@ -9736,7 +9754,7 @@ function FinanzasView({ocs,provs,pagos,setPagos,config={},cu,h:hp}){
         const concTotal=ci?.total||0
         const concPct=h.monto>0?Math.min(100,Math.round(concTotal/h.monto*100)):0
         const facs=facturasPorOC.get(h.oc_id)||[]
-        const docs=docsPorOC.get(h.oc_id)||[]
+        const docs=[...compsPago(h.pagosRelacionados),...(docsPorOC.get(h.oc_id)||[])]
         return{...h,tipo:h.oc?.tipo_oc==="Importación"?"IMP":"NAC",prov_nombre:h.prov?.nombre||h.oc?.proveedor_id||"",
           condicion:h.oc?.condicion_pago||h.prov?.condicion_pago||"Contado",dias:d,
           estadoTxt:h.pagado?"Pagado":h.parcial?"Parcial":d<0?"Vencido":"Pendiente",concPct,concTotal,facs,docs}
@@ -9790,7 +9808,7 @@ function FinanzasView({ocs,provs,pagos,setPagos,config={},cu,h:hp}){
                 <td style={{padding:"6px 10px",textAlign:"center"}}><Bd c={color} bg={color+"15"}>{r.estadoTxt}</Bd></td>
                 <td style={{padding:"6px 10px",textAlign:"center"}}>{r.concTotal>0?<button onClick={()=>setDetalleConc(detalleConc===r.pago_id?null:r.pago_id)} style={{background:(r.concPct>=100?"#1E7A44":"#B25E09")+"15",color:r.concPct>=100?"#1E7A44":"#B25E09",border:"none",borderRadius:6,padding:"2px 8px",fontSize:12,fontWeight:700,cursor:"pointer"}}>{r.concPct>=100?"✓ Conciliado":`◐ ${r.concPct}%`}</button>:<span style={{fontSize:12,color:"#C7C7CC"}}>—</span>}</td>
                 <td style={{padding:"6px 10px",fontSize:12,maxWidth:160}}>{r.facs.length>0?r.facs.map((f,fi)=><div key={fi} style={{whiteSpace:"nowrap"}}>🧾 <b>{f.folio}</b> · {fmt(f.monto_total)}</div>):<span style={{color:"#C7C7CC"}}>—</span>}</td>
-                <td style={{padding:"6px 10px",fontSize:12,maxWidth:200}}>{r.docs.length>0?r.docs.map((dc,di)=><div key={di} style={{whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",maxWidth:190}}><a href="#" onClick={async(e)=>{e.preventDefault();let u=dc.url_archivo;if(!u&&dc.id){const{data,error}=await supabase.from('documentos_import').select('url_archivo').eq('id',dc.id).single();if(error){alert("No se pudo obtener: "+error.message);return}u=data?.url_archivo}if(!u){alert("Sin archivo");return}if(!u.startsWith("data:")){window.open(u,"_blank","noopener");return}try{const ci2=u.indexOf(",");const mime=u.slice(5,ci2).split(";")[0]||"application/octet-stream";const bin=atob(u.slice(ci2+1));const by=new Uint8Array(bin.length);for(let bx=0;bx<bin.length;bx++)by[bx]=bin.charCodeAt(bx);window.open(URL.createObjectURL(new Blob([by],{type:mime})),"_blank","noopener")}catch(er){alert("No se pudo abrir: "+er.message)}}} style={{color:"#1D4E89",textDecoration:"none"}} title={dc.nombre_archivo}>📎 {(dc.nombre_archivo||dc.tipo_documento||"doc").slice(0,24)}</a></div>):<span style={{color:"#C7C7CC"}}>—</span>}</td>
+                <td style={{padding:"6px 10px",fontSize:12,maxWidth:200}}>{r.docs.length>0?r.docs.map((dc,di)=><div key={di} style={{whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",maxWidth:190}}><a href="#" onClick={async(e)=>{e.preventDefault();let u=dc.url_archivo;if(!u&&dc.id){const{data,error}=await supabase.from('documentos_import').select('url_archivo').eq('id',dc.id).single();if(error){alert("No se pudo obtener: "+error.message);return}u=data?.url_archivo}if(!u){alert("Sin archivo");return}if(!u.startsWith("data:")){window.open(u,"_blank","noopener");return}try{const ci2=u.indexOf(",");const mime=u.slice(5,ci2).split(";")[0]||"application/octet-stream";const bin=atob(u.slice(ci2+1));const by=new Uint8Array(bin.length);for(let bx=0;bx<bin.length;bx++)by[bx]=bin.charCodeAt(bx);window.open(URL.createObjectURL(new Blob([by],{type:mime})),"_blank","noopener")}catch(er){alert("No se pudo abrir: "+er.message)}}} style={{color:"#1D4E89",textDecoration:"none"}} title={dc.pago?`Comprobante de pago: ${dc.nombre_archivo}`:dc.nombre_archivo}>{dc.pago?"💳":"📎"} {(dc.nombre_archivo||dc.tipo_documento||"doc").slice(0,24)}</a></div>):<span style={{color:"#C7C7CC"}}>—</span>}</td>
                 <td style={{padding:"6px 10px",textAlign:"center"}}>
                   <div style={{display:"flex",gap:4,justifyContent:"center"}}>
                     {!r.pagado&&canPay&&<Bt sm v="suc" onClick={()=>abrirPago(r)}>✓</Bt>}
