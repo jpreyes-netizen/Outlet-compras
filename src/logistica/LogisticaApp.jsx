@@ -4933,6 +4933,24 @@ function calcVtaDiariaHist(serie,params=PARAMS_CALC_DEFAULT,modo='lineal'){
   return {vtaD:base.length?base.reduce((a,x)=>a+x.v,0)/(base.length*30):0,...meta}
 }
 
+// ─── CLASE ABC OFICIAL (24-12-2026 · etapa 1, pedido de Christian Reyes) ───
+// La clase deja de calcularse aquí por unidades de la tienda. Se lee la de Compras
+// (cmp_reposicion_v2): por monto de venta neta de 12 meses con los kits abiertos, y
+// clase A también para lo que se vende en más de la mitad de los días. Una sola
+// clasificación para comprar y para repartir. Si un producto no está en Compras
+// (o la lectura falla), se usa el cálculo anterior como respaldo.
+let CLASE_OFICIAL=null   // { SKU en mayúsculas → 'A'|'B'|'C'|'D' }
+const claveSku=s=>String(s??'').trim().toUpperCase()
+async function cargarClaseOficial(){
+  try{
+    const filas=await traerTodas(()=>supabase.from('cmp_reposicion_v2').select('sku,clasif_abcd'),['sku'])
+    const m={}
+    filas.forEach(r=>{ if(r.sku&&['A','B','C','D'].includes(r.clasif_abcd)) m[claveSku(r.sku)]=r.clasif_abcd })
+    CLASE_OFICIAL=Object.keys(m).length?m:null
+  }catch(_e){ CLASE_OFICIAL=null }
+  return CLASE_OFICIAL
+}
+
 // ─── ALGORITMO REPOSICIÓN ──────────────────────────────────
 // histMap (opcional): { sku → serie mensual } desde log_ventas_historicas. Si un SKU
 // tiene ≥2 meses de historia usa calcVtaDiariaHist; si no, cae a la ventana móvil.
@@ -4952,7 +4970,8 @@ function calcReposicion(prodsInput,capacidad=null,diasProdOverride=null,layoutSl
   const conABCD=sorted.map(p=>{
     const pp=vtaGlobal>0?p.vtaT/vtaGlobal:0;acum+=pp
     let cat='D';if(acum<=0.80)cat='A';else if(acum<=0.95)cat='B';else if(acum<=0.99)cat='C'
-    return{...p,pctVta:pp,cat}
+    const oficial=CLASE_OFICIAL?.[claveSku(p.sku)]
+    return{...p,pctVta:pp,cat:oficial||cat,catOficial:!!oficial}
   })
   const espDisp=(capacidad?.capacidadMax>0)?Math.max(0,capacidad.capacidadMax-(capacidad.stockActual||0)):null
   return conABCD.map(p=>{
@@ -14430,9 +14449,35 @@ function RepoAnalisis({cu,sucs,prods,capacidades,config,onBack}) {
     excluirMesActual:String(paramsLocal.excluirMesActual ?? config?.rep_excluir_mes_actual ?? 'true')!=='false',
     outlierFactor:   parseFloat(paramsLocal.outlierFactor ?? config?.rep_outlier_factor     ?? PARAMS_CALC_DEFAULT.outlierFactor),
   }
-  const guardarParam=async(clave,valor,localKey)=>{
-    setParamsLocal(p=>({...p,[localKey]:valor}))
-    try{ await supabase.from('config_sistema').upsert([{clave,valor:String(valor)}],{onConflict:'clave'}) }catch(_e){}
+  // 24-12-2026 (etapa 1): los parámetros los cambia solo dirección (antes también el jefe de
+  // bodega) y se guardan con el botón Guardar. Antes cada tecla se guardaba al instante, sin
+  // registro de quién: así quedaron en 9 meses / 10 % / 3× desde septiembre.
+  const puedeParams=['admin','dir_general'].includes(cu?.rol)
+  const [paramsBorrador,setParamsBorrador]=useState(null)   // null = sin cambios pendientes
+  const [guardandoParams,setGuardandoParams]=useState(false)
+  const paramsVista=paramsBorrador||{mesesAnalisis:paramsCalc.mesesAnalisis,umbralPct:Math.round(paramsCalc.umbralQuiebre*100),outlierFactor:paramsCalc.outlierFactor,excluirMesActual:paramsCalc.excluirMesActual}
+  const editarParam=(k,v)=>setParamsBorrador({...paramsVista,[k]:v})
+  const guardarParams=async()=>{
+    if(!puedeParams||!paramsBorrador) return
+    const meses=Math.min(24,Math.max(2,parseInt(paramsBorrador.mesesAnalisis)||6))
+    const umbral=Math.min(80,Math.max(5,parseInt(paramsBorrador.umbralPct)||30))
+    const pico=Math.min(5,Math.max(1.2,parseFloat(paramsBorrador.outlierFactor)||2))
+    const excluir=!!paramsBorrador.excluirMesActual
+    setGuardandoParams(true)
+    try{
+      const{error}=await supabase.from('config_sistema').upsert([
+        {clave:'rep_meses_analisis',valor:String(meses)},
+        {clave:'rep_umbral_quiebre_pct',valor:String(umbral)},
+        {clave:'rep_outlier_factor',valor:String(pico)},
+        {clave:'rep_excluir_mes_actual',valor:excluir?'true':'false'},
+        {clave:'rep_params_modificado',valor:`${cu?.nombre||'—'} · ${new Date().toLocaleString('es-CL',{timeZone:'America/Santiago'})}`},
+      ],{onConflict:'clave'})
+      if(error) throw error
+      setParamsLocal({mesesAnalisis:meses,umbralPct:umbral,outlierFactor:pico,excluirMesActual:excluir?'true':'false',modificado:`${cu?.nombre||'—'} · recién`})
+      setParamsBorrador(null)
+      setMsg('✅ Parámetros de cálculo guardados')
+    }catch(e){setMsg('⚠️ No se pudieron guardar los parámetros: '+(e.message||e))}
+    finally{setGuardandoParams(false)}
   }
   const modoForzado=SUCS_MODO_RECIENTE.includes(sucSel)
   const modoCalculo=modoForzado?'reciente':(modoCalcCfg[sucSel]??config?.[`rep_modo_calculo_${sucSel}`]??'lineal')
@@ -14791,20 +14836,40 @@ function RepoAnalisis({cu,sucs,prods,capacidades,config,onBack}) {
                 Al final de la semana, <em>Reportes BI → Cumplimiento CD</em> compara ese compromiso con lo que el CD realmente despachó.
                 Lo pulsa el CD los lunes, una vez por sucursal. <strong>No crea solicitudes ni toca el carrito</strong>: es solo la foto para medir.
               </div>
-              {(cu?.rol==='admin'||cu?.rol==='jefe_bodega')&&(
+              {puedeParams?(
                 <div style={{display:'flex',gap:14,flexWrap:'wrap',marginTop:8,alignItems:'center'}}>
                   <label style={{fontSize:11,color:'#1C1C1E',display:'flex',alignItems:'center',gap:5}} title="Cuántos meses cerrados se consideran">
-                    Meses <input type="number" min={2} max={24} value={paramsCalc.mesesAnalisis} onChange={e=>guardarParam('rep_meses_analisis',Math.max(2,parseInt(e.target.value)||6),'mesesAnalisis')} style={{...css.input,width:54,padding:'3px 6px',textAlign:'center'}}/>
+                    Meses <input type="number" min={2} max={24} value={paramsVista.mesesAnalisis} onChange={e=>editarParam('mesesAnalisis',e.target.value)} style={{...css.input,width:54,padding:'3px 6px',textAlign:'center'}}/>
                   </label>
                   <label style={{fontSize:11,color:'#1C1C1E',display:'flex',alignItems:'center',gap:5}} title="Un mes con venta bajo este % del máximo se trata como quiebre (algoritmo Compras)">
-                    Umbral quiebre <input type="number" min={5} max={80} value={Math.round(paramsCalc.umbralQuiebre*100)} onChange={e=>guardarParam('rep_umbral_quiebre_pct',Math.min(80,Math.max(5,parseInt(e.target.value)||30)),'umbralPct')} style={{...css.input,width:54,padding:'3px 6px',textAlign:'center'}}/>%
+                    Umbral quiebre <input type="number" min={5} max={80} value={paramsVista.umbralPct} onChange={e=>editarParam('umbralPct',e.target.value)} style={{...css.input,width:54,padding:'3px 6px',textAlign:'center'}}/>%
                   </label>
                   <label style={{fontSize:11,color:'#1C1C1E',display:'flex',alignItems:'center',gap:5}} title="Un mes que venda más de este múltiplo de la mediana del resto se acota a ese tope">
-                    Pico máx. <input type="number" min={1.2} max={5} step={0.1} value={paramsCalc.outlierFactor} onChange={e=>guardarParam('rep_outlier_factor',Math.min(5,Math.max(1.2,parseFloat(e.target.value)||2)),'outlierFactor')} style={{...css.input,width:54,padding:'3px 6px',textAlign:'center'}}/>× mediana
+                    Pico máx. <input type="number" min={1.2} max={5} step={0.1} value={paramsVista.outlierFactor} onChange={e=>editarParam('outlierFactor',e.target.value)} style={{...css.input,width:54,padding:'3px 6px',textAlign:'center'}}/>× mediana
                   </label>
                   <label style={{fontSize:11,color:'#1C1C1E',display:'flex',alignItems:'center',gap:5}} title="El mes en curso está incompleto: excluirlo evita sub-proyectar">
-                    <input type="checkbox" checked={paramsCalc.excluirMesActual} onChange={e=>guardarParam('rep_excluir_mes_actual',e.target.checked?'true':'false','excluirMesActual')}/> Excluir mes en curso
+                    <input type="checkbox" checked={!!paramsVista.excluirMesActual} onChange={e=>editarParam('excluirMesActual',e.target.checked)}/> Excluir mes en curso
                   </label>
+                  {paramsBorrador&&(
+                    <>
+                      <button onClick={guardarParams} disabled={guardandoParams}
+                        style={{padding:'4px 12px',borderRadius:8,cursor:guardandoParams?'wait':'pointer',fontSize:11.5,fontWeight:700,background:'#16213E',color:'#fff',border:'1.5px solid #16213E'}}>
+                        {guardandoParams?'Guardando…':'Guardar parámetros'}
+                      </button>
+                      <button onClick={()=>setParamsBorrador(null)} disabled={guardandoParams}
+                        style={{padding:'4px 10px',borderRadius:8,cursor:'pointer',fontSize:11.5,fontWeight:600,background:'#fff',color:'#6E6E73',border:'1.5px solid #E5E7EB'}}>
+                        Descartar
+                      </button>
+                      <span style={{fontSize:10.5,color:'#B25E09',fontWeight:600}}>Cambios sin guardar: el cálculo sigue con los valores anteriores.</span>
+                    </>
+                  )}
+                  {!paramsBorrador&&(paramsLocal.modificado||config?.rep_params_modificado)&&(
+                    <span style={{fontSize:10.5,color:'#767A83'}}>Último cambio: {paramsLocal.modificado||config.rep_params_modificado}</span>
+                  )}
+                </div>
+              ):(
+                <div style={{fontSize:10.5,color:'#767A83',marginTop:8}}>
+                  Parámetros del cálculo: {paramsCalc.mesesAnalisis} meses · quiebre bajo {Math.round(paramsCalc.umbralQuiebre*100)} % · pico máx. {paramsCalc.outlierFactor}× mediana · {paramsCalc.excluirMesActual?'sin':'con'} el mes en curso. Los cambia Dirección.
                 </div>
               )}
             </div>
@@ -17036,9 +17101,15 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
     setGuardando(true);setMsg('Anulando solicitud...')
     try{
       const ts=new Date().toISOString()
-      // Liberar stock reservado solo si la solicitud estaba en analisis
-      // (en etapas posteriores el stock ya fue descontado físicamente)
-      if(sol.etapa==='analisis'){
+      // Liberar la reserva del CD en toda etapa previa al despacho (24-12-2026, etapa 1).
+      // Antes solo se liberaba en "analisis": anular en confirmación de sucursal o en
+      // validación CD dejaba las unidades descontadas hasta la siguiente carga del Excel.
+      // Lo ya despachado no se libera: BSALE lo descontó del CD con la guía.
+      if(['solicitado','suc_confirma','analisis','cd_valida'].includes(sol.etapa)){
+        const yaDespachado=(itemId)=>despachos.filter(d=>d.estado!=='cancelado').reduce((acc,d)=>{
+          const di=(d.despacho_items||[]).find(x=>x.sol_item_id===itemId)
+          return acc+(parseFloat(di?.cantidad_despachada)||0)
+        },0)
         // Liberar TODOS los ítems que tuvieron stock descontado al crear
         // incluyendo los eliminados (cantidad_original) — el stock fue descontado con ese valor
         const todosLosItems=items.map(it=>({
@@ -17046,9 +17117,9 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
           // Si fue eliminado usar cantidad_original (lo que se descontó al crear)
           // Si fue modificado usar cantidad_original también
           // Si está activo usar cantidad_a_despachar
-          _deltaLiberar: it.eliminado
+          _deltaLiberar: Math.max(0,(it.eliminado
             ? (it.cantidad_original||it.cantidad_a_despachar||0)
-            : (it.cantidad_a_despachar||0)
+            : (it.cantidad_a_despachar||0))-yaDespachado(it.id))
         })).filter(it=>it.sku&&it._deltaLiberar>0)
 
         for(const it of todosLosItems){
@@ -41270,6 +41341,10 @@ function ConfigView({cu,sucs,usuarios,config,onRefresh,onLoadProds,nav,onSub,emb
       // (los datos sí se guardaban, pero la pantalla mostraba error y no refrescaba).
       let totalVentasHist=0
       let periodosOk=[]
+      // 24-12-2026 (etapa 1): controles de la carga
+      let filasOmitidas=0; const sucsOmitidas=[]   // filas con una sucursal que no existe en el sistema
+      let ventasMensuales=true                      // false = los títulos de venta no son "Mes Año" (p. ej. semanas)
+      let reservas=null                             // resultado de volver a aplicar reservas y tránsito
       if(hojaFlat){
         const ws=wb.Sheets[hojaFlat];const raw=XLSX.utils.sheet_to_json(ws,{header:1,defval:0})
         // FIX 03-09: la fila de headers VARÍA entre exportaciones de BSALE (fila 5 ó 6).
@@ -41288,6 +41363,10 @@ function ConfigView({cu,sucs,usuarios,config,onRefresh,onLoadProds,nav,onSub,emb
           return m?`${m[2]}-${String(MESES_ES[m[1]]).padStart(2,'0')}`:null
         })
         periodosOk=periodos.filter(Boolean)
+        // Las 4 columnas de venta deben ser meses ("Unidades Vendida Mayo 2026"). Con períodos
+        // semanales la app leía semanas como meses y la demanda salía unas 4 veces menor:
+        // en ese caso el stock se carga igual, pero la venta NO se toca.
+        ventasMensuales=periodosOk.length===4&&new Set(periodosOk).size===4
         if(soloVentasHist&&periodosOk.length===0) throw new Error('Modo histórico: no pude leer los meses en los títulos ("Unidades Vendida <Mes> <Año>").')
         // FIX 05-08: mpMap = stock del CD disponible para reponer. Antes tomaba
         // cualquier fila con 'aipu' y la TIENDA Maipú contaminaba/pisaba el CD.
@@ -41304,7 +41383,10 @@ function ConfigView({cu,sucs,usuarios,config,onRefresh,onLoadProds,nav,onSub,emb
           // coincidencia exacta contra la BD como respaldo (sucursales futuras)
           const exact=sucs.filter(s=>s.tipo_ubicacion!=='bodega_auxiliar').find(s=>norm(s.nombre)===nl)
           if(exact) return{codigo:exact.codigo,nombre:exact.nombre}
-          return{codigo:nl.replace(/\s+/g,'_').slice(0,20),nombre:n}
+          // 24-12-2026 (etapa 1): una "sucursal" que no existe en el sistema NO crea productos.
+          // Antes se inventaba un código con ese texto y una carga con las columnas corridas
+          // dejaba filas basura con un código de barras como sucursal (224 al 24-12).
+          return null
         }
         const porSuc={};dataRows.forEach(r=>{
           const ns=String(r[3]||r[6]||'').trim();if(!ns) return
@@ -41318,10 +41400,14 @@ function ConfigView({cu,sucs,usuarios,config,onRefresh,onLoadProds,nav,onSub,emb
         })
         for(const[ns,rows] of Object.entries(porSuc)){
           // __cd_mp__ = Maipú procesado como CD, siempre mapea a cd_mp
-          const{codigo,nombre}=ns==='__cd_mp__'?{codigo:'cd_mp',nombre:'CD Maipú'}:mapSuc(ns)
+          const dest=ns==='__cd_mp__'?{codigo:'cd_mp',nombre:'CD Maipú'}:mapSuc(ns)
+          if(!dest){ filasOmitidas+=rows.length; if(sucsOmitidas.length<5) sucsOmitidas.push(ns); continue }
+          const{codigo,nombre}=dest
           const esCD=codigo==='cd_mp'
           setUploadProg(`Procesando ${nombre} (${rows.length} SKUs)...`);sucsImp.push(nombre)
-          const ps=rows.map(r=>{const sku=String(r[5]||'').trim();const barcode=String(r[4]||'').trim();const stockAct=parseFloat(r[11])||0;const stMaipu=esCD?stockAct:(mpMap[sku]??mpMap[barcode]??0);const valorTotal=parseFloat(r[12])||0;const precioCosto=stockAct>0?Math.round(valorTotal/stockAct):null;const prod={sku,producto:String(r[1]||'').trim(),tipo_producto:String(r[0]||'').trim()||'SIN CLASIFICAR',venta_mes_1:parseFloat(r[7])||0,venta_mes_2:parseFloat(r[8])||0,venta_mes_3:parseFloat(r[9])||0,venta_mes_4:parseFloat(r[10])||0,stock_actual:stockAct,stock_transito:0,stock_maipu:stMaipu,dias_fabricacion:15,dias_emergencia:0,dias_cobertura_objetivo:30,activo:true,sucursal_codigo:codigo,sucursal_origen:nombre,precio_venta:0};if(precioCosto!==null)prod.precio_costo=precioCosto;return prod})
+          const ps=rows.map(r=>{const sku=String(r[5]||'').trim();const barcode=String(r[4]||'').trim();const stockAct=parseFloat(r[11])||0;const stMaipu=esCD?stockAct:(mpMap[sku]??mpMap[barcode]??0);const valorTotal=parseFloat(r[12])||0;const precioCosto=stockAct>0?Math.round(valorTotal/stockAct):null;const prod={sku,producto:String(r[1]||'').trim(),tipo_producto:String(r[0]||'').trim()||'SIN CLASIFICAR',stock_actual:stockAct,stock_maipu:stMaipu,dias_fabricacion:15,dias_emergencia:0,dias_cobertura_objetivo:30,activo:true,sucursal_codigo:codigo,sucursal_origen:nombre,precio_venta:0};if(ventasMensuales)Object.assign(prod,{venta_mes_1:parseFloat(r[7])||0,venta_mes_2:parseFloat(r[8])||0,venta_mes_3:parseFloat(r[9])||0,venta_mes_4:parseFloat(r[10])||0});if(precioCosto!==null)prod.precio_costo=precioCosto;return prod}).filter(x=>x.sku)
+          // stock_transito ya no se pone en 0 aquí: lo que el CD despachó y la tienda no ha
+          // recibido se recompone desde las solicitudes al final de la carga (log_fn_reaplicar_reservas).
           // ── Serie mensual permanente (log_ventas_historicas) ──
           // Un registro por SKU × mes con período válido. Los meses CERRADOS los
           // protege el trigger de la base (no se sobreescriben); el mes en curso sí.
@@ -41347,7 +41433,11 @@ function ConfigView({cu,sucs,usuarios,config,onRefresh,onLoadProds,nav,onSub,emb
             totalVentasHist+=vm.length
           }
           if(soloVentasHist){ totalSkus+=ps.length; continue }   // histórico: NO tocar stock ni ventana móvil
-          for(let i=0;i<ps.length;i+=100){const{error}=await supabase.from('log_productos').upsert(ps.slice(i,i+100),{onConflict:'sku,sucursal_codigo'});if(error) throw error}
+          // Con costo y sin costo van en lotes separados: en un mismo lote la fila sin precio_costo
+          // se guardaba con el costo vacío y se perdía el último costo conocido del producto sin stock.
+          for(const grupo of [ps.filter(x=>x.precio_costo!==undefined),ps.filter(x=>x.precio_costo===undefined)]){
+            for(let i=0;i<grupo.length;i+=100){const{error}=await supabase.from('log_productos').upsert(grupo.slice(i,i+100),{onConflict:'sku,sucursal_codigo'});if(error) throw error}
+          }
           totalSkus+=ps.length
         }
       } else throw new Error('Formato no reconocido. Busca una hoja "reposition_stock".')
@@ -41357,10 +41447,25 @@ function ConfigView({cu,sucs,usuarios,config,onRefresh,onLoadProds,nav,onSub,emb
         setUploadMsg(`✅ Historial cargado: ${totalVentasHist.toLocaleString('es-CL')} registros de venta (${periodosOk.join(', ')}) en ${sucsImp.join(', ')}. Stock vigente intacto.`);setUploadProg('')
         onRefresh();return
       }
+      if(totalSkus===0) throw new Error(`Ninguna fila corresponde a una sucursal del sistema${sucsOmitidas.length?` (el archivo trae: ${sucsOmitidas.join(', ')})`:''}. Revisa que las columnas del reporte no estén corridas.`)
+      // 24-12-2026 (etapa 1): la carga deja el stock del CD tal como está en BSALE. Aquí se vuelve
+      // a descontar lo solicitado y aún no despachado (reservas) y se recompone el tránsito a tiendas,
+      // para que lo ya comprometido a una tienda no aparezca disponible para otra.
+      setUploadProg('Aplicando reservas y tránsito de las solicitudes vigentes...')
+      try{
+        const{data:rr,error:eRR}=await supabase.rpc('log_fn_reaplicar_reservas')
+        if(eRR) throw eRR
+        reservas=rr
+      }catch(eR){ reservas={error:eR?.message||'sin detalle'} }
       // Extraer fecha del reporte Bsale
       const fechaStock = extraerFechaExcel(wb, XLSX.utils)
       await supabase.from('config_sistema').upsert([{clave:'log_ultima_sincronizacion',valor:new Date().toISOString()},{clave:'log_hojas_importadas',valor:sucsImp.join(', ')},{clave:'log_fecha_stock_bsale',valor:fechaStock||hoy(),descripcion:'Fecha del reporte de stock Bsale importado'},{clave:'log_ultimo_archivo_stock',valor:file?.name||'(sin nombre)',descripcion:'Nombre del último archivo de stock importado'},{clave:'log_ultimo_archivo_skus',valor:String(totalSkus),descripcion:'SKUs importados en la última carga de stock'},{clave:'log_ultimo_archivo_por',valor:cu?.nombre||'',descripcion:'Quién realizó la última carga de stock'}],{onConflict:'clave'})
-      setUploadMsg(`✅ ${totalSkus} SKUs importados (${sucsImp.join(', ')})`+(totalVentasHist?` · historial: ${totalVentasHist.toLocaleString('es-CL')} registros (${periodosOk.join(', ')})`:''));setUploadProg('')
+      const avisos=[]
+      if(!ventasMensuales) avisos.push('⚠️ Las columnas de venta no vienen por mes ("Unidades Vendida <Mes> <Año>"): se cargó el stock y la venta quedó como estaba. Exporta el reporte con períodos mensuales para actualizar la venta.')
+      if(filasOmitidas>0) avisos.push(`⚠️ ${filasOmitidas} fila(s) omitidas porque su sucursal no existe en el sistema (${sucsOmitidas.join(', ')}).`)
+      if(reservas?.error) avisos.push(`⚠️ No se pudieron volver a aplicar las reservas (${reservas.error}): el stock del CD muestra el total de BSALE, sin descontar lo solicitado.`)
+      else if(reservas) avisos.push(`Reservas del CD: ${Number(reservas.unidades_reservadas||0).toLocaleString('es-CL')} unidades en ${reservas.solicitudes_con_reserva||0} solicitud(es) sin despachar · En tránsito a tiendas: ${Number(reservas.unidades_en_transito||0).toLocaleString('es-CL')} unidades.`)
+      setUploadMsg(`✅ ${totalSkus} SKUs importados (${sucsImp.join(', ')})`+(totalVentasHist?` · historial: ${totalVentasHist.toLocaleString('es-CL')} registros (${periodosOk.join(', ')})`:'')+(avisos.length?' — '+avisos.join(' '):''));setUploadProg('')
       // Recargar prods en memoria además de los datos maestros
       // onRefresh dispara loadAll (usuarios/sucs/config) y onLoadProds recarga el catálogo de productos
       onRefresh();if(onLoadProds) await onLoadProds()
@@ -43213,6 +43318,7 @@ export function LogisticaApp({cu:cuErp, setAppActual}) {
         supabase.from('log_sucursales').select('*').eq('activa',true).order('nombre'),
         supabase.from('config_sistema').select('*'),
         supabase.from('log_solicitudes_reposicion').select('*,items:log_sol_rep_items(*)').order('created_at',{ascending:false}).limit(200),
+        cargarClaseOficial(),   // clase ABC oficial de Compras (no lanza error: sin ella se usa el cálculo anterior)
       ])
       // Detectar sesión expirada (error 401 o PGRST301)
       const sesionExpirada=[rusu,rsuc,rcfg].some(r=>
