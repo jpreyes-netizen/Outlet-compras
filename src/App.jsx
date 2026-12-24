@@ -1438,7 +1438,7 @@ function LeyendaCalculo({r,onClose,cu,onRevisado}){
         <div style={caja}>
           <div style={h2}>3. Parámetros</div>
           {fila("Lead time (fabricación + despacho)",`${d.lt} días`,d.lt_fuente)}
-          {fila(`Seguridad de la clase ${d.clase}`,`${d.ss_dias} días`)}
+          {fila(`Seguridad de la clase ${d.clase}${d.clase_por_frecuencia?` (A por frecuencia: se vende el ${lcN(d.frec_pct,0)} % de los días)`:""}`,`${d.ss_dias} días`)}
           {fila(`Cobertura de la categoría ${d.tipo}`,`${d.cob_dias} días`)}
         </div>
         {rt&&estadoComprable(d.estado)&&<div style={caja}>
