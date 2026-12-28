@@ -8,7 +8,8 @@
 // productos y los precios. Este agente:
 //   1. lee el XML de cada factura nueva de proveedores con OC,
 //   2. busca en BSALE la recepción de stock de su guía,
-//   3. le pide a la base que proponga la OC y, si está encendido, la asocie.
+//   3. le pide a la base que proponga la OC y, si está encendido, la asocie, y
+//      que busque en el banco los pagos que ya cubren una factura impaga.
 // Las reglas están en SQL (fn_cmp_fact_candidatas): aquí no se decide nada.
 //
 // POST { limite?: 1-80, origen?: 'cron' | 'manual' }. Corre a diario después de
@@ -169,7 +170,7 @@ Deno.serve(async (req) => {
     }
 
     // 3. Proponer y asociar
-    const cierre = await rpc<{ asociadas: number; por_confirmar: number }>("fn_cmp_fact_cerrar", { p_corrida: corrida, p_leidas: leidas, p_sin_leer: sinLeer });
+    const cierre = await rpc<{ asociadas: number; por_confirmar: number; pagos: number }>("fn_cmp_fact_cerrar", { p_corrida: corrida, p_leidas: leidas, p_sin_leer: sinLeer });
     const quedan = (await rpc<unknown[]>("fn_cmp_fact_por_leer", { p_limite: 500 })).length;
     const sinVerificar = tk?.valor ? (await rpc<unknown[]>("fn_cmp_fact_por_verificar", { p_limite: 500 })).length : 0;
     return json({ ok: true, leidas, sin_leer: sinLeer, verificadas, ...cierre, quedan: quedan + sinVerificar, duracion_s: Math.round((Date.now() - inicio) / 1000) });

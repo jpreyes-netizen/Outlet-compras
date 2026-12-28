@@ -11,8 +11,9 @@
 // Invocación: POST {} (cron 08:30 Chile) · {"dry_run":true} arma y no envía ·
 // {"to":["correo"]} sobreescribe destinatarios (pruebas; exige x-cron-key).
 //
-// v4 (28-dic-2026): suma lo que encontró el agente de facturas (v_cmp_fact_aviso): facturas por vencer con
-// mercadería que no llegó, recepciones sin registrar y precios sobre la OC. Va dentro del mismo correo (P4).
+// v4 (28-dic-2026): suma lo que encontró el agente de facturas (v_cmp_fact_aviso): facturas por vencer o por
+// reclamar con mercadería que no llegó, pagos sin conciliar y precios sobre la OC. Va en el mismo correo (P4).
+// Las cuotas de OC que el banco ya pagó dejan de contarse como vencidas: al 28-12 eran 857 de los 1.843 millones.
 // Además, cambiar el destinatario exige la llave: antes cualquiera con la URL podía pedir el resumen a su correo.
 // Infraestructura Brevo idéntica a asistencia-reporte-diario v12.
 // ═══════════════════════════════════════════════════════════════════════════
@@ -58,7 +59,7 @@ function seccion(titulo: string, color: string, items: Pend[], max = 10): string
 }
 
 // ─── Facturas por OC: lo que el agente dejó por revisar ───
-type Aviso = { tipo:string; severidad:string; oc_id:string|null; folio:string|null; proveedor:string; titulo:string; detalle:string|null; accion:string; monto:number|null; base:string }
+type Aviso = { tipo:string; severidad:string; area:string; oc_id:string|null; folio:string|null; proveedor:string; titulo:string; detalle:string|null; accion:string; monto:number|null; base:string }
 
 function seccionFacturas(av: Aviso[], confirmar: number, solas: number): string {
   if (!av.length && !confirmar && !solas) return ''
@@ -67,7 +68,7 @@ function seccionFacturas(av: Aviso[], confirmar: number, solas: number): string 
     <td style="padding:7px 10px;border-bottom:1px solid ${C.line};font-size:12.5px;color:${C.ink}">
       <b>${esc(a.titulo)}</b>
       <div style="font-size:11.5px;color:${C.ink};margin-top:1px">${esc(a.detalle)}</div>
-      <div style="font-size:10.5px;color:${C.slate};margin-top:1px">${esc([a.oc_id, a.proveedor].filter(Boolean).join(' · '))} · <span style="color:${a.severidad === 'alta' ? C.rojo : C.ambar};font-weight:700">${esc(a.accion)}</span></div>
+      <div style="font-size:10.5px;color:${C.slate};margin-top:1px">${esc([a.oc_id, a.proveedor].filter(Boolean).join(' · '))} · ${esc(a.area)}: <span style="color:${a.severidad === 'alta' ? C.rojo : C.ambar};font-weight:700">${esc(a.accion)}</span></div>
     </td>
     <td align="right" style="padding:7px 10px;border-bottom:1px solid ${C.line};white-space:nowrap;font-size:12.5px;font-weight:700;color:${C.ink}">${a.monto ? `${fmt(a.monto)}<div style="font-size:10px;font-weight:400;color:${C.slate}">${esc(a.base)}</div>` : ''}</td></tr>`).join('')
   const pie = [av.length > 8 ? `${av.length - 8} avisos más` : '', confirmar ? `${confirmar} ${confirmar === 1 ? 'factura espera' : 'facturas esperan'} que confirmes su OC` : '', solas ? `el agente asoció ${solas} desde ayer` : ''].filter(Boolean).join(' · ')
@@ -115,19 +116,26 @@ Deno.serve(async (req: Request) => {
     const { data: pend, error } = await sb.from('v_oc_pendientes_compuerta')
       .select('*').order('severidad').order('dias', { ascending: false }).limit(20000)
     if (error) throw new Error('vista: ' + error.message)
-    const P = (pend || []) as Pend[]
+    const todos = (pend || []) as Pend[]
 
     // Lo del agente de facturas es un agregado: si falla, el resumen sale igual
     let av: Aviso[] = [], confirmar = 0, solas = 0
+    const pagadas = new Set<string>() // OC que el banco ya pagó completas: sus cuotas «pendientes» no son deuda
     try {
-      const [a, c, s] = await Promise.all([
-        sb.from('v_cmp_fact_aviso').select('tipo,severidad,oc_id,folio,proveedor,titulo,detalle,accion,monto,base').eq('gestionado', false).in('severidad', ['alta', 'media']).neq('tipo', 'sin_rut').order('severidad').order('monto', { ascending: false }).limit(200),
+      const [a, c, s, o] = await Promise.all([
+        sb.from('v_cmp_fact_aviso').select('tipo,severidad,area,oc_id,folio,proveedor,titulo,detalle,accion,monto,base').eq('gestionado', false).in('severidad', ['alta', 'media']).order('severidad').order('monto', { ascending: false }).limit(200),
         sb.from('cmp_fact_sugerencia').select('id', { count: 'exact', head: true }).eq('estado', 'pendiente'),
         sb.from('cmp_fact_sugerencia').select('id', { count: 'exact', head: true }).eq('estado', 'automatica').gte('resuelta_at', new Date(Date.now() - 24 * 3600e3).toISOString()),
+        sb.from('v_cmp_fact_oc').select('oc_id').eq('pagada', true).limit(5000),
       ])
-      if (a.error) throw new Error(a.error.message)
+      if (a.error || o.error) throw new Error((a.error || o.error)!.message)
       av = (a.data || []) as Aviso[]; confirmar = c.count || 0; solas = s.count || 0
+      for (const x of o.data || []) pagadas.add(x.oc_id)
     } catch (e) { console.error('[oc-vigia-diaria] facturas:', (e as Error).message) }
+
+    const yaPagadas = todos.filter(p => p.tipo_evento === 'pago_hito' && !!p.oc_id && pagadas.has(p.oc_id))
+    const montoYa = yaPagadas.reduce((s, p) => s + (p.monto || 0), 0)
+    const P = todos.filter(p => !yaPagadas.includes(p))
 
     // P0: sin pendientes → sin correo
     if (!P.length && !av.length && !confirmar) {
@@ -141,7 +149,7 @@ Deno.serve(async (req: Request) => {
     const cierre = g('por_cerrar'), docs = g('doc_sin_validar'), estados = g('estado_detenido')
     const montoPagosVenc = pagos.filter(p=>p.severidad==='vencido').reduce((s,p)=>s+(p.monto||0),0)
 
-    const resumen = `<div style="background:#fff;border-left:4px solid ${C.navy};padding:12px 16px;margin:0 0 14px">\n      <div style="font-size:13px;color:${C.ink};line-height:1.6"><b>${P.length} pendientes</b> en el flujo de compras · <b style=\"color:${C.rojo}\">${venc.length} vencidos</b> ·\n      hitos de pago vencidos por <b>${fmt(montoPagosVenc)}</b> · ${cierre.length} OC esperando cierre · ${docs.length} documentos sin validar${av.length ? ` · <b>${av.length} avisos de facturas</b>` : ''}</div></div>`
+    const resumen = `<div style="background:#fff;border-left:4px solid ${C.navy};padding:12px 16px;margin:0 0 14px">\n      <div style="font-size:13px;color:${C.ink};line-height:1.6"><b>${P.length} pendientes</b> en el flujo de compras · <b style=\"color:${C.rojo}\">${venc.length} vencidos</b> ·\n      hitos de pago vencidos por <b>${fmt(montoPagosVenc)}</b> · ${cierre.length} OC esperando cierre · ${docs.length} documentos sin validar${av.length ? ` · <b>${av.length} avisos de facturas</b>` : ''}</div>${yaPagadas.length ? `<div style="font-size:12px;color:${C.slate};margin-top:4px">No se cuentan ${yaPagadas.length} cuotas por ${fmt(montoYa)}: el banco ya las pagó y falta marcarlas en la OC.</div>` : ''}</div>`
 
     const contenido = resumen
       + seccionFacturas(av, confirmar, solas)
@@ -158,10 +166,10 @@ Deno.serve(async (req: Request) => {
 
     const r = await enviar(to, subject, html, dryRun)
     if (!dryRun) await sb.from('oc_alertas_log').insert({ tipo_evento:'digest_diario', destinatario: to.join(','), severidad: venc.length ? 'vencido' : 'por_vencer',
-      payload: { pendientes: P.length, vencidos: venc.length, pagos: pagos.length, monto_pagos_vencidos: montoPagosVenc, cierre: cierre.length, docs: docs.length, etas: etas.length, facturas: av.length, por_confirmar: confirmar } })
+      payload: { pendientes: P.length, vencidos: venc.length, pagos: pagos.length, monto_pagos_vencidos: montoPagosVenc, cierre: cierre.length, docs: docs.length, etas: etas.length, facturas: av.length, por_confirmar: confirmar, cuotas_ya_pagadas: yaPagadas.length, monto_ya_pagado: montoYa } })
 
     return json({ ok: true, fecha: hoy, dry_run: dryRun, to, pendientes: P.length, vencidos: venc.length,
-      por_tipo: { pagos: pagos.length, docs: docs.length, etas: etas.length, cierre: cierre.length, aprobaciones: aprob.length, estados: estados.length, facturas: av.length, por_confirmar: confirmar },
+      por_tipo: { pagos: pagos.length, docs: docs.length, etas: etas.length, cierre: cierre.length, aprobaciones: aprob.length, estados: estados.length, facturas: av.length, por_confirmar: confirmar, cuotas_ya_pagadas: yaPagadas.length, monto_ya_pagado: montoYa },
       subject, ...(dryRun ? { html_kb: Math.round(html.length/1024), ...(body.html === true && await llaveOk(req) ? { html } : {}) } : { brevo: r }) })
   } catch (e) { return json({ error: (e as Error).message }, 500) }
 })
