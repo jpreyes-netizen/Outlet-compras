@@ -811,9 +811,10 @@ with f as materialized (select * from public.v_cmp_fact_factura), o as materiali
     cross join lateral (select sum(coalesce(i.cantidad_recibida, i.cantidad)) uds from public.log_recepcion_items i where i.recepcion_id = r.log_recepcion_id) l
    where r.log_recepcion_id is not null and r.tipo in ('guia', 'guia_factura') and l.uds > 0 and c.uds > l.uds order by r.oc_id, c.uds - l.uds desc
 ), plazo as materialized (
-  -- Ley 19.983: 8 días corridos desde que el SII recibe la factura para reclamarla; después se da por aceptada. Se cuenta desde la emisión, que casi siempre es el mismo día.
-  select f.libro_id, f.fecha + 8 hasta, f.fecha + 8 - h.d dias, case when f.fecha + 8 = h.d then ' Hoy vence el plazo para reclamarla en el SII.' when f.fecha + 8 = h.d + 1 then ' Queda 1 día para reclamarla en el SII.' else ' Quedan ' || (f.fecha + 8 - h.d) || ' días para reclamarla en el SII.' end txt
-    from f, hoy h where f.fecha + 8 >= h.d
+  -- Ley 19.983: 8 días corridos para reclamar una factura; después se da por aceptada. El SII los cuenta desde la hora en que la recibió, así que el último
+  -- día completo es el séptimo. Se parte de la emisión, que casi siempre es el mismo día. Con acuse de recibo ya no se puede reclamar, y eso el ERP no lo sabe.
+  select f.libro_id, f.fecha + 7 hasta, f.fecha + 7 - h.d dias, case when f.fecha + 7 = h.d then ' Hoy es el último día para reclamarla en el SII.' when f.fecha + 7 = h.d + 1 then ' Queda 1 día para reclamarla en el SII.' else ' Quedan ' || (f.fecha + 7 - h.d) || ' días para reclamarla en el SII.' end txt
+    from f, hoy h where f.fecha + 7 >= h.d
 ), faltan as (
   -- El mismo producto recibido sin facturar en otra OC del proveedor: la guía puede estar en la OC equivocada. Si solo falta una parte, tiene que sobrar justo eso.
   select f.*, not exists (select 1 from o o3 where o3.oc_id = f.oc_id and o3.n_envios > 0) oc_sin_rec, coalesce(f.uds, 0) = 0 or f.falta >= f.uds todo, f.danadas > 0 and f.danadas >= f.falta rotas, round(f.falta_neto * f.total / nullif(f.neto, 0)) falta_total,
@@ -823,9 +824,9 @@ with f as materialized (select * from public.v_cmp_fact_factura), o as materiali
 ), a as (
   -- Se está acabando el plazo para reclamar una factura que no llegó completa. Los primeros días no se avisa: hay proveedores que facturan antes de despachar.
   select 'reclamar' tipo, 'alta' severidad, 'Finanzas' area, x.oc_id, x.libro_id, x.folio, x.proveedor, x.falta_total monto, p.hasta fecha, x.vence,
-         case when p.dias = 0 then 'Hoy vence el plazo para reclamar la factura ' when p.dias = 1 then 'Queda 1 día para reclamar la factura ' else 'Quedan ' || p.dias || ' días para reclamar la factura ' end || x.folio || ': '
+         case when p.dias = 0 then 'Hoy es el último día para reclamar la factura ' when p.dias = 1 then 'Queda 1 día para reclamar la factura ' else 'Quedan ' || p.dias || ' días para reclamar la factura ' end || x.folio || ': '
            || case when x.uds is null then 'cobra más de lo recibido' when x.todo then 'sus ' || public.fn_cmp_miles(x.uds) || ' unidades no han llegado' else 'faltan ' || public.fn_cmp_miles(x.falta) || ' de ' || public.fn_cmp_miles(x.uds) || ' unidades' end titulo,
-         'Se emitió el ' || to_char(x.fecha, 'DD-MM') || ' por $' || public.fn_cmp_miles(x.total) || ' con IVA. Si no se reclama en el SII hasta el ' || to_char(p.hasta, 'DD-MM') || ', se da por aceptada.' detalle, 'Confirmar la entrega o reclamarla en el SII' accion
+         'Se emitió el ' || to_char(x.fecha, 'DD-MM') || ' por $' || public.fn_cmp_miles(x.total) || ' con IVA. Se puede reclamar en el SII hasta el ' || to_char(p.hasta, 'DD-MM') || ', si no tiene acuse de recibo; después se da por aceptada.' detalle, 'Confirmar la entrega o reclamarla en el SII' accion
     from faltan x join plazo p on p.libro_id = x.libro_id where p.dias <= 4 and x.recepcion <> 'por_registrar'
   union all
   -- Impaga, vence en 10 días o menos y no todo llegó bien
