@@ -9,6 +9,8 @@ import{DataGrid}from'./finanzas/conciliacion/DataGrid'
      a su OC o la propone, y la compara con lo recibido en Logística y en BSALE.
    · Aquí se confirma lo que quedó en duda, se busca una factura, se ve cada OC envío por envío y hasta cuánto se
      puede pagar de cada factura. Lo que se reclama o se corrige se vuelve a revisar: si sigue igual, el aviso regresa.
+   · La misma pantalla está en Compras y en Finanzas; cada uno parte con los avisos de su área. Un listado de pagos se
+     pega desde la planilla y responde factura por factura. Bodega ve en Logística › Recepción lo que falta registrar.
    Las reglas y los números vienen de la base: la pantalla no calcula diferencias por su cuenta.
    SQL: supabase/sql/2026-12-28_compras_facturas_por_oc.sql · Agente: supabase/functions/cmp-agente-facturas
    ════════════════════════════════════════════════════════════════════ */
@@ -33,14 +35,15 @@ const td={padding:"7px 8px",fontSize:12.5,borderTop:"1px solid #F1F2F4",vertical
 const der={textAlign:"right",fontVariantNumeric:"tabular-nums",whiteSpace:"nowrap"}
 
 const NIVEL={alta:{l:"Segura",c:VERDE},media:{l:"Probable",c:AMBAR},baja:{l:"Solo calza el contenido",c:SLATE},manual:{l:"A mano",c:SLATE}}
-const REC={recibida:{l:"Recibida",c:VERDE},parcial:{l:"Llegó en parte",c:ROJO},sin_recepcion:{l:"Sin recepción",c:ROJO},por_registrar:{l:"Falta registrar en la OC",c:AMBAR},ajuste:{l:"Ajuste, sin unidades",c:SLATE},sin_oc:{l:"Sin OC",c:SLATE}}
+const REC={recibida:{l:"Recibida",c:VERDE},parcial:{l:"Llegó en parte",c:ROJO},sin_recepcion:{l:"Sin recepción",c:ROJO},por_registrar:{l:"Falta registrar en la OC",c:AMBAR},ajuste:{l:"Ajuste, sin unidades",c:SLATE},repetida:{l:"Repite una guía",c:ROJO},oc_anulada:{l:"OC anulada",c:ROJO},sin_oc:{l:"Sin OC",c:SLATE}}
 const SIT={facturado_de_mas:{l:"Facturado sin recibir",c:ROJO},por_facturar:{l:"Falta una factura",c:AMBAR},sin_facturas:{l:"Sin facturas",c:SLATE},en_curso:{l:"En curso",c:AZUL},cuadrada:{l:"Cuadrada",c:VERDE}}
 const FILTRO_OC={cerrar:["Listas para cerrar",o=>o.lista_cerrar],facturado_de_mas:["Facturado sin recibir",o=>o.fact_sin_rec>0],rf:["Recibido sin facturar",o=>o.rec_sin_fact>0],en_curso:["En curso",o=>o.situacion==="en_curso"],cuadrada:["Cuadradas",o=>o.situacion==="cuadrada"]}
 // Sin OC también se sabe si la mercadería llegó, por el número de la guía o de la factura
 const recDe=f=>f.recepcion==="parcial"&&f.danadas>0&&f.danadas>=f.falta?{l:"Llegó con dañadas",c:AMBAR}:f.recepcion!=="sin_oc"?REC[f.recepcion]||REC.recibida:f.cmp_uds>0||f.log_uds>0?{l:"Llegó, falta la OC",c:AMBAR}:/\bmuestras?\b/i.test(f.oc_texto||"")?{l:"Muestras, sin OC",c:SLATE}:REC.sin_oc
-const PAGO={pagada:{l:"Pagada",c:VERDE},parcial:{l:"Pago parcial",c:AMBAR},sin_pagar:{l:"Sin pagar",c:SLATE},compensada_nc:{l:"Compensada con NC",c:SLATE},por_conciliar:{l:"Pagada, falta conciliar",c:AZUL}}
-const VER={pagar:{l:"Sí",c:VERDE},parcial:{l:"Solo lo recibido",c:AMBAR},registrar:{l:"Falta registrarla",c:AMBAR},esperar:{l:"Todavía no",c:ROJO},sin_aprobar:{l:"OC sin aprobar",c:ROJO},por_conciliar:{l:"Ya pagada, falta conciliar",c:AZUL},pagada:{l:"Pagada",c:SLATE},sin_oc:{l:"Falta la OC",c:SLATE}}
-const AREAS=["Finanzas","Abastecimiento","Bodega","Dirección"]
+const PAGO={pagada:{l:"Pagada",c:VERDE},parcial:{l:"Pago parcial",c:AMBAR},sin_pagar:{l:"Sin pagar",c:SLATE},compensada_nc:{l:"Compensada con NC",c:SLATE},por_conciliar:{l:"Pagada, falta conciliar",c:AZUL},anticipo:{l:"Cubierta por un anticipo",c:AZUL},por_revisar:{l:"Podría estar pagada",c:AMBAR}}
+export const VER={pagar:{l:"Sí",c:VERDE},parcial:{l:"Solo una parte",c:AMBAR},registrar:{l:"Falta registrarla",c:AMBAR},esperar:{l:"Todavía no",c:ROJO},sin_aprobar:{l:"OC sin aprobar",c:ROJO},oc_anulada:{l:"OC anulada",c:ROJO},otra_oc:{l:"Parece de otra OC",c:AMBAR},revisar:{l:"Revisar: podría estar pagada",c:AMBAR},anticipo:{l:"No: la cubre un anticipo",c:AZUL},por_conciliar:{l:"No: ya está pagada",c:AZUL},pagada:{l:"Pagada",c:SLATE},sin_oc:{l:"Falta la OC",c:SLATE}}
+const AREAS=["Finanzas","Abastecimiento","Bodega","Dirección"],SUC={cd_mp:"CD Maipú",mp:"Maipú",lg:"La Granja",la:"Los Ángeles"}
+const YA_PAGADAS=["por_conciliar","anticipo","por_revisar"],POR_PAGAR=["sin_pagar","parcial"],DE_PAGO=["conciliar","anticipo","revisar"] // las tres últimas son tipos de aviso
 const enDias=n=>{const d=new Date();d.setDate(d.getDate()+n);return d.toLocaleDateString("en-CA",{timeZone:"America/Santiago"})}
 const RESULTADO={espera:"Se espera al proveedor, según",reclamado:"Reclamado por",corregido:"Corregido por",aceptado:"Aceptado por"}
 const masDias=(f,n)=>{const d=new Date(f+"T12:00:00Z");d.setUTCDate(d.getUTCDate()+n);return d.toISOString().slice(0,10)}
@@ -49,13 +52,32 @@ const espera=a=>a.tipo==="reclamar"&&a.fecha>enDias(2)
 // Lo reclamado se revisa en una semana, o el día en que vence la factura si es antes: así Finanzas lo ve antes de pagar
 const decidir=a=>({a,r:espera(a)?"espera":"reclamado",volver:a.vence&&a.vence>enDias(0)&&a.vence<enDias(7)?a.vence:enDias(7),nota:""})
 
+/* Por qué se puede pagar, o no, en una frase. La usan la ficha, la revisión de listados y Cuentas por pagar. */
+export function razonPago(f,banco){
+  const sinPago=banco&&POR_PAGAR.includes(f.pago)?` En el banco, cargado al ${fF(banco)}, no hay un pago por ese monto.`:"",lista=x=>(x||[]).join(", "),varias=f.pago_folios?.length>1
+  const menos=[f.falta_neto>0&&!f.falta_aceptada&&(f.danadas>0&&f.danadas>=f.falta?`${plural(f.danadas,"unidad llegó dañada","unidades llegaron dañadas")}`:f.uds==null?`${fmt(f.falta_neto)} neto no están recibidos`:`faltan ${plural(f.falta,"unidad","unidades")} por recibir`),
+    f.cobro_extra>Math.max(20000,.005*f.neto)&&!f.precio_aceptado&&`cobra ${fmt(f.cobro_extra)} neto más que la OC`,f.exceso_neto>0&&`${fmt(f.exceso_neto)} neto pasan lo aprobado en la OC`,f.anticipo>0&&`un anticipo cubre ${fmt(f.anticipo)}`].filter(Boolean).join(" y ")
+  return{pagar:`${fmt(f.pagable)}. Lo que cobra está recibido${f.falta_aceptada||f.precio_aceptado||f.exceso_aceptado?", contando lo que se aceptó":" y al precio de la OC"}${f.anticipo>0?`, y ya se descontó el anticipo de ${fmt(f.anticipo)}`:""}.${sinPago}`,
+    parcial:`Hasta ${fmt(f.pagable)} de los ${fmt(f.saldo)} que se deben: ${menos}.${sinPago}`,
+    esperar:`Lo que cobra no está recibido en la OC.${sinPago}`,registrar:`Llegó, pero la recepción no está en la OC. Al registrarla queda respaldada.${sinPago}`,
+    sin_aprobar:f.cambio?`La ${f.oc_id} tiene un cambio sin aprobar${f.cambio_falta?`: falta ${f.cambio_falta}`:""}.`:`La ${f.oc_id} está ${f.oc_estado}.`,
+    oc_anulada:`La ${f.oc_id} quedó ${f.oc_estado||"eliminada"}: hay que pasarla a la OC que corresponde o reclamarla.`,otra_oc:`Está en la ${f.oc_id} y sus papeles dicen ${f.otra_oc}: hay que cambiarla de OC o confirmar que está bien.`,
+    por_conciliar:`El pago del ${fF(f.pago_fecha)} por ${fmt(f.pago_monto)} ${f.pago_parte?"la incluye":varias?`es de las facturas ${lista(f.pago_folios)}`:f.pago_transf>1?`, en ${f.pago_transf} transferencias, es de esta factura`:"es de esta factura"}${f.pago_otras?.length?` y Finanzas lo tiene en la ${f.pago_otras.join(", la ")}`:" y falta conciliarlo en Finanzas"}. No hay que pagarla de nuevo.`.replace(/ ,/g,","),
+    anticipo:`El pago del ${fF(f.pago_fecha)} por ${fmt(f.pago_monto)} salió antes que la factura y en Finanzas no tiene ninguna asociada. No hay que pagarla de nuevo.`,
+    revisar:f.pago_como==="sin_destino"?`El ${fF(f.pago_fecha)} salió un pago a proveedores por ${fmt(f.pago_monto)}, justo ${Math.abs(f.pago_monto-f.total)<=1?"el total de esta factura":"lo que se debe"}, y el banco no dice a quién fue. Hay que ver el comprobante antes de pagar.`
+      :`El ${fF(f.pago_fecha)} se le pagaron ${fmt(f.pago_monto)}${f.pago_parte?", que calzan con esta factura y también con otras":`, que no calzan con sus facturas${f.pago_otras?.length?` (Finanzas los tiene en la ${f.pago_otras.join(", la ")})`:""}`}. Hay que confirmarlo con el proveedor antes de pagar.`,
+    pagada:"Finanzas ya la muestra pagada.",sin_oc:"Primero hay que saber de qué OC es."}[f.veredicto]||""
+}
+
 /* Mensaje listo para el proveedor, con las cifras del aviso. Se edita antes de copiarlo. */
 function mensajeProveedor(a,f){
   const de=f?`la factura ${f.folio} del ${fF(f.fecha)}${f.oc_id?` (${f.oc_id}${f.guias?.length?`, guía ${f.guias.join(", ")}`:""})`:""}`:"",hola="Hola, ¿cómo estás?\n\n",chao="\n\nQuedamos atentos. Muchas gracias,"
-  if(a.tipo==="precio"){const dif=((String(a.detalle||"").match(/^(?:Se .*? y sigue igual\. )?(.* u\.)/)||[])[1]||"").split(" · ").map(x=>`- ${x}`).join("\n");return`${hola}Estamos revisando ${de} y no calza con los precios de la orden de compra:\n${dif}\n\nEn total son ${fmt(a.monto)} netos de más. ¿Nos confirmas el precio acordado? Si es el de la orden, necesitamos la nota de crédito por la diferencia.${chao}`}
+  if(a.tipo==="pago_sin_factura")return`${hola}Revisando nuestros pagos, vemos ${fmt(a.monto)} transferidos que todavía no tienen factura: ${String(a.detalle||"").replace(/\.$/,"")}.\n\n¿Nos la pueden enviar, o decirnos a qué corresponde?${chao}`
+  if(a.tipo==="repetida")return`${hola}Las facturas ${f?.folio} y ${f?.repite} cobran la misma guía ${f?.guias?.join(", ")||""}, y la mercadería llegó una sola vez.\n\n¿Nos envían la nota de crédito de una de las dos?${chao}`
+  if(a.tipo==="precio"){const dif=String(a.detalle||"").replace(/^Se .*? y sigue igual\. /,"").replace(/ (Quedan? \d+ días?|Hoy es el último día).*$/,"").replace(/ Y \d+ productos más\.$/,"").split(" · ").map(x=>`- ${x}`).join("\n");return`${hola}Estamos revisando ${de} y no calza con los precios de la orden de compra:\n${dif}\n\nEn total son ${fmt(a.monto)} netos de más. ¿Nos confirmas el precio acordado? Si es el de la orden, necesitamos la nota de crédito por la diferencia.${chao}`}
   if(a.tipo==="sin_factura")return`${hola}El ${fF(a.fecha)} recibimos la última entrega de la ${a.oc_id} y todavía no nos llega la factura. ¿Nos la puedes enviar para programar el pago?${chao}`
   if(!f)return""
-  const recibidas=Math.max(0,(f.uds||0)-(f.falta||0)),pagada=!["sin_pagar","parcial"].includes(f.pago),ya=pagada?" La factura ya está pagada.":""
+  const recibidas=Math.max(0,(f.uds||0)-(f.falta||0)),pagada=!POR_PAGAR.includes(f.pago),ya=pagada?" La factura ya está pagada.":""
   if(f.danadas>0&&f.danadas>=f.falta)return`${hola}En ${de}, ${plural(f.danadas,"unidad llegó dañada","unidades llegaron dañadas")} de ${fN(f.uds)}. Quedó anotado al recibir la guía.${ya}\n\n¿Las repones o nos envías una nota de crédito por ${fmt(f.falta_neto)} más IVA?${chao}`
   const cobra=f.uds==null?`Cobra ${fmt(f.neto)} netos y ${f.falta_neto<.99*f.neto?`de eso no tenemos recibidos ${fmt(f.falta_neto)}`:"no tenemos registrado que haya llegado"}.`:`Cobra ${plural(f.uds,"unidad","unidades")} y hasta hoy ${recibidas?`hemos recibido ${fN(recibidas)}: faltan ${fN(f.falta)}`:"no hemos recibido ninguna"}.`
   return`${hola}Estamos revisando ${de}. ${cobra}${ya}\n\n¿Nos confirmas la fecha de entrega o nos envías la nota de crédito por ${fmt(f.falta_neto)} más IVA?${pagada?"":f.pagable>0?" Así podemos programar el pago de lo que ya llegó.":" Con eso podemos programar el pago."}${chao}`
@@ -63,14 +85,20 @@ function mensajeProveedor(a,f){
 const SEV={alta:{c:ROJO,o:0},media:{c:AMBAR,o:1},baja:{c:SLATE,o:2}}
 const QUIEN={agente:"la asoció el agente",dte_referencia:"por los documentos que cita la factura",documento_oc:"por el documento subido a la OC",manual:"a mano",sugerido_aceptado:"sugerencia aceptada en Finanzas"}
 
-/* Lo que espera confirmación (contador del menú) */
-export function useFacturasPorConfirmar(activo=true){
-  const[n,setN]=useState(0)
+/* Lo que espera a quien está mirando: Abastecimiento ve también las OC por confirmar; el administrador, todo lo urgente */
+const AREA_ROL={analista:"Abastecimiento",jefe_admin_finanzas:"Finanzas",dir_finanzas:"Finanzas",contabilidad:"Finanzas",jefe_bodega:"Bodega",operaciones:"Bodega",jefe_operaciones:"Bodega",dir_operaciones:"Bodega",dir_general:"Dirección",dir_negocios:"Dirección"}
+export function usePendientesFacturas(activo=true){
+  const[p,setP]=useState(null)
   useEffect(()=>{if(!activo)return;let vivo=true
-    const leer=()=>supabase.from('cmp_fact_sugerencia').select('id',{count:'exact',head:true}).eq('estado','pendiente').then(({count})=>{if(vivo)setN(count||0)},()=>{})
-    leer();const t=setInterval(leer,5*60*1000);window.addEventListener("facturas-oc",leer)
+    const leer=()=>supabase.rpc('fn_cmp_fact_pendientes').then(({data})=>{if(vivo)setP(data||null)},()=>{})
+    leer();const t=setInterval(leer,10*60*1000);window.addEventListener("facturas-oc",leer)
     return()=>{vivo=false;clearInterval(t);window.removeEventListener("facturas-oc",leer)}},[activo])
-  return n
+  return p
+}
+export function useFacturasPorConfirmar(cu){
+  const p=usePendientesFacturas(!!cu);if(!p||!cu)return 0
+  const altas=x=>p.areas?.[x]?.altas||0,area=AREA_ROL[cu.rol]
+  return cu.rol==="admin"?AREAS.reduce((n,x)=>n+altas(x),0):altas(area)+(area==="Abastecimiento"?p.sugerencias||0:0)
 }
 
 /* ─── Piezas ─── */
@@ -137,6 +165,8 @@ export function EnviosOC({ocId,verFactura,sello}){
     o.rec_sin_fact>0&&o.n_facturas>0&&[AMBAR,`Recibido y sin facturar: ${o.por_plata?"cerca de ":""}${plural(o.rec_sin_fact,"unidad","unidades")}, ${fmt(o.rec_sin_fact_neto)} neto.`],
     o.por_recibir>0&&[AZUL,`Falta que lleguen ${plural(o.por_recibir,"unidad","unidades")}, ${fmt(o.por_recibir_neto)} neto.`],
     o.cerrada&&o.uds_rec<o.uds_ped&&[AMBAR,`La OC está ${o.estado} con ${plural(o.uds_ped-o.uds_rec,"unidad","unidades")} menos que lo pedido.`],
+    o.cambio_sin_aprobar&&[ROJO,"La OC tiene un cambio sin aprobar: sus facturas no se pagan mientras tanto."],
+    o.exceso_neto>0&&[AMBAR,`Llegó y se facturó más de lo aprobado: ${o.por_plata?"":`${plural(o.exceso,"unidad","unidades")}, `}${fmt(o.exceso_neto)} neto.`],
     o.sobreprecio>20000&&[AMBAR,`Cobrado sobre el precio de la OC: ${fmt(o.sobreprecio)} neto.`],
     o.cruzadas>0&&[SLATE,`${plural(o.cruzadas,"unidad calza","unidades calzan")} en el total, pero no en el mismo producto.`],
     o.por_plata&&[SLATE,"Hay facturas sin detalle por producto, así que se compara por monto."]].filter(Boolean)
@@ -144,7 +174,9 @@ export function EnviosOC({ocId,verFactura,sello}){
   const estado=x=>{const f=x.facts[0],rec=x.recs.reduce((a,r)=>a+Number(r.uds||0),0),fac=x.facts.reduce((a,y)=>a+Number(y.uds||0),0),falta=x.facts.reduce((a,y)=>a+Number(y.falta||0),0)
     if(!f)return sinGuia?[SLATE,"En una factura sin guía"]:o.rec_sin_fact>0||!o.n_facturas?[AMBAR,"Sin factura"]:[SLATE,"Dentro de lo facturado"]
     if(f.recepcion==="ajuste")return[SLATE,"Ajuste de precio"]
-    if(f.recepcion==="por_registrar")return[AMBAR,f.log_uds>0?"Está en Logística sin OC":"Está en BSALE, falta en Logística"]
+    if(f.recepcion==="por_registrar")return[AMBAR,f.log_uds>0?f.log_oc===f.oc_id?"Logística la recibió, no pasó a Compras":f.log_oc?`Está en Logística en la ${f.log_oc}`:"Está en Logística sin OC":"Está en BSALE, falta en Logística"]
+    const repe=x.facts.find(y=>y.recepcion==="repetida");if(repe)return[ROJO,`La ${repe.folio} repite la guía`]
+    if(f.recepcion==="oc_anulada")return[ROJO,"OC anulada"]
     const rotas=x.facts.reduce((a,y)=>a+Number(y.danadas||0),0);if(rotas>0&&rotas>=falta)return[AMBAR,`${fN(rotas)} llegaron dañadas`]
     if(falta>0)return[ROJO,x.recs.length||falta<fac?`Faltan ${fN(falta)}`:"No recibida"]
     if(!x.recs.length)return[SLATE,f.guia_parecida?`En Logística es la ${f.guia_parecida}`:"Cubierta con lo recibido"]
@@ -210,7 +242,7 @@ function ElegirOC({f,ocs,onClose,onListo,noEsEsa}){
 
 /* ─── Una factura: qué cobra, de qué OC es y si llegó ─── */
 
-function FichaFactura({f,banco,puede,onClose,abrirOC,elegir,quitar,verEnvios}){
+function FichaFactura({f,banco,puede,onClose,abrirOC,elegir,quitar,verEnvios,reabrir}){
   const[d,setD]=useState(null)
   useEffect(()=>{let vivo=true
     Promise.all([supabase.from('cmp_dte_linea').select('*').eq('libro_id',f.libro_id).order('n'),f.oc_id?supabase.from('v_cmp_fact_oc_item').select('oc_item_id,producto,costo,factor').eq('oc_id',f.oc_id):{data:[]},
@@ -222,6 +254,8 @@ function FichaFactura({f,banco,puede,onClose,abrirOC,elegir,quitar,verEnvios}){
   const docs=f.guias?.length?`guía ${f.guias.join(", ")}`:"no cita guía",rotas=f.danadas>0&&f.danadas>=f.falta
   const llego=[]
   if(f.recepcion==="ajuste")llego.push("Es un ajuste de precio: no trae unidades que recibir.")
+  else if(f.recepcion==="oc_anulada")llego.push(`La ${f.oc_id} quedó ${f.oc_estado||"eliminada"}, así que no hay contra qué compararla.`)
+  else if(f.recepcion==="repetida")llego.push(`Cobra la guía ${f.guias?.join(", ")}, que ya cobró la factura ${f.repite}. La mercadería llegó una sola vez.`)
   else if(!f.oc_id){if(f.cmp_uds)llego.push(`Logística recibió ${fN(f.cmp_uds)} unidades con ese documento, en la ${f.cmp_ocs?.join(", ")}.`);else if(f.log_uds)llego.push(`Logística recibió ${fN(f.log_uds)} unidades con ese documento, sin OC.`);else llego.push("Sin OC no se puede comparar con lo pedido.")}
   else{
     if(f.uds!=null)llego.push(`Cobra ${plural(f.uds,"unidad","unidades")} y ${f.falta>0?rotas?`${fN(f.danadas)} llegaron dañadas (${fmt(f.falta_neto)} neto)`:`faltan ${fN(f.falta)} por recibir en la OC (${fmt(f.falta_neto)} neto)`:"están recibidas en la OC"}.`)
@@ -233,33 +267,82 @@ function FichaFactura({f,banco,puede,onClose,abrirOC,elegir,quitar,verEnvios}){
   }
   if(f.log_uds&&f.oc_id&&f.cmp_uds==null)llego.push(`En Logística hay una recepción de ${fN(f.log_uds)} con ese documento${f.log_oc?` en la ${f.log_oc}`:" sin OC"}.`)
   if(f.bs_uds!=null)llego.push(`BSALE tiene ${fN(f.bs_uds)}${f.bs_n>1?` en ${f.bs_n} recepciones`:""}, ${f.bs_sucursal||""}.`);else if(f.bsale_at&&f.uds>0)llego.push("BSALE no tiene una recepción con ese documento.")
-  const ver=VER[f.veredicto]||VER.sin_oc,sinPago=banco&&["sin_pagar","parcial"].includes(f.pago)?` En el banco, cargado al ${fF(banco)}, no hay un pago por ese monto.`:""
-  const pagar={pagar:`${fmt(f.pagable)}. Lo que cobra está recibido${f.falta_aceptada||f.precio_aceptado?", contando lo que se aceptó":" y al precio de la OC"}.${sinPago}`,
-    parcial:`Hasta ${fmt(f.pagable)} de los ${fmt(f.saldo)} que se deben: es lo recibido, al precio de la OC.${rotas?` Las ${fN(f.danadas)} dañadas se descuentan mientras no se decida aceptarlas.`:""}${sinPago}`,
-    esperar:`Lo que cobra no está recibido en la OC.${sinPago}`,registrar:`Llegó, pero la recepción no está en la OC. Al registrarla queda respaldada.${sinPago}`,sin_aprobar:`La OC está ${f.oc_estado}.`,
-    por_conciliar:`El banco muestra ${f.pago_bruto?`${fmt(f.pago_monto)} sin conciliar, de ${fmt(f.pago_bruto)} transferidos`:`un pago de ${fmt(f.pago_monto)}`} el ${fF(f.pago_fecha)}${f.pago_folios?.length>1?` que calza con las facturas ${f.pago_folios.join(", ")}`:f.pago_transf>1?`, en ${f.pago_transf} transferencias, que calza con esta factura`:" que calza con esta factura"}. Falta conciliarlo en Finanzas: no hay que pagarla de nuevo.`,pagada:"",sin_oc:"Primero hay que saber de qué OC es."}[f.veredicto]
+  if(f.otra_oc)llego.push(f.cmp_ocs?.includes(f.otra_oc)?`Su guía se recibió en la ${f.otra_oc}.`:`Cita la ${f.otra_oc}, y sus productos no están en la ${f.oc_id}.`)
+  const ver=VER[f.veredicto]||VER.sin_oc,pagar=razonPago(f,banco)
   // Lo que llegó con su guía, producto por producto. Si dos líneas son el mismo producto, se muestra en la primera.
   const vistos=new Set(),llegoDe=l=>{if(!d?.llego||!l.oc_item_id)return null;if(vistos.has(l.oc_item_id))return"";vistos.add(l.oc_item_id);return d.llego[l.oc_item_id]?.u||0}
   const sobran=d?.llego?Object.entries(d.llego).filter(([k,x])=>x.u>0&&!d.lineas.some(l=>l.oc_item_id===k)).map(([,x])=>x):[]
   const caja={border:`1px solid ${BORDE}`,borderRadius:8,padding:"12px 14px",marginBottom:12},tit={fontSize:13.5,fontWeight:800,color:NAVY,marginBottom:4}
   return <Panel titulo={`Factura ${f.folio} · ${f.proveedor}`} sub={`Emitida el ${fF(f.fecha)}${f.vence?` · vence el ${fF(f.vence)}`:""} · ${fmt(f.total)} con IVA · ${PAGO[f.pago]?.l||f.pago}`} onClose={onClose}>
     <div style={caja}><div style={{display:"flex",justifyContent:"space-between",gap:10,flexWrap:"wrap"}}><div style={{minWidth:260,flex:1}}><div style={tit}>Orden de compra</div>
-      {f.oc_id?<><button style={{...enlace,fontSize:15}} onClick={()=>abrirOC(f.oc_id)}>{f.oc_id}</button><span style={{fontSize:12.5,color:SLATE}}> · {f.oc_estado} · {uso?uso.estado==="automatica"?`la asoció el agente el ${fF(uso.resuelta_at)}`:`la asoció ${uso.resuelta_por||"una persona"} el ${fF(uso.resuelta_at)}`:QUIEN[f.oc_match]||"asociada"}</span>{uso&&<Evidencia e={uso.evidencia}/>}</>
-        :f.sug_id?<><span style={{fontSize:13}}>Parece de la <button style={enlace} onClick={()=>abrirOC(f.sug_oc)}>{f.sug_oc}</button> <Tag c={NIVEL[f.sug_nivel].c}>{NIVEL[f.sug_nivel].l}</Tag></span><Evidencia e={f.sug_evidencia}/></>:<span style={{fontSize:13,color:SLATE}}>No tiene OC asociada.</span>}</div>
+      {f.oc_id?<><button style={{...enlace,fontSize:15}} onClick={()=>(abrirOC||verEnvios)(f.oc_id)}>{f.oc_id}</button><span style={{fontSize:12.5,color:SLATE}}> · {f.oc_estado} · {uso?uso.estado==="automatica"?`la asoció el agente el ${fF(uso.resuelta_at)}`:`la asoció ${uso.resuelta_por||"una persona"} el ${fF(uso.resuelta_at)}`:QUIEN[f.oc_match]||"asociada"}</span>{uso&&<Evidencia e={uso.evidencia}/>}</>
+        :f.sug_id?<><span style={{fontSize:13}}>Parece de la <button style={enlace} onClick={()=>(abrirOC||verEnvios)(f.sug_oc)}>{f.sug_oc}</button> <Tag c={NIVEL[f.sug_nivel].c}>{NIVEL[f.sug_nivel].l}</Tag></span><Evidencia e={f.sug_evidencia}/></>:<span style={{fontSize:13,color:SLATE}}>No tiene OC asociada.</span>}</div>
       <div style={{display:"flex",gap:8,alignItems:"flex-start",flexWrap:"wrap"}}>{f.oc_id&&<button style={btn(false)} onClick={()=>verEnvios(f.oc_id)}>Ver todos los envíos</button>}{puede&&<button style={btn(!f.oc_id)} onClick={()=>elegir(f)}>{f.oc_id?"Cambiar la OC":"Elegir la OC"}</button>}{puede&&f.oc_id&&<button style={btn(false,{color:ROJO})} onClick={()=>quitar(f)}>Quitar</button>}{f.url_pdf&&<a href={f.url_pdf} target="_blank" rel="noreferrer" style={{...btn(false),textDecoration:"none",display:"inline-flex",alignItems:"center"}}>Ver la factura</a>}</div></div></div>
     <div style={caja}><div style={{...tit,display:"flex",gap:8,alignItems:"center"}}>¿Está recibida? <Tag c={r.c}>{r.l}</Tag></div>{llego.map((t,i)=><div key={i} style={{fontSize:13,lineHeight:1.55}}>{t}</div>)}
       <div style={{fontSize:12,color:SLATE,marginTop:4}}>La factura cita {[f.oc_texto&&`OC «${f.oc_texto}»`,docs,f.notas_ped?.length&&`nota de pedido ${f.notas_ped.join(", ")}`].filter(Boolean).join(", ")}.</div></div>
-    {f.veredicto!=="pagada"&&<div style={caja}><div style={{...tit,display:"flex",gap:8,alignItems:"center"}}>¿Se puede pagar? <Tag c={ver.c}>{ver.l}</Tag></div><div style={{fontSize:13,lineHeight:1.55}}>{pagar}</div></div>}
-    {f.oc_id&&f.calce_producto!=null&&<div style={{display:"flex",gap:10,marginBottom:12,flexWrap:"wrap"}}>{[["Productos que están en la OC",fP(f.calce_producto),f.calce_producto<.995],["Al precio de la OC",fP(f.calce_precio),f.calce_precio<.995],["Cobra sobre la OC",f.sobreprecio>0?fmt(f.sobreprecio):"$0",f.sobreprecio>20000]].map(([l,v,mal])=><div key={l} style={{...caja,marginBottom:0,flex:1,minWidth:150}}><div style={{fontSize:11.5,color:SLATE,fontWeight:600}}>{l}</div><div style={{fontSize:20,fontWeight:800,color:mal?AMBAR:NAVY}}>{v}</div></div>)}</div>}
+    {f.veredicto!=="pagada"&&<div style={caja}><div style={{...tit,display:"flex",gap:8,alignItems:"center"}}>¿Se puede pagar? <Tag c={ver.c}>{ver.l}</Tag></div><div style={{fontSize:13,lineHeight:1.55}}>{pagar}</div>{f.revision&&<div style={{fontSize:12.5,color:SLATE,marginTop:4,lineHeight:1.5}}>{f.revision}{puede&&<> <button style={{...enlace,fontSize:12.5}} onClick={()=>reabrir(f)}>Deshacer esa revisión</button></>}</div>}</div>}
+    {f.oc_id&&f.calce_producto!=null&&<div style={{display:"flex",gap:10,marginBottom:12,flexWrap:"wrap"}}>{[["Productos que están en la OC",fP(f.calce_producto),f.calce_producto<.995],["Al precio de la OC",fP(f.calce_precio),f.calce_precio<.995],["Cobra sobre la OC",fmt(f.cobro_extra),f.cobro_extra>20000]].map(([l,v,mal])=><div key={l} style={{...caja,marginBottom:0,flex:1,minWidth:150}}><div style={{fontSize:11.5,color:SLATE,fontWeight:600}}>{l}</div><div style={{fontSize:20,fontWeight:800,color:mal?AMBAR:NAVY}}>{v}</div></div>)}</div>}
     {!d&&<div style={{fontSize:12.5,color:SLATE}}>Cargando el detalle…</div>}
     {d&&(d.lineas.length?<div style={{overflowX:"auto",border:`1px solid ${BORDE}`,borderRadius:8}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:760}}>
       <thead><tr><th style={th}>En la factura</th><th style={th}>En la OC</th><th style={{...th,...der}}>Unidades</th>{d.llego&&<th style={{...th,...der}}>Llegó con su guía</th>}<th style={{...th,...der}}>Precio neto</th><th style={{...th,...der}}>Precio OC</th><th style={{...th,...der}}>Neto</th></tr></thead>
-      <tbody>{d.lineas.map(l=>{const lle=llegoDe(l),i=d.items[l.oc_item_id],pOC=i?i.costo/i.factor*l.oc_factor:null,mal=pOC!=null&&Math.abs(l.precio_neto-pOC)>.005*pOC+1;return <tr key={l.n}><td style={td}>{l.nombre}{l.descripcion&&<div style={{fontSize:11.5,color:SLATE}}>{l.descripcion}</div>}</td><td style={td}>{i?i.producto:<span style={{color:f.oc_id?AMBAR:GRIS}}>{!f.oc_id?"—":l.uds>0&&l.cantidad===1&&l.uds>1?"viene englobado":l.uds>0?"no está en la OC":"—"}</span>}</td>
+      <tbody>{d.lineas.map(l=>{const lle=llegoDe(l),i=d.items[l.oc_item_id],pOC=i?i.costo/i.factor*l.oc_factor:null,mal=pOC!=null&&Math.abs(l.precio_neto-pOC)>.005*pOC+1;return <tr key={l.n}><td style={td}>{l.nombre}{l.descripcion&&<div style={{fontSize:11.5,color:SLATE}}>{l.descripcion}</div>}</td><td style={td}>{i?i.producto:<span style={{color:f.oc_id?AMBAR:GRIS}}>{!f.oc_id?"—":l.uds>0&&l.cantidad===1&&l.uds>1?"viene englobado":l.uds>0||l.neto>0?"no está en la OC":"—"}</span>}</td>
         <td style={{...td,...der}}>{l.uds>0?fN(l.uds):"—"}</td>{d.llego&&<td style={{...td,...der,fontWeight:lle!==""&&lle!=null&&lle<l.uds?700:400,color:lle!==""&&lle!=null&&lle<l.uds?ROJO:lle>l.uds?AMBAR:INK}}>{lle==null||lle===""?<span style={{color:GRIS}}>—</span>:fN(lle)}</td>}<td style={{...td,...der,color:mal?ROJO:INK,fontWeight:mal?700:400}}>{l.precio_neto!=null?fmt(l.precio_neto):"—"}</td><td style={{...td,...der}}>{pOC!=null?fmt(pOC):<span style={{color:GRIS}}>—</span>}</td><td style={{...td,...der}}>{fmt(l.neto)}</td></tr>})}</tbody></table></div>
       :<div style={{fontSize:12.5,color:SLATE}}>{f.url_pdf?"Todavía no se lee el detalle de esta factura.":"BSALE no tiene el documento electrónico de esta factura, así que solo se conoce el folio y el monto."}</div>)}
     {sobran.length>0&&<div style={{fontSize:12.5,color:AMBAR,marginTop:8,lineHeight:1.5}}>Con esa guía también llegó, y no está en esta factura: {sobran.slice(0,8).map(x=>`${x.p} (${fN(x.u)})`).join(", ")}{sobran.length>8?` y ${sobran.length-8} más`:""}.</div>}
     {d?.hist.length>0&&<details style={{marginTop:12}}><summary style={{fontSize:12.5,color:SLATE,cursor:"pointer"}}>Historial de la asociación</summary>{d.hist.map(h=><div key={h.id} style={{fontSize:12.5,padding:"4px 0"}}>{fF(h.resuelta_at||h.creada_at)} · {h.oc_id||"No lleva OC"} · {{pendiente:"propuesta por el agente",automatica:"asociada por el agente",aceptada:`asociada por ${h.resuelta_por||"una persona"}`,descartada:`descartada por ${h.resuelta_por||"una persona"}`,desasociada:`quitada por ${h.resuelta_por||"una persona"}`,reemplazada:"reemplazada"}[h.estado]}{h.motivo?` · ${h.motivo}`:""}</div>)}</details>}
   </Panel>
+}
+
+/* ─── Revisar un listado de pagos antes de autorizarlo ─── */
+
+// Lee las filas pegadas desde la planilla «Autorización de pagos»: RUT, N° de documento y monto en la misma línea. Lo que no es factura se cuenta aparte.
+const esRut=x=>/^\d{1,2}\.?\d{3}\.?\d{3}-[\dkK]$/.test(x),esFecha=x=>/^\d{1,4}[-/.]\d{1,2}[-/.]\d{2,4}/.test(x)
+const aNumero=x=>{const t=String(x).replace(/[$\s]/g,"").replace(/[.,]\d{1,2}$/,"");return /^\d{1,3}([.,]\d{3})*$|^\d+$/.test(t)?Number(t.replace(/[.,]/g,"")):NaN}
+export function leerListado(texto){
+  const filas=[];let otras=0,monto=0
+  for(const l of String(texto||"").split(/\r?\n/)){
+    const c=l.split(/\t|;|\s{2,}/).map(x=>x.trim()).filter(Boolean),i=c.findIndex(esRut),plata=x=>!esFecha(x)&&aNumero(x)>=100
+    const resto=i<0?[]:c.slice(i+1).filter(x=>!esFecha(x)),folio=resto[0]&&aNumero(resto[0]),m=resto.slice(1).map(aNumero).find(x=>x>0)
+    if(i>=0&&folio>0&&m&&!/boleta|honorario|liquidaci/i.test(c.slice(0,i).join(" ")))filas.push({rut:c[i],folio:String(folio),monto:m,nombre:c.slice(0,i).find(x=>/[a-z]{3}/i.test(x)&&!/^(factura|n°)/i.test(x))||""})
+    else{const p=c.filter(plata).map(aNumero).pop();if(p&&c.some(x=>/[a-z]{3}/i.test(x))&&!/saldo|fecha|total/i.test(c[0])){otras++;monto+=p}}
+  }
+  return{filas,otras,monto}
+}
+// Qué hacer con cada fila: cuánto se puede pagar y por qué
+export function decidirFila(r){
+  const f=r.factura,no=(l,t,c=ROJO)=>({l,t,c,pagar:0})
+  if(r.situacion==="no_existe")return no("Ese folio no existe",r.parecida?`Por ese monto está la factura ${r.parecida}: revisar el número.`:"No está en el libro de compras.")
+  if(r.situacion==="repetida")return no("Repetida en el listado","La misma factura viene dos veces.")
+  if(r.situacion==="pagada")return no("Ya está pagada","Finanzas la muestra pagada.",AZUL)
+  if(r.situacion==="sin_control"){const p=Math.min(r.monto,Number(r.saldo));return{l:"No trabaja con OC",t:`Existe y está impaga${r.monto>p+1?`, pero se deben ${fmt(p)}`:""}. No hay recepción que comparar.`,c:SLATE,pagar:p}}
+  const v=VER[r.situacion]||VER.sin_oc,tope=Math.min(r.monto,Number(f?.pagable)||0),t=razonPago(f)
+  if(["pagar","parcial"].includes(r.situacion)){const completa=tope>=r.monto-Math.max(1000,.005*r.monto);return{l:completa?"Pagar":`Pagar ${fmt(tope)}`,t:completa?"Está recibida y al precio de la OC.":r.situacion==="pagar"?`El listado trae ${fmt(r.monto)} y se deben ${fmt(f.saldo)}.`:t,c:completa?VERDE:AMBAR,pagar:completa?r.monto:tope}}
+  return no(r.situacion==="pagada"?"Ya está pagada":v.l.replace(/^No: /,"").replace(/^./,x=>x.toUpperCase()),t,v.c)
+}
+
+function RevisarListado({banco,bancoViejo,avisos,onClose,verFactura}){
+  const[texto,setTexto]=useState("");const[r,setR]=useState(null);const[err,setErr]=useState("");const[ocupado,setOcupado]=useState(false);const[copiado,setCopiado]=useState(false)
+  const leido=useMemo(()=>leerListado(texto),[texto])
+  const revisar=async()=>{setErr("");setOcupado(true);const{data,error}=await supabase.rpc('fn_cmp_fact_listado',{p_filas:leido.filas.map(({rut,folio,monto})=>({rut,folio,monto}))});setOcupado(false)
+    if(error){setErr(error.message);return}
+    setR(data.map(x=>{const y={...x,monto:Number(x.monto),nombre:x.proveedor||leido.filas[x.fila-1]?.nombre};return{...y,d:decidirFila(y)}}))}
+  const tot=r?.reduce((a,x)=>a+x.monto,0)||0,pag=r?.reduce((a,x)=>a+x.d.pagar,0)||0,deten=r?.filter(x=>x.d.pagar<x.monto-1000)||[]
+  const favor=r?avisos.filter(a=>a.tipo==="a_favor"&&r.some(x=>x.factura?.proveedor===a.proveedor)):[]
+  const resumen=()=>[`Revisión del listado: ${plural(r.length,"factura","facturas")} por ${fmt(tot)}.`,`Se pueden pagar ${fmt(pag)}.`,...(deten.length?["","Por revisar antes de pagar:",...deten.map(x=>`- ${x.nombre}, factura ${x.folio}, ${fmt(x.monto)}: ${x.d.l}. ${x.d.t}`)]:[]),...(favor.length?["","A nuestro favor, para descontar:",...favor.map(a=>`- ${a.titulo}`)]:[])].join("\n")
+  return <Dialogo titulo="Revisar un listado de pagos" sub="Copia las filas desde la planilla de autorización y pégalas aquí. Se busca cada factura por su RUT, número y monto." onClose={onClose} ancho={r?1040:680}>
+    {!r&&<><textarea aria-label="Filas del listado" value={texto} onChange={e=>setTexto(e.target.value)} rows={9} placeholder={"Forestal Santa Rosa\tFactura\t77.218.854-4\t11068\t26-12-2026\t7.318.500"} style={{width:"100%",padding:"10px 12px",border:"1px solid #D1D5DB",borderRadius:7,fontSize:12.5,lineHeight:1.5,fontFamily:"ui-monospace,monospace",resize:"vertical",whiteSpace:"pre",overflowX:"auto"}}/>
+      <div style={{fontSize:12.5,color:texto.trim()&&!leido.filas.length?AMBAR:SLATE,marginTop:6,minHeight:18}}>{!texto.trim()?"Sirve con todas las columnas de la planilla o solo con RUT, número y monto.":leido.filas.length?`${plural(leido.filas.length,"factura reconocida","facturas reconocidas")}${leido.otras?`. ${plural(leido.otras,"fila no es factura","filas no son facturas")} (${fmt(leido.monto)}): no se ${leido.otras===1?"revisa":"revisan"}`:""}.`:"No se reconoce ninguna factura: cada fila tiene que traer el RUT, el número y el monto."}</div>
+      {err&&<div role="alert" style={{color:ROJO,fontSize:12.5,fontWeight:600,marginTop:6}}>{err}</div>}
+      <div style={{display:"flex",justifyContent:"flex-end",gap:8,marginTop:10}}><button style={btn(false)} onClick={onClose}>Cancelar</button><button disabled={ocupado||!leido.filas.length} style={btn(true,{opacity:leido.filas.length?1:.5})} onClick={revisar}>{ocupado?"Revisando…":"Revisar"}</button></div></>}
+    {r&&<><div style={{display:"flex",gap:10,flexWrap:"wrap",marginBottom:10}}>{[["Listado",fmt(tot),plural(r.length,"factura","facturas"),NAVY],["Se puede pagar",fmt(pag),plural(r.filter(x=>x.d.pagar>0).length,"factura","facturas"),VERDE],["Por revisar",fmt(tot-pag),deten.length?plural(deten.length,"factura","facturas"):"nada",tot-pag>1000?ROJO:SLATE]].map(([l,v,t,c])=><div key={l} style={{flex:1,minWidth:160,border:`1px solid ${BORDE}`,borderRadius:8,padding:"9px 14px"}}><div style={{fontSize:11.5,color:SLATE,fontWeight:600}}>{l}</div><div style={{fontSize:21,fontWeight:800,color:c}}>{v}</div><div style={{fontSize:11.5,color:SLATE}}>{t}</div></div>)}</div>
+      {bancoViejo&&<div style={{fontSize:12.5,color:AMBAR,fontWeight:600,marginBottom:8}}>El banco está cargado al {fF(banco)}: lo que se haya pagado después todavía no se ve.</div>}
+      <div style={{overflowX:"auto",border:`1px solid ${BORDE}`,borderRadius:8}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:760}}>
+        <thead><tr><th style={th}>Factura</th><th style={th}>Proveedor</th><th style={{...th,...der}}>Listado</th><th style={{...th,...der}}>Se puede pagar</th><th style={th}>Resultado</th></tr></thead>
+        <tbody>{r.map(x=><tr key={x.fila}><td style={{...td,fontWeight:700}}>{x.factura?<button style={enlace} onClick={()=>verFactura(x.factura.libro_id)}>{x.folio}</button>:x.folio}</td><td style={td}>{x.nombre}</td><td style={{...td,...der}}>{fmt(x.monto)}</td><td style={{...td,...der,fontWeight:700,color:x.d.pagar?x.d.c===AMBAR?AMBAR:INK:GRIS}}>{x.d.pagar?fmt(x.d.pagar):"—"}</td><td style={td}><Tag c={x.d.c}>{x.d.l}</Tag>{x.d.c===VERDE?<span style={{fontSize:12.5,color:SLATE,marginLeft:8}}>{x.d.t}</span>:<div style={{fontSize:12.5,lineHeight:1.45,marginTop:2,color:x.d.c===SLATE?SLATE:INK}}>{x.d.t}</div>}</td></tr>)}</tbody></table></div>
+      {favor.length>0&&<div style={{fontSize:13,background:FONDO[AZUL],borderRadius:8,padding:"8px 12px",marginTop:10}}><b style={{color:AZUL}}>A nuestro favor, para descontar:</b> {favor.map(a=>a.titulo.replace(" a nuestro favor","")).join(" · ")}</div>}
+      {leido.otras>0&&<div style={{fontSize:12.5,color:SLATE,marginTop:8}}>{plural(leido.otras,"fila no es factura y no se revisó","filas no son facturas y no se revisaron")}: {fmt(leido.monto)}.</div>}
+      <div style={{display:"flex",justifyContent:"flex-end",gap:8,marginTop:12,flexWrap:"wrap"}}><button style={btn(false)} onClick={()=>{setR(null);setTexto("")}}>Revisar otro</button><button style={btn(false)} onClick={async()=>{try{await navigator.clipboard.writeText(resumen());setCopiado(true)}catch(e){setErr("No se pudo copiar")}}}>{copiado?"Copiado":"Copiar el resultado"}</button><button style={btn(true)} onClick={onClose}>Listo</button></div></>}
+  </Dialogo>
 }
 
 /* ─── Pantalla ─── */
@@ -271,9 +354,10 @@ const Chips=({ops,v,set})=><div style={{display:"flex",gap:6,flexWrap:"wrap",mar
 export function FacturasOC({abrirOC}){
   const[vista,setVista]=useState("resolver");const[q,setQ]=useState("")
   const[d,setD]=useState(null);const[est,setEst]=useState(null);const[err,setErr]=useState("");const[msg,setMsg]=useState(null)
-  const[fSit,setFSit]=useState("");const[fRec,setFRec]=useState("");const[fArea,setFArea]=useState("");const[verBaja,setVerBaja]=useState(false);const[gestionados,setGestionados]=useState(false)
+  const[fSit,setFSit]=useState("");const[fRec,setFRec]=useState("");const[fAreaSel,setFArea]=useState(null);const[verBaja,setVerBaja]=useState(false);const[gestionados,setGestionados]=useState(false)
   const[panel,setPanel]=useState(null);const[elegir,setElegir]=useState(null);const[cierre,setCierre]=useState(null);const[msj,setMsj]=useState(null)
-  const[ocupado,setOcupado]=useState("");const[leyendo,setLeyendo]=useState("");const[lineas,setLineas]=useState(null);const[sello,setSello]=useState(0)
+  const[ocupado,setOcupado]=useState("");const[leyendo,setLeyendo]=useState("");const[lineas,setLineas]=useState(null);const[sello,setSello]=useState(0);const[listado,setListado]=useState(false)
+  const fArea=fAreaSel??est?.area??"" // parte con los avisos del área de quien entra
 
   const cargar=useCallback(async()=>{setErr("")
     try{const e=await supabase.rpc('fn_cmp_fact_estado');if(e.error)throw e.error;setEst(e.data)
@@ -299,9 +383,9 @@ export function FacturasOC({abrirOC}){
   // Lo de severidad baja es orden de datos: se muestra solo si se pide o si se está buscando algo
   const abiertosTodos=avisosQ.filter(a=>!a.gestionado),nBaja=abiertosTodos.filter(a=>a.severidad==="baja").length,nRut=abiertosTodos.filter(a=>a.tipo==="sin_rut").length,abiertos=abiertosTodos.filter(a=>verBaja||texto||a.severidad!=="baja")
   const avisos=(gestionados?avisosQ.filter(a=>a.gestionado):abiertos).filter(a=>!fArea||a.area===fArea).sort((a,b)=>SEV[a.severidad].o-SEV[b.severidad].o||(a.tipo==="sin_rut")-(b.tipo==="sin_rut")||b.monto-a.monto)
-  const k=useMemo(()=>{if(!d)return null;const s=(l,c)=>l.reduce((a,x)=>a+Number(x[c]||0),0),con=d.f.filter(x=>x.oc_id).length,fr=d.o.filter(o=>o.fact_sin_rec>0),rf=d.o.filter(o=>o.rec_sin_fact>0),deuda=d.f.filter(x=>x.oc_id&&["sin_pagar","parcial"].includes(x.pago)),cer=d.o.filter(o=>o.lista_cerrar)
-    return{con,tot:d.f.length,deuda:s(deuda,"saldo"),resp:s(deuda,"pagable"),fr:s(fr,"fact_sin_rec_neto"),nfr:fr.length,rf:s(rf,"rec_sin_fact_neto"),nrf:rf.length,cer:cer.length,cuotas:s(cer,"cuotas_monto"),sug:d.f.filter(x=>x.sug_id).length}},[d])
-  const puede=!!est?.puede
+  const k=useMemo(()=>{if(!d)return null;const s=(l,c)=>l.reduce((a,x)=>a+Number(x[c]||0),0),con=d.f.filter(x=>x.oc_id).length,fr=d.o.filter(o=>o.fact_sin_rec>0),rf=d.o.filter(o=>o.rec_sin_fact>0),deuda=d.f.filter(x=>x.oc_id&&POR_PAGAR.includes(x.pago)),ya=d.f.filter(x=>YA_PAGADAS.includes(x.pago)),cer=d.o.filter(o=>o.lista_cerrar)
+    return{con,tot:d.f.length,deuda:s(deuda,"saldo")-s(deuda,"anticipo"),resp:s(deuda,"pagable"),ya:s(ya,"saldo"),nya:ya.length,fr:s(fr,"fact_sin_rec_neto"),nfr:fr.length,rf:s(rf,"rec_sin_fact_neto"),nrf:rf.length,cer:cer.length,cuotas:s(cer,"cuotas_monto"),sug:d.f.filter(x=>x.sug_id).length}},[d])
+  const puede=!!est?.puede,aprueba=!!est?.aprueba,bancoViejo=est?.banco_dias>=4
 
   const hacer=async(id,fn,args,ok)=>{setOcupado(id);setMsg(null);const{error}=await supabase.rpc(fn,args);setOcupado("");if(error){setMsg({ok:false,t:error.message});return false}setMsg({ok:true,t:ok});await cargar();return true}
   const asociar=f=>hacer(f.libro_id,'fn_cmp_fact_asociar',{p_libro:f.libro_id,p_oc:f.sug_oc},`Factura ${f.folio} asociada a la ${f.sug_oc}.`)
@@ -341,7 +425,7 @@ export function FacturasOC({abrirOC}){
     {key:"proveedor",label:"Proveedor",width:250,value:r=>r.proveedor,render:r=><b>{r.proveedor}</b>},num("ocs","OC",68),num("envios","Envíos por OC",104,{b:true}),num("envios_max","Más envíos en una OC",122),num("facturas_oc","Facturas por OC",112),num("nf","Facturas",114),pct("asociadas","nf","Con OC",90),pct("cita_oc","leidas","Escribe la OC",108),pct("cita_bien","cita_asociada","La escribe bien",128),pct("cita_guia","leidas","Escribe la guía",108),{key:"dias_factura",label:"Días hasta la factura",width:124,align:"right",value:r=>r.dias_factura??-999,exportValue:r=>r.dias_factura??"",render:r=>r.dias_factura==null?<span style={{color:GRIS}}>—</span>:fN(r.dias_factura)},
     num("neto_fact","Neto facturado",124,{plata:true}),num("por_pagar","Por pagar",116,{plata:true}),num("fact_sin_rec_neto","Facturado sin recibir",124,{plata:true,b:true,c:ROJO}),num("rec_sin_fact_neto","Recibido sin facturar",124,{plata:true,c:AMBAR}),num("sobreprecio","Sobre el precio OC",116,{plata:true,c:AMBAR})]
 
-  const rec=x=>facturas.filter(f=>f.recepcion===x).length,impagas=facturas.filter(f=>["sin_pagar","parcial"].includes(f.pago)),conciliar=facturas.filter(f=>f.pago==="por_conciliar")
+  const rec=x=>facturas.filter(f=>f.recepcion===x).length,impagas=facturas.filter(f=>POR_PAGAR.includes(f.pago)),conciliar=facturas.filter(f=>YA_PAGADAS.includes(f.pago))
   const facturasVis=fRec==="impagas"?impagas:fRec==="conciliar"?conciliar:fRec?facturas.filter(f=>f.recepcion===fRec):facturas,ocsVis=fSit?ocs.filter(FILTRO_OC[fSit][1]):ocs
   const ir=(v,fn)=>{setVista(v);fn?.()}
   const c=est?.corrida
@@ -353,14 +437,17 @@ export function FacturasOC({abrirOC}){
       <div><h1 style={{fontSize:26,fontWeight:800,color:INK,letterSpacing:"-0.02em",margin:0}}>Facturas por OC</h1>
         <div style={{fontSize:13.5,color:SLATE}}>Cada factura con su OC, su envío y lo que llegó. OC nacionales desde enero de 2026.</div></div>
       <div style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap",fontSize:12.5,color:SLATE}}>
-        <span>{c?`Última lectura ${fHora(c.fin)}`:"El agente todavía no lee"}{est?.por_leer>0?` · ${plural(est.por_leer,"factura","facturas")} por leer`:""} {c?.banco_al?` · Banco cargado al ${fF(c.banco_al)}`:""} · Asociación automática {est?.auto?"encendida":"apagada"}{est?.automaticas>0?`: ${fN(est.automaticas)} hechas, ${fN(est.corregidas)} corregidas`:""}{est?.gerencia&&<> (<button style={{...enlace,fontWeight:600}} onClick={cambiarAuto}>{est.auto?"apagar":"encender"}</button>)</>}</span>
+        <span>{c?`Última lectura ${fHora(c.fin)}`:"El agente todavía no lee"}{est?.por_leer>0?` · ${plural(est.por_leer,"factura","facturas")} por leer`:""} {c?.banco_al?<> · <span style={bancoViejo?{color:AMBAR,fontWeight:600}:undefined} title={bancoViejo?"Los pagos posteriores todavía no se ven":undefined}>Banco cargado al {fF(c.banco_al)}</span></>:""} · Asociación automática {est?.auto?"encendida":"apagada"}{est?.automaticas>0?`: ${fN(est.automaticas)} hechas, ${fN(est.corregidas)} corregidas`:""}{est?.enciende&&<> (<button style={{...enlace,fontWeight:600}} onClick={cambiarAuto}>{est.auto?"apagar":"encender"}</button>)</>}</span>
         {puede&&<button disabled={!!leyendo} style={btn(false)} onClick={leer}>{leyendo||"Leer ahora"}</button>}
+        <button style={btn(true)} onClick={()=>setListado(true)}>Revisar un listado de pagos</button>
       </div>
     </div>
+    {est?.atrasado&&<div role="alert" style={{padding:"8px 12px",borderRadius:8,marginBottom:10,fontSize:13,background:FONDO[ROJO],color:ROJO,fontWeight:600}}>El agente no lee desde el {fHora(c.fin)}: lo que llegó o se pagó después no está considerado. {puede?"Usa «Leer ahora»; si falla, avisa al administrador.":"Avisa al administrador."}</div>}
     {!est?.auto&&c?.error&&<div role="alert" style={{padding:"8px 12px",borderRadius:8,marginBottom:10,fontSize:13,background:FONDO[AMBAR],color:AMBAR,fontWeight:600}}>{c.error}</div>}
     {msg&&<div role="status" onClick={()=>setMsg(null)} style={{padding:"8px 12px",borderRadius:8,marginBottom:10,fontSize:13,cursor:"pointer",background:msg.ok?"#ECFDF3":"#FEF3F2",color:msg.ok?VERDE:ROJO}}>{msg.t}</div>}
     <div style={{display:"flex",gap:10,flexWrap:"wrap",marginBottom:12}}>
-      <Kpi l="Por pagar, con OC" v={fmt(k.deuda)} sub={`${fmt(k.resp)} con respaldo de lo recibido`} onClick={()=>ir("facturas",()=>setFRec("impagas"))}/>
+      <Kpi l="Por pagar, con OC" v={fmt(k.deuda)} sub={`${fmt(k.resp)} se pueden pagar hoy`} onClick={()=>ir("facturas",()=>setFRec("impagas"))}/>
+      {k.nya>0&&<Kpi l="Figura impago y ya se habría pagado" v={fmt(k.ya)} c={ROJO} sub={`${plural(k.nya,"factura","facturas")}: revisar antes de pagar`} onClick={()=>ir("facturas",()=>setFRec("conciliar"))}/>}
       <Kpi l="Facturado sin recibir" v={fmt(k.fr)} c={k.fr?ROJO:NAVY} sub={`neto, en ${k.nfr} OC`} onClick={()=>ir("ocs",()=>setFSit("facturado_de_mas"))}/>
       <Kpi l="Recibido sin facturar" v={fmt(k.rf)} sub={`neto, en ${k.nrf} OC`} onClick={()=>ir("ocs",()=>setFSit("rf"))}/>
       <Kpi l="OC listas para cerrar" v={fN(k.cer)} c={k.cer?VERDE:NAVY} sub={k.cuotas?`con ${fmt(k.cuotas)} en cuotas ya pagadas`:"recibidas, facturadas y pagadas"} onClick={()=>ir("ocs",()=>setFSit("cerrar"))}/>
@@ -372,14 +459,14 @@ export function FacturasOC({abrirOC}){
     </div>
 
     {vista==="resolver"&&<div style={{display:"grid",gridTemplateColumns:MOVIL||!sug.length?"1fr":"minmax(0,1.15fr) minmax(0,1fr)",gap:16,alignItems:"start"}}>
-      <section><div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}><h2 style={{fontSize:15,fontWeight:800,color:NAVY,margin:0}}>{gestionados?"Avisos con decisión tomada":"Qué revisar"}</h2><button style={{...enlace,fontSize:12.5}} onClick={()=>{setGestionados(!gestionados);setFArea("")}}>{gestionados?"Volver a los pendientes":`Ver los que ya tienen decisión (${d.a.filter(a=>a.gestionado).length})`}</button></div>
+      <section><div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}><h2 style={{fontSize:15,fontWeight:800,color:NAVY,margin:0}}>{gestionados?"Avisos con decisión tomada":"Qué revisar"}</h2><button style={{...enlace,fontSize:12.5}} onClick={()=>{setGestionados(!gestionados);setFArea(gestionados?null:"")}}>{gestionados?"Volver a los pendientes":`Ver los que ya tienen decisión (${d.a.filter(a=>a.gestionado).length})`}</button></div>
         {!gestionados&&<Chips v={fArea} set={setFArea} ops={[["","Todos",abiertos.length],...AREAS.map(x=>[x,x,abiertos.filter(a=>a.area===x).length])]}/>}
         <div style={{display:"grid",gap:8}}>{avisos.map(a=>{const f=porId[a.libro_id],rut=a.tipo==="sin_rut"&&a.accion.startsWith("Usar"),texto1=puede&&!a.gestionado&&a.al_proveedor?mensajeProveedor(a,f):"";return <article key={a.clave} style={{background:"#fff",border:`1px solid ${BORDE}`,borderLeft:`4px solid ${SEV[a.severidad].c}`,borderRadius:8,padding:"10px 14px"}}>
           <div style={{display:"flex",justifyContent:"space-between",gap:12}}><b style={{fontSize:13.5,lineHeight:1.4}}>{a.titulo}</b>{a.monto>0&&<span style={{fontWeight:800,fontSize:13.5,color:SEV[a.severidad].c,whiteSpace:"nowrap"}}>{fmt(a.monto)} <span style={{fontSize:11.5,fontWeight:500,color:SLATE}}>{a.base}</span></span>}</div>
           <div style={{fontSize:12,color:SLATE,marginTop:1}}>{a.tipo!=="sin_rut"&&a.proveedor}{a.oc_id&&<> · <button style={{...enlace,fontWeight:600}} onClick={()=>setPanel({t:"oc",id:a.oc_id})}>{a.oc_id}</button></>}</div>
           <div style={{fontSize:13,lineHeight:1.5,marginTop:3}}>{a.detalle}</div>
           {a.gestionado&&<div style={{fontSize:12.5,color:VERDE,marginTop:3}}>{RESULTADO[a.resultado]} {a.gestion_por} el {fF(a.gestion_at)}{a.gestion_nota?`: ${a.gestion_nota}`:""}{a.volver_el?`. Si sigue igual, vuelve el ${fF(a.volver_el)}.`:""}</div>}
-          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,marginTop:8,flexWrap:"wrap"}}><span style={{fontSize:12.5,color:NAVY}}><span style={{color:SLATE}}>{a.area}: </span><b style={{fontWeight:600}}>{a.accion}</b></span>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,marginTop:8,flexWrap:"wrap"}}><span style={{fontSize:12.5,color:NAVY}}><span style={{color:SLATE}}>{a.area}{a.area==="Bodega"&&SUC[a.sucursal]?`, ${SUC[a.sucursal]}`:""}: </span><b style={{fontWeight:600}}>{a.accion}</b></span>
             <span style={{display:"flex",gap:6,flexWrap:"wrap"}}>{f&&<button style={btn(false)} onClick={()=>setPanel({t:"f",id:a.libro_id})}>Ver factura</button>}{!a.libro_id&&a.oc_id&&<button style={btn(false)} onClick={()=>setPanel({t:"oc",id:a.oc_id})}>Ver envíos</button>}{a.tipo==="cerrar"&&<button style={btn(false)} onClick={()=>ir("ocs",()=>setFSit("cerrar"))}>Ver las OC</button>}
               {texto1&&<button style={btn(false)} onClick={()=>setMsj({a,t:texto1})}>Mensaje al proveedor</button>}
               {puede&&rut&&<button disabled={ocupado===a.clave} style={btn(false)} onClick={()=>usarRut(a)}>Usar ese RUT</button>}
@@ -397,24 +484,29 @@ export function FacturasOC({abrirOC}){
 
     {vista==="ocs"&&<><Chips v={fSit} set={setFSit} ops={[["","Todas",ocs.length],...Object.entries(FILTRO_OC).map(([s,[l,fn]])=>[s,l,ocs.filter(fn).length])]}/>
       <DataGrid columns={colsO} rows={ocsVis} getRowId={r=>r.oc_id} title="Clic en una OC para verla envío por envío" exportName="oc_facturas_y_recepcion" emptyText="Ninguna OC coincide." onRowClick={r=>setPanel({t:"oc",id:r.oc_id})}/></>}
-    {vista==="facturas"&&<><Chips v={fRec} set={setFRec} ops={[["","Todas",facturas.length],...["por_registrar","parcial","sin_recepcion","sin_oc","recibida","ajuste"].map(r=>[r,REC[r].l,rec(r)]),["impagas","Por pagar",impagas.length],["conciliar","Pagadas sin conciliar",conciliar.length]]}/>
+    {vista==="facturas"&&<><Chips v={fRec} set={setFRec} ops={[["","Todas",facturas.length],...["por_registrar","parcial","sin_recepcion","repetida","oc_anulada","sin_oc","recibida","ajuste"].map(r=>[r,REC[r].l,rec(r)]),["impagas","Por pagar",impagas.length],["conciliar","Ya pagadas o por revisar",conciliar.length]]}/>
       <DataGrid columns={colsF} rows={facturasVis} getRowId={r=>r.libro_id} title="Clic en una factura para ver qué cobra y si llegó" exportName="facturas_por_oc" emptyText="Ninguna factura coincide." onRowClick={r=>setPanel({t:"f",id:r.libro_id})}/></>}
     {vista==="proveedores"&&<><DataGrid columns={colsP} rows={d.p.filter(p=>p.ocs&&pasa(sinTilde(p.proveedor))).map(p=>({...p,nf:p.facturas-p.previas}))} getRowId={r=>r.rut} title="Cómo despacha y factura cada proveedor, 2026" exportName="proveedores_envios_y_facturas" emptyText="Sin datos."/>
       <div style={{fontSize:12,color:SLATE,marginTop:8,lineHeight:1.5}}>No cuenta las facturas pedidas antes de que el ERP tuviera OC. Los plazos de entrega están en Planificación › Rendimiento de proveedores. “La escribe bien” compara la OC que el proveedor puso en la factura con la que correspondía. “Días hasta la factura” se cuenta desde que llega el envío: si es negativo, facturó antes de entregar.</div></>}
 
     {panel?.t==="oc"&&(()=>{const o=d.o.find(x=>x.oc_id===panel.id);return <Panel titulo={`${panel.id} · ${o?.proveedor||""}`} sub={o?`${o.estado} · del ${fF(o.fecha)} · ${fmt(o.total_oc)} con IVA`:""} onClose={()=>setPanel(null)} ancho={1180}>
-      <div style={{display:"flex",justifyContent:"flex-end",marginBottom:6}}><button style={btn(false)} onClick={()=>{setPanel(null);abrirOC(panel.id)}}>Abrir la ficha de la OC</button></div>
+      {abrirOC&&<div style={{display:"flex",justifyContent:"flex-end",marginBottom:6}}><button style={btn(false)} onClick={()=>{setPanel(null);abrirOC(panel.id)}}>Abrir la ficha de la OC</button></div>}
       <EnviosOC ocId={panel.id} sello={sello} verFactura={y=>setPanel({t:"f",id:y.libro_id})}/></Panel>})()}
-    {panel?.t==="f"&&porId[panel.id]&&<FichaFactura f={porId[panel.id]} banco={c?.banco_al} puede={puede} onClose={()=>setPanel(null)} abrirOC={id=>{setPanel(null);abrirOC(id)}} verEnvios={id=>setPanel({t:"oc",id})} elegir={setElegir} quitar={quitar}/>}
+    {panel?.t==="f"&&porId[panel.id]&&<FichaFactura f={porId[panel.id]} banco={c?.banco_al} puede={puede} onClose={()=>setPanel(null)} abrirOC={abrirOC&&(id=>{setPanel(null);abrirOC(id)})} verEnvios={id=>setPanel({t:"oc",id})} elegir={setElegir} quitar={quitar} reabrir={x=>hacer(x.libro_id,'fn_cmp_fact_gestionar',{p_clave:x.revision_clave},"Listo: el pago se vuelve a considerar.")}/>}
+    {listado&&<RevisarListado banco={c?.banco_al} bancoViejo={bancoViejo} avisos={d.a.filter(a=>!a.gestionado)} onClose={()=>setListado(false)} verFactura={id=>{setListado(false);setPanel({t:"f",id})}}/>}
     {elegir&&<ElegirOC f={elegir} ocs={d.o} noEsEsa={noEsEsa} onClose={()=>setElegir(null)} onListo={t=>{setElegir(null);setMsg({ok:true,t});cargar()}}/>}
     {msj&&<Dialogo titulo="Mensaje al proveedor" sub="Revísalo y cópialo. No se envía desde aquí." onClose={()=>setMsj(null)} ancho={620}>
       <textarea aria-label="Mensaje al proveedor" value={msj.t} onChange={e=>setMsj({...msj,t:e.target.value,ok:false})} rows={11} style={{width:"100%",padding:"10px 12px",border:"1px solid #D1D5DB",borderRadius:7,fontSize:13.5,lineHeight:1.5,fontFamily:"inherit",resize:"vertical"}}/>
       <div style={{display:"flex",justifyContent:"flex-end",gap:8,marginTop:10}}><button style={btn(false)} onClick={()=>setMsj(null)}>Cerrar</button><button style={btn(false)} onClick={async()=>{try{await navigator.clipboard.writeText(msj.t);setMsj({...msj,ok:true})}catch(e){setMsj({...msj,ok:false,err:true})}}}>{msj.ok?"Copiado":msj.err?"Selecciona y copia el texto":"Copiar"}</button><button style={btn(true)} onClick={()=>{const a=msj.a;setMsj(null);setCierre(decidir(a))}}>Ya lo envié</button></div>
     </Dialogo>}
-    {cierre&&(()=>{const{a,r}=cierre,falta=["pagar","registrar","danado","sin_recepcion"].includes(a.tipo)
-      const ops=[espera(a)&&["espera","Se le escribió al proveedor y se espera su respuesta",`El aviso vuelve el ${fF(masDias(a.fecha,-2))}, cuando quedan 2 días para reclamar.`],a.al_proveedor&&["reclamado",a.tipo==="reclamar"?"Se reclamó en el SII":a.tipo==="sin_factura"?"Se le pidió al proveedor":"Se reclamó al proveedor","Si sigue igual en esa fecha, el aviso vuelve."],["corregido","Se corrigió en el ERP o en BSALE","El agente lo revisa mañana. Si sigue igual, el aviso vuelve."],["aceptado",a.tipo==="reclamar"?"No se va a reclamar":"Se acepta así",falta||a.tipo==="precio"?"No vuelve a salir y la factura se puede pagar completa.":"No vuelve a salir, salvo que el monto suba."]].filter(Boolean),sel=ops.some(o=>o[0]===r)?r:ops[0][0]
+    {cierre&&(()=>{const{a,r}=cierre,dePago=DE_PAGO.includes(a.tipo),falta=/^(falta|exceso|pago)\|/.test(a.clave)
+      // Aceptar algo que no llegó, que cuesta más o que no se aprobó lo vuelve pagable: solo Dirección
+      const ops=(a.tipo==="a_favor"?[["aceptado","Ya se descontó o lo devolvieron","No vuelve a salir, salvo que el monto suba."],["corregido","Se corrigió en Finanzas","El agente lo revisa mañana. Si sigue igual, el aviso vuelve."]]:dePago?[["corregido","Se corrigió en Finanzas","El agente lo revisa mañana. Si sigue igual, el aviso vuelve."],["aceptado",a.tipo==="revisar"?"Se revisó y ese pago no es de esta factura":"Se revisó y ese pago es de otra cosa","La factura vuelve a quedar por pagar."]]
+        :[espera(a)&&["espera","Se le escribió al proveedor y se espera su respuesta",`El aviso vuelve el ${fF(masDias(a.fecha,-2))}, cuando quedan 2 días para reclamar.`],a.al_proveedor&&["reclamado",a.tipo==="reclamar"?"Se reclamó en el SII":["sin_factura","pago_sin_factura"].includes(a.tipo)?"Se le pidió al proveedor":"Se reclamó al proveedor","Si sigue igual en esa fecha, el aviso vuelve."],["corregido",a.area==="Dirección"?"Ya se resolvió en el ERP":"Se corrigió en el ERP o en BSALE","El agente lo revisa mañana. Si sigue igual, el aviso vuelve."],
+          (!a.solo_direccion||aprueba)&&a.tipo!=="sin_aprobar"&&["aceptado",a.tipo==="reclamar"?"No se va a reclamar":a.tipo==="otra_oc"?"Está bien en esa OC":a.tipo==="pago_sin_factura"?"No lleva factura":"Se acepta así",a.solo_direccion?"No vuelve a salir y la factura se puede pagar completa.":"No vuelve a salir, salvo que el monto suba."]]).filter(Boolean),sel=ops.some(o=>o[0]===r)?r:ops[0][0]
       return <Dialogo titulo="¿Qué se hizo?" sub={a.titulo} onClose={()=>setCierre(null)}>
       <div role="radiogroup" style={{display:"grid",gap:8,marginBottom:12}}>{ops.map(([v,l,t])=><label key={v} style={{display:"flex",gap:10,alignItems:"flex-start",border:`1px solid ${sel===v?NAVY:BORDE}`,borderRadius:8,padding:"9px 12px",cursor:"pointer"}}><input type="radio" name="resultado" checked={sel===v} onChange={()=>setCierre({...cierre,r:v})} style={{marginTop:3}}/><span><b style={{fontSize:13.5}}>{l}</b><span style={{display:"block",fontSize:12.5,color:SLATE,lineHeight:1.45}}>{t}</span></span></label>)}</div>
+      {a.solo_direccion&&!aprueba&&<div style={{fontSize:12.5,color:SLATE,marginBottom:12}}>Aceptarla así, para pagarla completa, le corresponde a Dirección.</div>}
       {sel==="reclamado"&&<label style={{display:"flex",alignItems:"center",gap:8,fontSize:13,marginBottom:12}}>Revisar de nuevo el <input type="date" value={cierre.volver} min={enDias(1)} onChange={e=>setCierre({...cierre,volver:e.target.value})} style={{padding:"6px 8px",border:"1px solid #D1D5DB",borderRadius:7,fontSize:13}}/></label>}
       <label style={{display:"block",fontSize:12.5,fontWeight:700,marginBottom:4}} htmlFor="fact-nota">Nota{sel==="aceptado"&&falta?"":" (opcional)"}</label>
       <textarea id="fact-nota" value={cierre.nota} onChange={e=>setCierre({...cierre,nota:e.target.value})} rows={2} placeholder={sel==="aceptado"?"Por qué se acepta":"Ej.: entregan el resto el 05-01"} style={{width:"100%",padding:"8px 10px",border:"1px solid #D1D5DB",borderRadius:7,fontSize:13,fontFamily:"inherit",resize:"vertical"}}/>

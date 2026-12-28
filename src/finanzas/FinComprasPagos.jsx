@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { LibroComprasClasificar } from './LibroComprasClasificar'
 import { ConciliarFacturasTab } from './conciliacion/ConciliarFacturasTab'
-import { VincularOC } from './VincularOC'
+import { FacturasOC } from '../FacturasOC'
 import { ConciliarPagosOCTab } from './clasificar/ConciliarPagosOCTab'
 import { ProveedoresMPTab } from './conciliacion/ProveedoresMPTab'
 import { DashboardComprasTab } from './conciliacion/DashboardComprasTab'
@@ -19,7 +19,7 @@ const NAVY = '#16213E', SLATE = '#6E6E73', BORDE = '#E5E7EB'
 const TABS = [
   { k: 'imputar', l: 'Imputar facturas' },
   { k: 'calces', l: 'Calzar con pagos' },
-  { k: 'vincular_oc', l: 'Vincular a OC' },
+  { k: 'vincular_oc', l: 'Facturas por OC' },
   { k: 'pagos_oc', l: 'Pagos de OC' },
   { k: 'proveedoresmp', l: 'Proveedores MP' },
   { k: 'dashboard', l: 'Dashboard compras' },
@@ -49,7 +49,8 @@ export function FinComprasPagos({ cu, sub, onSub, embebido }) {
       </div>}
       {tab === 'imputar' && <LibroComprasClasificar cu={cu} />}
       {tab === 'calces' && <ConciliarFacturasTab cu={cu} />}
-      {tab === 'vincular_oc' && <VincularOC cu={cu} />}
+      {/* 28-12-2026: la misma pantalla de Compras. Reemplaza a «Vincular OC», que proponía facturas solo por RUT y fecha y las traía marcadas */}
+      {tab === 'vincular_oc' && <FacturasOC />}
       {tab === 'pagos_oc' && <ConciliarPagosOCTab />}
       {tab === 'proveedoresmp' && <ProveedoresMPTab />}
       {tab === 'dashboard' && <DashboardComprasTab />}

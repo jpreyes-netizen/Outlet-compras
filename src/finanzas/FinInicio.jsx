@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { supabase } from '../supabase'
+import { usePendientesFacturas } from '../FacturasOC'
 
 /* ══════════════════════════════════════════════════════════════════════
    INICIO — Finanzas
@@ -16,6 +17,7 @@ export function irA(setTab, destino) {
   try {
     if (destino.cont) localStorage.setItem('fin_cont_goto', destino.cont)
     if (destino.conc) localStorage.setItem('fin_conc_goto', destino.conc)
+    if (destino.comp) localStorage.setItem('fin_compras_goto', destino.comp)
   } catch (e) { }
   setTab(destino.tab)
 }
@@ -23,7 +25,7 @@ export function irA(setTab, destino) {
 const RECORRIDOS = [
   { titulo: 'Llegaron facturas de proveedores', cuando: 'Cada día, cuando el SII/BSALE trae facturas nuevas',
     pasos: ['Imputar: cada factura a su cuenta contable y centro de costo (la regla del proveedor lo hace solo la próxima vez)',
-            'Vincular OC: si la compra tenía orden, asociarla para el 3-way match'],
+            'Facturas por OC: si la compra tenía orden, confirmar cuál es y ver si llegó antes de pagarla'],
     destino: { tab: 'conciliacion', conc: 'imputar' }, boton: 'Ir a Imputar', kpi: 'facturas_pendientes', kpiLabel: 'sin cuenta' },
   { titulo: 'Llegó la cartola del banco', cuando: 'Cada vez que se descarga el extracto Santander',
     pasos: ['Cartolas: importar el archivo', 'Bandeja de sugerencias: aceptar los vínculos pago↔factura que el sistema propone',
@@ -54,6 +56,7 @@ const DOMINIOS = [
 
 export function FinInicio({ cu, setTab }) {
   const [k, setK] = useState(null)
+  const fact = usePendientesFacturas()?.areas?.Finanzas // 28-12-2026: avisos de Facturas por OC que resuelve Finanzas
   useEffect(() => {
     (async () => {
       const [pc, bd, per, mov, al] = await Promise.all([
@@ -80,6 +83,7 @@ export function FinInicio({ cu, setTab }) {
     { l: 'Facturas sin cuenta', v: k.facturas_pendientes, d: fmt(k.facturas_monto), c: k.facturas_pendientes ? AMBAR : VERDE, go: { tab: 'conciliacion', conc: 'imputar' } },
     { l: 'Sugerencias de conciliación', v: k.bandeja, d: 'por aprobar', c: k.bandeja ? AMBAR : VERDE, go: { tab: 'conciliacion', conc: 'bandeja' } },
     { l: 'Cargos del banco sin explicar', v: k.cargos_sin_explicar, d: 'sin subcuenta', c: k.cargos_sin_explicar > 50 ? ROJO : k.cargos_sin_explicar ? AMBAR : VERDE, go: { tab: 'conciliacion', conc: 'clasificar' } },
+    ...(fact ? [{ l: 'Pagos y facturas con OC por revisar', v: fact.abiertos, d: fact.altas ? `${fact.altas} urgentes` : 'sin urgencias', c: fact.altas ? ROJO : AMBAR, go: { tab: 'compras_pagos', comp: 'vincular_oc' } }] : []),
     { l: 'Meses sin cerrar', v: k.periodos_abiertos, d: 'del año en curso', c: k.periodos_abiertos > 2 ? ROJO : k.periodos_abiertos ? AMBAR : VERDE, go: { tab: 'contabilidad', cont: 'control' } },
   ] : []
 
