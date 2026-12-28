@@ -4,7 +4,7 @@ import { supabase } from '../supabase'
 /* ══════════════════════════════════════════════════════════════════════
    FACTURAS QUE ESPERAN A BODEGA (28-12-2026, parte de Compras › Facturas por OC)
    La mercadería llegó, pero la recepción no está en la orden de compra: o se registró
-   sin OC, o se ingresó en BSALE y no aquí. Mientras tanto Finanzas no puede pagarlas.
+   sin OC, o se ingresó en BSALE y no aquí. Mientras tanto la factura no tiene respaldo.
    Cada sucursal ve las suyas; el CD, todas. No muestra montos.
    Si el módulo de Compras no está instalado, no aparece nada.
    ══════════════════════════════════════════════════════════════════════ */
@@ -30,7 +30,7 @@ export default function FacturasPorRecibir({ familia, onAbrir, onNueva }) {
       <div style={{ fontSize: 13, fontWeight: 700, color: AMBAR }}>
         {f.length === 1 ? 'Una factura espera su recepción en la OC' : `${f.length} facturas esperan su recepción en la OC`}
       </div>
-      <div style={{ fontSize: 12, color: SLATE, margin: '2px 0 8px' }}>La mercadería llegó y no figura en la orden de compra. Hasta que se registre, no se puede pagar.</div>
+      <div style={{ fontSize: 12, color: SLATE, margin: '2px 0 8px' }}>La mercadería llegó y no figura en la orden de compra. Hasta que se registre, la factura no queda respaldada.</div>
       <div style={{ display: 'grid', gap: 6 }}>
         {vis.map(x => (
           <div key={x.libro_id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', background: '#fff', borderRadius: 8, padding: '8px 12px' }}>
