@@ -115,11 +115,13 @@ export function evaluarReparto({ cantidad, cd, cdApp = null, destino, otras = []
   const efecto = activas.map(o => {
     const falta = necesidad(o), recibiria = conEsto.u[o.codigo], hay = existencia(o)
     const diasFinal = diasDeVenta(hay + recibiria, o.vtaD)
+    const corta = falta - recibiria >= 1 && diasFinal < (o.minimo || DIAS_MINIMO)
     return {
       codigo: o.codigo, nombre: o.nombre, hay, vtaD: num(o.vtaD),
       diasHoy: diasDeVenta(hay, o.vtaD),
-      necesita: falta, recibiria, falta: Math.max(0, falta - recibiria), dias: diasFinal,
-      corta: falta - recibiria >= 1 && diasFinal < (o.minimo || DIAS_MINIMO),
+      necesita: falta, recibiria, falta: Math.max(0, falta - recibiria), corta,
+      // Si queda corta se trunca: 14,9 no se muestra como "15 días"
+      dias: corta && diasFinal >= 1 ? Math.floor(diasFinal) : diasFinal,
     }
   })
   const cortas = efecto.filter(o => o.corta).sort((a, b) => a.dias - b.dias)
