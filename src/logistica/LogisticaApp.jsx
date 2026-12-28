@@ -128,6 +128,9 @@ import InvDigitacion, { InvImprimirPlanillas, InvFotoControl, InvResumenCategori
 import { leerToma, resolverDocumento, categoriaDe, lineasDesdeFoto, FORMA_AB, FORMA_FINAL, filaEncabezados, leerReporteStockBsale,
   pendientesDeMarcar, seInventaria, CATEGORIAS_EXCLUIDAS, resumenExcepciones, lineasSinFinal } from './invPlanillas.js'
 import { traerTodas } from '../paginar'
+import { calcVtaDiaria, calcVtaDiariaHist, PARAMS_CALC_DEFAULT, SUCS_MODO_RECIENTE } from './demandaDiaria.js'
+import { useAlertasReparto, AlertaReparto, LineaSugerido, EstadoAlertas, ModalAlertas, AlertasSolicitud, registrosAlertas, colorAlerta } from './AlertasReparto.jsx'
+import { registroAlertas } from './alertasReparto.js'
 import VincularOCPanel from './VincularRecepcionOC.jsx'
 // ── Librerías pesadas — lazy load bajo demanda ────────────────────────────
 // jsPDF (~500KB) + autotable (~100KB) + XLSX (~800KB) = ~1.4MB que NO se cargan
@@ -247,6 +250,12 @@ const liberarStockCD = async (items, supabase) => {
     supabase.rpc('log_rpc_liberar_stock',{p_sku:it.sku,p_delta:it.cantidad_a_despachar||0})
   ))
 }
+
+// Solicitud que sale del CD hacia una sucursal: las que tienen alertas de reparto
+const saleDelCD = sol => !!sol && !sol.es_flujo_inverso && (sol.sucursal_origen_codigo||'cd_mp')==='cd_mp'
+  && ['normal','extraordinaria'].includes(sol.tipo_sol||'normal')
+// Agrega un registro a las alertas de la solicitud sin perder los anteriores
+const agregarRegistro = (sol, reg) => reg ? {alertas_reparto:[...registrosAlertas(sol), reg]} : {}
 
 // Regla de oro: validar observaciones — mín 3 palabras o 12 chars, sin repeticiones >3 consecutivas
 const validarObs = (t) => {
@@ -4847,91 +4856,7 @@ const ETAPA_COLOR={
   correctiva:     {c:'#7F56D9',bg:'#7F56D915',l:'🔁 Reposición correctiva'},
 }
 
-// ─── DEMANDA DIARIA (03-09-2026) ───────────────────────────
-// venta_mes_1..4 llegan en orden CRONOLÓGICO ASCENDENTE desde el Excel BSALE
-// ("Unidades Vendida Mayo · Junio · Julio · Agosto") → mes_1 = el más antiguo.
-//   'lineal'   → promedio simple de los meses con venta (método histórico).
-//   'reciente' → (1) descarta la DISPERSIÓN INICIAL: meses al comienzo de la
-//                serie que venden muy por debajo del nivel posterior (producto
-//                nuevo o post-quiebre); (2) promedio PONDERADO hacia los meses
-//                recientes (pesos 1..n). Proyecta la demanda actual, no la media.
-//   Ejemplo 10,10,1000,1000 → lineal 16,7/día · reciente 33,3/día.
-// Obligatorio en sucursales nuevas (sin historial estable) — ver SUCS_MODO_RECIENTE.
-const UMBRAL_ARRANQUE = 0.25          // mes inicial = arranque si vende < 25% del nivel que le sigue
-const SUCS_MODO_RECIENTE = ['mp']     // Tienda Maipú: método reciente forzado desde la apertura
-function calcVtaDiaria(ventas, modo='lineal'){
-  const serie=ventas.map((v,i)=>({v:parseFloat(v)||0,i})).filter(x=>x.v>0)   // sin meses en cero
-  if(!serie.length) return {vtaD:0,mesesUsados:0,mesesDescartados:0,metodo:modo}
-  if(modo!=='reciente'){
-    return {vtaD:serie.reduce((a,x)=>a+x.v,0)/(serie.length*30),mesesUsados:serie.length,mesesDescartados:0,metodo:'lineal'}
-  }
-  // (1) recorte de arranque — solo por la izquierda, conservando al menos un mes
-  let s=[...serie],descartados=0
-  while(s.length>=2){
-    const resto=s.slice(1).map(x=>x.v).sort((a,b)=>a-b)
-    const mediana=resto[Math.floor(resto.length/2)]
-    if(s[0].v<UMBRAL_ARRANQUE*mediana){s.shift();descartados++}else break
-  }
-  // (2) ponderación lineal: el mes más reciente pesa más
-  const num=s.reduce((a,x,k)=>a+x.v*(k+1),0)
-  const den=s.reduce((a,_,k)=>a+(k+1),0)
-  return {vtaD:num/(den*30),mesesUsados:s.length,mesesDescartados:descartados,metodo:'reciente'}
-}
-
-// ─── DEMANDA DIARIA SOBRE LA SERIE HISTÓRICA (03-09-2026) ──────────────────
-// Usa log_ventas_historicas (meses ilimitados) en vez de la ventana móvil de 4.
-// Replica el algoritmo de la app de Compras y le suma dos capas:
-//   1. Recorte: excluye el mes en curso (incompleto) y toma los últimos N meses.
-//   2. QUIEBRE (Compras): un mes con 0 < venta < umbral·máximo se considera
-//      quiebre; si hay quiebres y ≥2 meses normales, el promedio usa solo los
-//      normales (compensación). Los meses en 0 nunca cuentan.
-//   3. OUTLIER ALTO: un mes > factor × mediana del resto se ACOTA a ese tope
-//      (la venta fue real, pero no debe fijar el stock de 30 días).
-//   4. Modo 'reciente' (opcional): descarta arranque y pondera hacia lo reciente.
-const PARAMS_CALC_DEFAULT={mesesAnalisis:6,umbralQuiebre:0.30,excluirMesActual:true,outlierFactor:2.0}
-function calcVtaDiariaHist(serie,params=PARAMS_CALC_DEFAULT,modo='lineal'){
-  // serie: [{periodo:'YYYY-MM',unidades}] en orden cronológico ascendente
-  const P={...PARAMS_CALC_DEFAULT,...(params||{})}
-  const mesActual=new Date().toLocaleDateString('sv-SE',{timeZone:'America/Santiago'}).slice(0,7)
-  let s=(serie||[]).filter(x=>x&&x.periodo)
-  if(P.excluirMesActual) s=s.filter(x=>x.periodo<mesActual)
-  s=s.slice(-Math.max(1,P.mesesAnalisis|0))
-  const meta={metodo:modo,mesesSerie:s.length,mesesUsados:0,mesesQuiebre:0,outliersAcotados:0,mesesDescartados:0,periodos:s.map(x=>x.periodo)}
-  const vals=s.map(x=>parseFloat(x.unidades)||0)
-  let base=vals.map((v,i)=>({v,i})).filter(x=>x.v>0)       // los meses en 0 nunca cuentan
-  if(!base.length) return {vtaD:0,...meta}
-  // 3 · OUTLIER ALTO primero: acotar el pico ANTES de medir quiebres. Si no, un mes
-  //     promocional infla el máximo y hace ver a los meses normales como quiebres.
-  if(base.length>=3&&P.outlierFactor>0){
-    base=base.map((x,k)=>{
-      const otros=base.filter((_,j)=>j!==k).map(o=>o.v).sort((a,b)=>a-b)
-      const med=otros[Math.floor(otros.length/2)]
-      if(med>0&&x.v>P.outlierFactor*med){meta.outliersAcotados++;return{...x,v:P.outlierFactor*med}}
-      return x
-    })
-  }
-  // 2 · QUIEBRES (Compras) sobre la base ya acotada
-  const maxM=Math.max(...base.map(x=>x.v))
-  const umb=maxM*P.umbralQuiebre
-  const normal=base.filter(x=>x.v>=umb)
-  const quiebre=base.filter(x=>x.v<umb)
-  meta.mesesQuiebre=quiebre.length
-  if(quiebre.length>0&&normal.length>=2) base=normal   // compensación: solo meses normales
-  // 4 · lineal o reciente (arranque + ponderación) sobre la base ya limpia
-  if(modo==='reciente'){
-    let b=[...base]
-    while(b.length>=2){
-      const resto=b.slice(1).map(x=>x.v).sort((a,b2)=>a-b2)
-      const med=resto[Math.floor(resto.length/2)]
-      if(b[0].v<UMBRAL_ARRANQUE*med){b.shift();meta.mesesDescartados++}else break
-    }
-    const num=b.reduce((a,x,k)=>a+x.v*(k+1),0),den=b.reduce((a,_,k)=>a+(k+1),0)
-    meta.mesesUsados=b.length
-    return {vtaD:den?num/(den*30):0,...meta}
-  }
-  meta.mesesUsados=base.length
-  return {vtaD:base.length?base.reduce((a,x)=>a+x.v,0)/(base.length*30):0,...meta}
-}
+// DEMANDA DIARIA → ./demandaDiaria.js (la comparten el sugerido y las alertas de reparto)
 
 // ─── CLASE ABC OFICIAL (24-12-2026 · etapa 1, pedido de Christian Reyes) ───
 // La clase deja de calcularse aquí por unidades de la tienda. Se lee la de Compras
@@ -5607,14 +5532,15 @@ function SolicitudExtraordinariaModal({show,onClose,cu,sucs,prods,capacidades,on
         }
       }
     })
-    let d=Object.values(mapaSkus)
+    // Clase ABC oficial, la misma de la tabla de reposición (aquí seguía la antigua: todo salía "D")
+    let d=Object.values(mapaSkus).map(p=>({...p,clasif_abcd:CLASE_OFICIAL?.[claveSku(p.sku)]||p.clasif_abcd}))
     if(filtroCat!=='todas') d=d.filter(p=>p.clasif_abcd===filtroCat)
     if(busqD.trim()){
       const q=busqD.trim().toLowerCase()
       d=d.filter(p=>(p.producto||'').toLowerCase().includes(q)||(p.sku||'').toLowerCase().includes(q))
     }
     return d.sort((a,b)=>(a.producto||'').localeCompare(b.producto||''))
-  },[prods,filtroCat,busq])
+  },[prods,filtroCat,busqD])
 
   const toggleItem=(sku,prod,stockCD,cat,tipoProd)=>{
     setItems(prev=>{
@@ -5626,16 +5552,36 @@ function SolicitudExtraordinariaModal({show,onClose,cu,sucs,prods,capacidades,on
   const setCant=(sku,v)=>makeCantHandlers(setItems,'stock_maipu').onChange(sku,v)
   const setCantBlur=(sku,v,max)=>makeCantHandlers(setItems,'stock_maipu').onBlur(sku,v,max)
 
-  const guardar=async()=>{
-    if(!sucDest){setMsg('⚠️ Selecciona la sucursal destino');return}
+  // Alertas de reparto (28-12): la mayoría de lo que sale del CD se pide por aquí
+  const alertas=useAlertasReparto({destino:sucDest,lineas:items,sucs,activo:show&&!!sucDest})
+  const [showAlertas,setShowAlertas]=useState(false)
+  const [errorEnvio,setErrorEnvio]=useState('')
+  const ponerCant=(sku,n)=>setItems(prev=>prev.map(i=>i.sku===sku?{...i,cantidad:n}:i))
+  const quitarItem=sku=>setItems(prev=>prev.filter(i=>i.sku!==sku))
+  const enviar=async()=>{
+    if(!validarForm()) return
+    setGuardando(true)
+    const rev=await alertas.revisar()
+    setGuardando(false)
+    if(!rev||rev.resumen.bloqueos||rev.resumen.pideMotivo){setShowAlertas(true);return}
+    guardar(null)
+  }
+
+  const validarForm=()=>{
+    if(!sucDest){setMsg('⚠️ Selecciona la sucursal destino');return false}
     const vMot=validarObs(motivo)
-    if(!vMot.ok){setMsg(`⚠️ Motivo de urgencia: ${vMot.msg}`);return}
-    if(!emisor.trim()){setMsg('⚠️ El nombre del solicitante es obligatorio');return}
+    if(!vMot.ok){setMsg(`⚠️ Motivo de urgencia: ${vMot.msg}`);return false}
+    if(!emisor.trim()){setMsg('⚠️ El nombre del solicitante es obligatorio');return false}
     if(items.length===0){
       setMsg('⚠️ Agrega al menos un producto. Busca por nombre o SKU en el buscador de arriba. Si no aparece el producto, puede que no esté cargado en BSALE para esta sucursal.')
-      return
+      return false
     }
-    setGuardando(true);setMsg('Creando solicitud urgente...')
+    if(items.some(i=>!(Number(i.cantidad)>0))){setMsg('⚠️ Hay productos sin cantidad');return false}
+    return true
+  }
+  const guardar=async(registro)=>{
+    if(!validarForm()) return
+    setGuardando(true);setErrorEnvio('');setMsg('Creando solicitud urgente...')
     try{
       const suc=sucs.find(s=>s.codigo===sucDest)
       const{data:sol,error:eS}=await supabase.from('log_solicitudes_reposicion').insert({
@@ -5652,9 +5598,11 @@ function SolicitudExtraordinariaModal({show,onClose,cu,sucs,prods,capacidades,on
         es_flujo_inverso:      false,
         tipo_sol:              'extraordinaria',
         motivo_extraordinaria: motivo.trim(),
+        ...(registro?{alertas_reparto:[registro]}:{}),
       }).select().single()
       if(eS) throw eS
       if(!sol?.folio) throw new Error('Error al generar folio — intenta nuevamente')
+      setShowAlertas(false)
       const rows=items.map(it=>({
         sol_id:              sol.id,
         sku:                 it.sku,
@@ -5676,7 +5624,7 @@ function SolicitudExtraordinariaModal({show,onClose,cu,sucs,prods,capacidades,on
       await descontarStockCD(rows, supabase)
       setMsg(`✅ Solicitud urgente ${sol.folio||''} enviada al CD Maipú`)
       setTimeout(()=>{onCreado();onClose()},900)
-    }catch(e){setMsg(`❌ ${e.message}`)}finally{setGuardando(false)}
+    }catch(e){setErrorEnvio(e.message);setMsg(`❌ ${e.message}`)}finally{setGuardando(false)}
   }
 
   const resetForm=()=>{setSucDest('');setMotivo('');setItems([]);setBusq('');setFiltroCat('todas');setMsg('');setEmisor(cu?.nombre||'')}
@@ -5791,7 +5739,7 @@ function SolicitudExtraordinariaModal({show,onClose,cu,sucs,prods,capacidades,on
             <input style={{...css.input,flex:1,minWidth:140,padding:'5px 10px',fontSize:12}}
               placeholder="🔍 Buscar producto o SKU..." value={busq} onChange={e=>setBusq(e.target.value)}/>
           </div>
-          <div style={{maxHeight:250,overflowY:'auto',border:'1px solid #F4F5F7',borderRadius:10}}>
+          <div style={{maxHeight:items.length>0?420:250,overflowY:'auto',border:'1px solid #F4F5F7',borderRadius:10}}>
             {prodsCD.length===0&&<div style={{textAlign:'center',padding:20,color:'#767A83',fontSize:13}}>
               {busqD.trim()?`Sin resultados para "${busqD}" — intenta con otro término`:'Sin productos con stock en CD para los filtros seleccionados'}
             </div>}
@@ -5825,6 +5773,12 @@ function SolicitudExtraordinariaModal({show,onClose,cu,sucs,prods,capacidades,on
                       <span style={{fontSize:11,color:'rgba(255,255,255,0.8)'}}>de {fN(p.stock_maipu||0)} disp.</span>
                     </div>
                   )}
+                  {sel&&sucDest&&(
+                    <div style={{marginTop:6}}>
+                      <LineaSugerido r={alertas.de(p.sku)}/>
+                      <AlertaReparto r={alertas.de(p.sku)} detalle onAjustar={n=>ponerCant(p.sku,n)} onQuitar={()=>quitarItem(p.sku)}/>
+                    </div>
+                  )}
                 </div>
               )
             })}
@@ -5838,29 +5792,34 @@ function SolicitudExtraordinariaModal({show,onClose,cu,sucs,prods,capacidades,on
           <div style={{marginBottom:12,border:'2px solid #B25E09',borderRadius:12,overflow:'hidden'}}>
             <div style={{padding:'10px 14px',background:'#B25E0915',display:'flex',justifyContent:'space-between',alignItems:'center'}}>
               <div style={{fontSize:13,fontWeight:700,color:'#B25E09'}}>
-                🛒 Tu pedido urgente — {items.length} producto{items.length!==1?'s':''} · {fN(items.reduce((a,i)=>a+i.cantidad,0))} unidades
+                🛒 Tu pedido urgente — {items.length} producto{items.length!==1?'s':''} · {fN(items.reduce((a,i)=>a+(Number(i.cantidad)||0),0))} unidades
+                <EstadoAlertas alertas={alertas}/>
               </div>
               <div style={{fontSize:11,color:'#767A83'}}>Revisa antes de enviar</div>
             </div>
-            <div style={{maxHeight:200,overflowY:'auto'}}>
+            <div style={{maxHeight:alertas.resumen.bloqueos+alertas.resumen.alertas>0?340:200,overflowY:'auto'}}>
               {items.map(it=>{
                 const cl=CL[it.cat||'D']||CL.D
+                const al=alertas.de(it.sku)
                 return(
-                  <div key={it.sku} style={{display:'flex',alignItems:'center',gap:10,padding:'8px 14px',borderBottom:'1px solid #F4F5F7'}}>
+                  <div key={it.sku} style={{padding:'8px 14px',borderBottom:'1px solid #F4F5F7'}}>
+                  <div style={{display:'flex',alignItems:'center',gap:10}}>
                     <Bd c={cl.c} bg={cl.bg}>{it.cat||'D'}</Bd>
                     <div style={{flex:1,minWidth:0}}>
                       <div style={{fontSize:12,fontWeight:500,wordBreak:'break-word'}}>{it.producto}</div>
-                      <div style={{fontSize:10,color:'#767A83'}}>{it.sku} · Stock CD: {fN(it.stock_maipu||0)}</div>
+                      <div style={{fontSize:10,color:'#767A83'}}>{it.sku} · Stock CD: {fN(it.stock_maipu||0)}{al&&al.vtaD>0?` · Sugerido: ${fN(al.sugerido)}`:''}</div>
                     </div>
                     <input type="number" min={1} max={it.stock_maipu||1}
                       value={it.cantidad}
                       onChange={e=>setCant(it.sku,e.target.value)}
                       onBlur={e=>setCantBlur(it.sku,e.target.value,it.stock_maipu||1)}
-                      style={{width:60,padding:'3px 6px',border:'1.5px solid #B25E09',borderRadius:8,textAlign:'center',fontSize:12,fontWeight:700}}/>
+                      style={{width:60,padding:'3px 6px',border:`1.5px solid ${colorAlerta(al)||'#B25E09'}`,borderRadius:8,textAlign:'center',fontSize:12,fontWeight:700}}/>
                     <button onClick={()=>toggleItem(it.sku)}
                       style={{width:24,height:24,borderRadius:12,background:'#B4231815',color:'#B42318',border:'none',cursor:'pointer',fontSize:13,display:'flex',alignItems:'center',justifyContent:'center',flexShrink:0}}>
                       ✕
                     </button>
+                  </div>
+                  {al&&al.nivel!=='ok'&&al.nivel!=='aviso'&&<div style={{marginTop:6}}><AlertaReparto r={al} onAjustar={n=>ponerCant(it.sku,n)} onQuitar={()=>quitarItem(it.sku)}/></div>}
                   </div>
                 )
               })}
@@ -5868,10 +5827,13 @@ function SolicitudExtraordinariaModal({show,onClose,cu,sucs,prods,capacidades,on
           </div>
         )}
 
-        <Bt v="amb" full onClick={guardar}
+        <Bt v="amb" full onClick={enviar}
           dis={guardando||!sucDest||!motivo.trim()||!emisor.trim()||items.length===0}>
           {guardando?'Enviando solicitud...':'⚡ Enviar solicitud urgente al CD — '+items.length+' productos'}
         </Bt>
+        <ModalAlertas show={showAlertas} alertas={alertas} validar={validarObs} guardando={guardando} errorEnvio={errorEnvio} motivoInicial={motivo}
+          onAjustar={ponerCant} onQuitar={quitarItem} onClose={()=>setShowAlertas(false)}
+          onEnviar={mot=>guardar(registroAlertas({momento:'crear',por:cu?.nombre,motivo:mot,fechaStock:alertas.fechaStock,lineas:alertas.lineas,sinRevision:!!alertas.error}))}/>
       </div>
     </Sheet>
   )
@@ -5929,7 +5891,7 @@ function FlujoInversoModal({show,onClose,cu,sucs,prods,onCreado}) {
     else d=datos
     if(busqD.trim()){const q=busqD.toLowerCase();d=d.filter(p=>(p.producto||'').toLowerCase().includes(q)||(p.sku||'').toLowerCase().includes(q));return d}
     return d.slice(0,150)
-  },[prodsSuc,filtroStock,filtroCat,busq])
+  },[prodsSuc,filtroStock,filtroCat,busqD])
 
   const toggleItem=(sku,prod,stockAct,cat)=>{
     setItems(prev=>{const ex=prev.find(i=>i.sku===sku);if(ex)return prev.filter(i=>i.sku!==sku);return[...prev,{sku,producto:prod,stock_actual:stockAct,cantidad:1,cat,danado:false}]})
@@ -6149,7 +6111,7 @@ function SolicitudLateralModal({show,onClose,cu,sucs,prods,onCreado}) {
     else d=datos
     if(busqD.trim()){const q=busqD.toLowerCase();d=d.filter(p=>(p.producto||'').toLowerCase().includes(q)||(p.sku||'').toLowerCase().includes(q));return d}
     return d.slice(0,150)
-  },[prodsSucOrigen,filtroStock,filtroCat,busq])
+  },[prodsSucOrigen,filtroStock,filtroCat,busqD])
 
   const toggleItem=(sku,prod,stockAct,cat)=>{
     setItems(prev=>{const ex=prev.find(i=>i.sku===sku);if(ex) return prev.filter(i=>i.sku!==sku);return[...prev,{sku,producto:prod,stock_actual:stockAct,cantidad:1,cat}]})
@@ -6409,7 +6371,7 @@ function SolicitudLateralModal({show,onClose,cu,sucs,prods,onCreado}) {
     </Sheet>
   )
 }
-function CarritoPanel({carrito,onRemove,onChangeCant,onConfirmar,sucNombre,emisor,setEmisor,dis=false,emisoresGuardados=[]}) {
+function CarritoPanel({carrito,onRemove,onChangeCant,onConfirmar,sucNombre,emisor,setEmisor,dis=false,emisoresGuardados=[],alertas=null}) {
   const [open,setOpen]=useState(true)
   const total=Object.values(carrito).reduce((a,it)=>a+it.cantidad,0)
   const nItems=Object.keys(carrito).length
@@ -6437,6 +6399,7 @@ function CarritoPanel({carrito,onRemove,onChangeCant,onConfirmar,sucNombre,emiso
                 {nItems>0?`Carrito — ${nItems} producto${nItems!==1?'s':''}`:' Carrito vacío'}
               </div>
               <div style={{fontSize:11,color:'#767A83'}}>{total>0?`${fN(total)} unidades · `:''}{sucNombre||'Sin sucursal seleccionada'}</div>
+              {alertas&&nItems>0&&<EstadoAlertas alertas={alertas}/>}
             </div>
           </div>
           <div style={css.row}>
@@ -6453,7 +6416,7 @@ function CarritoPanel({carrito,onRemove,onChangeCant,onConfirmar,sucNombre,emiso
             <input style={{...css.input,padding:'6px 10px',fontSize:12,background:'#FAFBFC',color:'#1C1C1E'}} value={emisor} onChange={e=>setEmisor(e.target.value)} title="Registrado automáticamente con tu usuario de sesión"/>
           </div>
           {/* Lista ítems */}
-          <div style={{maxHeight:280,overflowY:'auto',borderTop:'1px solid #F4F5F7'}}>
+          <div style={{maxHeight:alertas?.lineas.some(l=>l.r.nivel!=='ok')?360:280,overflowY:'auto',borderTop:'1px solid #F4F5F7'}}>
             {nItems===0
               ?<div style={{textAlign:'center',padding:'24px',color:'#767A83',fontSize:13}}>
                   <div style={{fontSize:32,marginBottom:8}}>🛒</div>
@@ -6464,13 +6427,15 @@ function CarritoPanel({carrito,onRemove,onChangeCant,onConfirmar,sucNombre,emiso
                 const cl=CL[it.cat]||CL.D
                 const superaStock=it.stockCD>0&&it.cantidad>it.stockCD
                 const superaRep=it.repNec>0&&it.cantidad>it.repNec
+                const al=alertas?.de(sku)
                 return(
-                  <div key={sku} style={{display:'flex',alignItems:'center',gap:8,padding:'8px 16px',borderBottom:'1px solid #FAFBFC',background:superaStock?'#FFF0F0':'transparent'}}>
+                  <div key={sku} style={{padding:'8px 16px',borderBottom:'1px solid #FAFBFC',background:superaStock?'#FFF0F0':'transparent'}}>
+                  <div style={{display:'flex',alignItems:'center',gap:8}}>
                     <Bd c={cl.c} bg={cl.bg}>{it.cat}</Bd>
                     <div style={{flex:1,minWidth:0}}>
                       <div style={{fontSize:12,fontWeight:500,wordBreak:'break-word'}}>{it.producto}</div>
                       <div style={{fontSize:10,color:'#767A83'}}>{sku} · <span style={{color:ts.c,fontWeight:600}}>{ts.l}</span></div>
-                      {superaStock&&<div style={{fontSize:10,color:'#B42318',fontWeight:600}}>⚠ Supera stock CD ({fN(it.stockCD)} disponible)</div>}
+                      {superaStock&&!al&&<div style={{fontSize:10,color:'#B42318',fontWeight:600}}>⚠ Supera stock CD ({fN(it.stockCD)} disponible)</div>}
                     </div>
                     <div style={{display:'flex',flexDirection:'column',alignItems:'center',gap:2}}>
                       <input type="number" min={1} max={it.stockCD||9999}
@@ -6481,11 +6446,13 @@ function CarritoPanel({carrito,onRemove,onChangeCant,onConfirmar,sucNombre,emiso
                           onChangeCant(sku,v)
                         }}
                         style={{width:60,padding:'3px 6px',
-                          border:`1.5px solid ${superaStock?'#B42318':'#175CD330'}`,
+                          border:`1.5px solid ${colorAlerta(al)||(superaStock?'#B42318':'#175CD330')}`,
                           borderRadius:8,textAlign:'center',fontSize:12,fontWeight:600}}/>
                       {it.repNec>0&&<div style={{fontSize:9,color:superaRep?'#B25E09':'#767A83'}}>sugerido: {fN(it.repNec)}</div>}
                     </div>
                     <button onClick={()=>onRemove(sku)} style={{width:24,height:24,borderRadius:12,background:'#B4231815',color:'#B42318',border:'none',cursor:'pointer',fontSize:14,display:'flex',alignItems:'center',justifyContent:'center'}} title="Quitar del carrito">✕</button>
+                  </div>
+                  {al&&al.nivel!=='ok'&&<div style={{marginTop:6}}><AlertaReparto r={al} onAjustar={n=>onChangeCant(sku,n)} onQuitar={()=>onRemove(sku)}/></div>}
                   </div>
                 )
               })}
@@ -14638,7 +14605,7 @@ function RepoAnalisis({cu,sucs,prods,capacidades,config,onBack}) {
       }
       const va=a[sortCol]||0,vb=b[sortCol]||0;return sortDir==='asc'?va-vb:vb-va
     })
-  },[listActual,filtroAb,filtroTipo,busq,sortCol,sortDir,diasCob,espDisp,filtroSoloConSugerido,tipoChip])
+  },[listActual,filtroAb,filtroTipo,busqD,sortCol,sortDir,diasCob,espDisp,filtroSoloConSugerido,tipoChip])
 
   // Agregar/quitar del carrito
   const toggleCarrito=(p)=>{
@@ -14651,7 +14618,8 @@ function RepoAnalisis({cu,sucs,prods,capacidades,config,onBack}) {
   }
   const addCarrito=(p)=>{
     if(carrito[p.sku]) return // ya está
-    setCarrito(prev=>({...prev,[p.sku]:{cantidad:tipoChip==='reposicion'?p.repNec||1:tipoChip==='stock_suficiente'?(p.repIdeal||1):1,tipo:tipoChip,cat:p.cat||'D',producto:p.producto,stock_actual:p.stock_actual||0,stockCD:p.stockCD||0,repNec:p.repNec||0}}))
+    // En "stock suficiente" se proponía el ideal aunque el CD tuviera menos: ahora, lo que se puede enviar
+    setCarrito(prev=>({...prev,[p.sku]:{cantidad:tipoChip==='reposicion'||tipoChip==='stock_suficiente'?p.repNec||1:1,tipo:tipoChip,cat:p.cat||'D',producto:p.producto,stock_actual:p.stock_actual||0,stockCD:p.stockCD||0,repNec:p.repNec||0}}))
   }
   const removeCarrito=(sku)=>setCarrito(prev=>{const n={...prev};delete n[sku];return n})
   const agregarDesdeImport=(items)=>{
@@ -14666,12 +14634,35 @@ function RepoAnalisis({cu,sucs,prods,capacidades,config,onBack}) {
   }
   const changeCant=(sku,v)=>setCarrito(prev=>({...prev,[sku]:{...prev[sku],cantidad:Math.max(1,v)}}))
 
-  const confirmar=async()=>{
+  // ── Alertas de reparto (28-12, pedido de JP): exceso sobre lo sugerido y a quién deja corta ──
+  // Parten del stock BSALE del día y de 30 días de cobertura, aunque aquí se hayan subido los días.
+  // De la tabla solo toman el límite de espacio de la sucursal y de la ubicación del producto.
+  const lineasCarrito=useMemo(()=>{
+    const espacio=new Map(datos.map(p=>[p.sku,Math.min(p.espDisp??Infinity,p.capSlot>0?p.capSlot:Infinity)]))
+    return Object.entries(carrito).map(([sku,it])=>({sku,producto:it.producto,cantidad:it.cantidad,cabe:espacio.get(sku)}))
+  },[carrito,datos])
+  const alertas=useAlertasReparto({destino:sucSel,lineas:lineasCarrito,sucs,params:paramsCalc,modoDestino:modoCalculo,activo:!!sucSel})
+  const [showAlertas,setShowAlertas]=useState(false)
+  const [errorEnvio,setErrorEnvio]=useState('')
+
+  // Antes de crear la solicitud se vuelve a leer el stock y lo pedido por las demás
+  const enviarSolicitud=async()=>{
+    if(!sucSel){setMsg('⚠️ Selecciona la sucursal de destino');return}
+    if(!emisor.trim()){setMsg('⚠️ El nombre del emisor es obligatorio');return}
+    if(!Object.keys(carrito).length){setMsg('⚠️ El carrito está vacío');return}
+    setGuardando(true)
+    const rev=await alertas.revisar()
+    setGuardando(false)
+    if(!rev||rev.resumen.bloqueos||rev.resumen.pideMotivo){setShowAlertas(true);return}
+    confirmar(null)
+  }
+
+  const confirmar=async(registro)=>{
     if(!sucSel){setMsg('⚠️ Selecciona la sucursal de destino');return}
     if(!emisor.trim()){setMsg('⚠️ El nombre del emisor es obligatorio');return}
     const keys=Object.keys(carrito).filter(sku=>sku&&sku!=='undefined'&&sku!=='null'&&carrito[sku]?.cantidad>0)
     if(!keys.length){setMsg('⚠️ El carrito está vacío');return}
-    setGuardando(true);setMsg('Creando solicitud...')
+    setGuardando(true);setErrorEnvio('');setMsg('Creando solicitud...')
     try{
       const suc=sucs.find(s=>s.codigo===sucSel)
       const{data:sol,error:eS}=await supabase.from('log_solicitudes_reposicion').insert({
@@ -14682,9 +14673,11 @@ function RepoAnalisis({cu,sucs,prods,capacidades,config,onBack}) {
         es_flujo_inverso:false,sucursal_origen_codigo:'cd_mp',sucursal_origen_nombre:'CD Maipú',
         hora_inicio_etapa:new Date().toISOString(),
         suc_confirmacion:'pendiente',
+        ...(registro?{alertas_reparto:[registro]}:{}),
       }).select().single()
       if(eS) throw eS
       if(!sol?.folio) throw new Error('Error al generar folio — intenta nuevamente')
+      setShowAlertas(false)
       const rows=keys.map(sku=>{
         const it=carrito[sku];const p=datos.find(x=>x.sku===sku)
         return{sol_id:sol.id,sku:String(sku),producto:it.producto,tipo_producto:p?.tipo_producto||'',cat_abcd:it.cat,stock_sucursal:it.stock_actual,stock_maipu:it.stockCD,stock_transito:p?.stock_transito||0,rep_sugerida:it.tipo==='reposicion'?it.repNec||it.cantidad:it.cantidad,cantidad_a_despachar:it.cantidad,estado_item:'pendiente',tipo_mercaderia:it.tipo,tipo_cambio:'sin_cambio'}
@@ -14694,7 +14687,7 @@ function RepoAnalisis({cu,sucs,prods,capacidades,config,onBack}) {
       // Anti-fantasma: descontar stock_maipu en CD (unificado con el resto de flujos)
       await descontarStockCD(rows, supabase)
       setMsg(`✅ Solicitud ${sol.folio||''} creada`);setTimeout(()=>onBack(),900)
-    }catch(e){setMsg(`❌ ${e.message}`)}finally{setGuardando(false)}
+    }catch(e){setErrorEnvio(e.message);setMsg(`❌ ${e.message}`)}finally{setGuardando(false)}
   }
 
   const thS=col=>({padding:'8px 10px',fontSize:11,fontWeight:700,color:sortCol===col?'#175CD3':'#6E6E73',cursor:'pointer',background:'#FAFBFC',borderBottom:'2px solid #E5E7EB',userSelect:'none',whiteSpace:'nowrap'})
@@ -14901,7 +14894,10 @@ function RepoAnalisis({cu,sucs,prods,capacidades,config,onBack}) {
         </div>
 
         {/* Carrito flotante */}
-        <CarritoPanel carrito={carrito} onRemove={removeCarrito} onChangeCant={changeCant} onConfirmar={confirmar} sucNombre={sucs.find(s=>s.codigo===sucSel)?.nombre} emisor={emisor} setEmisor={setEmisor} dis={guardando} emisoresGuardados={emisoresGuardados}/>
+        <CarritoPanel carrito={carrito} onRemove={removeCarrito} onChangeCant={changeCant} onConfirmar={enviarSolicitud} sucNombre={sucs.find(s=>s.codigo===sucSel)?.nombre} emisor={emisor} setEmisor={setEmisor} dis={guardando} emisoresGuardados={emisoresGuardados} alertas={alertas}/>
+        <ModalAlertas show={showAlertas} alertas={alertas} validar={validarObs} guardando={guardando} errorEnvio={errorEnvio}
+          onAjustar={changeCant} onQuitar={removeCarrito} onClose={()=>setShowAlertas(false)}
+          onEnviar={motivo=>confirmar(registroAlertas({momento:'crear',por:cu?.nombre,motivo,fechaStock:alertas.fechaStock,lineas:alertas.lineas,sinRevision:!!alertas.error}))}/>
 
         {/* Capacidad */}
         {capSuc?.capacidadMax>0&&(
@@ -14976,7 +14972,7 @@ function RepoAnalisis({cu,sucs,prods,capacidades,config,onBack}) {
                 if(yaTodos){
                   setCarrito(prev=>{const n={...prev};todos.forEach(p=>delete n[p.sku]);return n})
                 } else {
-                  setCarrito(prev=>{const n={...prev};todos.forEach(p=>{if(!n[p.sku])n[p.sku]={cantidad:tipoChip==='reposicion'?p.repNec||1:tipoChip==='stock_suficiente'?(p.repIdeal||1):1,tipo:tipoChip,cat:p.cat||'D',producto:p.producto,stock_actual:p.stock_actual||0,stockCD:p.stockCD||0,repNec:p.repNec||0}});return n})
+                  setCarrito(prev=>{const n={...prev};todos.forEach(p=>{if(!n[p.sku])n[p.sku]={cantidad:tipoChip==='reposicion'||tipoChip==='stock_suficiente'?p.repNec||1:1,tipo:tipoChip,cat:p.cat||'D',producto:p.producto,stock_actual:p.stock_actual||0,stockCD:p.stockCD||0,repNec:p.repNec||0}});return n})
                 }
               }}
             />
@@ -15038,8 +15034,10 @@ function RepoAnalisis({cu,sucs,prods,capacidades,config,onBack}) {
                     const enCarrito=!!carrito[p.sku]
                     const cl=CL[p.cat]||CL.D
                     const bloq=p.bloqCD
+                    const al=enCarrito?alertas.de(p.sku):null
                     return(
-                      <tr key={p.sku} style={{background:bloq?'#7F56D908':enCarrito?'#EBF5FF':i%2===0?'#fff':'#FAFAFA',opacity:bloq?0.7:1}}>
+                      <React.Fragment key={p.sku}>
+                      <tr style={{background:bloq?'#7F56D908':enCarrito?'#EBF5FF':i%2===0?'#fff':'#FAFAFA',opacity:bloq?0.7:1}}>
                         <td style={{...tdS,textAlign:'center'}}>{bloq?<span title="Sin stock en CD Maipú — no se puede reponer">🔒</span>:<input type="checkbox" checked={enCarrito} onChange={()=>toggleCarrito(p)} disabled={espDisp===0}/>}</td>
                         <td style={{...tdS,fontSize:11,color:'#6E6E73'}}>{p.tipo_producto||'—'}</td>
                         <td style={tdS}><Bd c={cl.c} bg={cl.bg}>{p.cat}</Bd></td>
@@ -15137,7 +15135,7 @@ function RepoAnalisis({cu,sucs,prods,capacidades,config,onBack}) {
                                 max={tipoChip==='reposicion'?p.repNec:tipoChip==='stock_suficiente'?Math.min(p.repIdeal||p.stockCD||999,p.stockCD||999):p.stockCD||999}
                                 value={carrito[p.sku]?.cantidad||1}
                                 onChange={e=>changeCant(p.sku,parseInt(e.target.value)||1)}
-                                style={{width:64,padding:'4px 6px',border:'1.5px solid #175CD3',borderRadius:8,textAlign:'center',fontSize:13,fontWeight:600}}/>
+                                style={{width:64,padding:'4px 6px',border:`1.5px solid ${colorAlerta(al)||'#175CD3'}`,borderRadius:8,textAlign:'center',fontSize:13,fontWeight:600}}/>
                             :<span style={{color:'#C9CDD4',fontSize:12}}>—</span>}
                         </td>
                         <td style={{...tdS,textAlign:'center'}}>
@@ -15146,6 +15144,14 @@ function RepoAnalisis({cu,sucs,prods,capacidades,config,onBack}) {
                             :enCarrito?<span style={{fontSize:16}}>✓</span>:<span style={{color:'#C9CDD4'}}>—</span>}
                         </td>
                       </tr>
+                      {al&&al.nivel!=='ok'&&(
+                        <tr style={{background:'#EBF5FF'}}>
+                          <td colSpan={9+(tipoChip==='reposicion'?2:tipoChip==='todos'||tipoChip==='stock_suficiente'?1:0)} style={{padding:'0 10px 10px',borderBottom:'1px solid #F4F5F7'}}>
+                            <AlertaReparto r={al} detalle onAjustar={n=>changeCant(p.sku,n)} onQuitar={()=>removeCarrito(p.sku)}/>
+                          </td>
+                        </tr>
+                      )}
+                      </React.Fragment>
                     )
                   })}
                 </tbody>
@@ -15966,6 +15972,13 @@ function PanelConfirmaSuc({sol,cu,sucs,esSucDest,puedeCd,puedeAvanzarMinuto,minD
   const {toast,ToastUI}=useToast(); const setMsg=toast
   const items=(sol.items||[]).filter(it=>!it.eliminado)
 
+  // Alertas de reparto de lo que la sucursal sube por sobre lo propuesto
+  const desdeCD=saleDelCD(sol)
+  const subidos=useMemo(()=>accion==='modificar'&&desdeCD
+    ?(sol.items||[]).filter(it=>!it.eliminado&&(cantMod[it.id]??it.cantidad_a_despachar)>it.cantidad_a_despachar).map(it=>({sku:it.sku,producto:it.producto,cantidad:cantMod[it.id]}))
+    :[],[accion,desdeCD,sol.items,cantMod])
+  const alertas=useAlertasReparto({destino:sol.sucursal_codigo,lineas:subidos,sucs,excluirSol:sol.id,activo:subidos.length>0})
+
   // Auditoría: registrar cada acción del Modo Dios en BD
   const registrarAuditoria = async (accion, detalle) => {
     try {
@@ -16050,6 +16063,7 @@ function PanelConfirmaSuc({sol,cu,sucs,esSucDest,puedeCd,puedeAvanzarMinuto,minD
           suc_motivo:motivo.trim(),
           fecha_analisis:ts.slice(0,10),
           hora_inicio_etapa:ts,
+          ...agregarRegistro(sol,registroAlertas({momento:'sucursal_modifica',por:actor,motivo,fechaStock:alertas.fechaStock,lineas:alertas.lineas})),
         }).eq('id',sol.id)
         setMsg('✅ Cantidades modificadas — solicitud pasa a preparación')
       } else if(accion==='aprobar'||accion==='forzar'){
@@ -16113,8 +16127,10 @@ function PanelConfirmaSuc({sol,cu,sucs,esSucDest,puedeCd,puedeAvanzarMinuto,minD
                 {items.map(it=>{
                   const valActual=cantMod[it.id]??it.cantidad_a_despachar
                   const cambio=valActual!==it.cantidad_a_despachar
+                  const al=valActual>it.cantidad_a_despachar?alertas.de(it.sku):null
                   return(
-                    <tr key={it.id} style={{borderBottom:'1px solid #F4F5F7',background:cambio?'#FFF0E6':'transparent'}}>
+                    <React.Fragment key={it.id}>
+                    <tr style={{borderBottom:'1px solid #F4F5F7',background:cambio?'#FFF0E6':'transparent'}}>
                       <td style={{padding:'6px 8px',color:'#1C1C1E',wordBreak:'break-word'}}>
                         <span style={{fontSize:10,color:'#767A83',marginRight:4}}>{it.cat_abcd}</span>{it.producto}
                       </td>
@@ -16158,6 +16174,12 @@ function PanelConfirmaSuc({sol,cu,sucs,esSucDest,puedeCd,puedeAvanzarMinuto,minD
                         )}
                       </td>
                     </tr>
+                    {al&&al.nivel!=='ok'&&(
+                      <tr><td colSpan={4} style={{padding:'0 8px 8px'}}>
+                        <AlertaReparto r={al} detalle onAjustar={n=>setCantMod(p=>({...p,[it.id]:n}))}/>
+                      </td></tr>
+                    )}
+                    </React.Fragment>
                   )
                 })}
               </tbody>
@@ -16250,8 +16272,9 @@ function PanelConfirmaSuc({sol,cu,sucs,esSucDest,puedeCd,puedeAvanzarMinuto,minD
                 ⚠️ Completa el motivo antes de confirmar ({validarObs(motivo).msg})
               </div>
             )}
+            {accion==='modificar'&&subidos.length>0&&<EstadoAlertas alertas={alertas} s={{width:'100%'}}/>}
             <Bt v={accion==='rechazar'?'dan':accion==='forzar'?'amb':'suc'} sm onClick={ejecutar}
-              dis={guardando||(accion==='rechazar'&&!validarObs(motivo).ok)||(accion==='modificar'&&!validarObs(motivo).ok)}>
+              dis={guardando||(accion==='rechazar'&&!validarObs(motivo).ok)||(accion==='modificar'&&(!validarObs(motivo).ok||alertas.cargando||alertas.resumen.bloqueos>0))}>
               {guardando?'Guardando...':`Confirmar ${accion==='aprobar'?'aprobacion':accion==='modificar'?'modificacion':accion==='forzar'?'forzado':'rechazo'}`}
             </Bt>
             <Bt v="gry" sm onClick={()=>{setAccion(null);setMotivo('');setCantMod({})}} dis={guardando}>← Volver</Bt>
@@ -16267,14 +16290,21 @@ function PanelConfirmaSuc({sol,cu,sucs,esSucDest,puedeCd,puedeAvanzarMinuto,minD
 // Permite a admin y jefe_bodega editar cantidades de items en etapa analisis
 // antes de que el CD valide el despacho.
 // Regla: cada cambio se registra con es_correccion_admin=true y obs_item
-function EditarItemsAnalisis({sol, items, cu, onRefresh}) {
+function EditarItemsAnalisis({sol, items, cu, sucs, onRefresh}) {
   const [editando,   setEditando]   = useState(false)
   const [cantidades, setCantidades] = useState({}) // {itemId: cantidad}
   const [guardando,  setGuardando]  = useState(false)
   const [msg,        setMsg]        = useState('')
+  const [motivo,     setMotivo]     = useState('')
   const {toast,ToastUI} = useToast()
 
   const itemsActivos = items.filter(i=>!i.eliminado)
+  // Alertas de reparto de lo que se sube; con alerta roja hay que escribir el motivo
+  const subidos = useMemo(()=>editando&&saleDelCD(sol)
+    ? items.filter(i=>!i.eliminado&&(cantidades[i.id]??0)>(i.cantidad_a_despachar||0)).map(i=>({sku:i.sku,producto:i.producto,cantidad:cantidades[i.id]}))
+    : [],[editando,sol,items,cantidades])
+  const alertas = useAlertasReparto({destino:sol.sucursal_codigo,lineas:subidos,sucs,excluirSol:sol.id,activo:subidos.length>0})
+  const pideMotivo = subidos.length>0&&alertas.resumen.pideMotivo
 
   const iniciarEdicion = () => {
     // Pre-cargar cantidades actuales
@@ -16301,6 +16331,8 @@ function EditarItemsAnalisis({sol, items, cu, onRefresh}) {
       setEditando(false)
       return
     }
+    if(alertas.resumen.bloqueos>0) { setMsg('⚠️ Hay cantidades sobre lo que el CD tiene disponible'); return }
+    if(pideMotivo) { const v=validarObs(motivo); if(!v.ok) { setMsg(`⚠️ Motivo: ${v.msg}`); return } }
     setGuardando(true); setMsg('Guardando correcciones...')
     try {
       for(const it of cambios) {
@@ -16315,17 +16347,20 @@ function EditarItemsAnalisis({sol, items, cu, onRefresh}) {
 
         // Si la cantidad subió, descontar más stock del CD
         // Si bajó, liberar la diferencia (RPC atómica)
+        // 28-12: llamaba a rpc_descontar_stock / rpc_liberar_stock, que no existen: la reserva no se movía
         if(diff !== 0 && !sol.es_flujo_inverso && sol.tipo_sol !== 'traspaso_interno') {
-          await supabase.rpc(diff > 0 ? 'rpc_descontar_stock' : 'rpc_liberar_stock', {
+          const {error:eR} = await supabase.rpc(diff > 0 ? 'log_rpc_descontar_stock' : 'log_rpc_liberar_stock', {
             p_sku:   it.sku,
             p_delta: Math.abs(diff),
-          }).maybeSingle()
+          })
+          if(eR) throw eR
         }
       }
       // Marcar solicitud como corregida por admin
       await supabase.from('log_solicitudes_reposicion').update({
         es_correccion_admin: true,
         total_skus: itemsActivos.filter(i=>cantidades[i.id]>0).length,
+        ...agregarRegistro(sol,registroAlertas({momento:'cd_modifica',por:cu?.nombre,motivo,fechaStock:alertas.fechaStock,lineas:alertas.lineas})),
       }).eq('id', sol.id)
 
       setMsg(`✅ ${cambios.length} item(s) corregido(s)`)
@@ -16354,10 +16389,10 @@ function EditarItemsAnalisis({sol, items, cu, onRefresh}) {
         {!editando
           ? <Bt v="pur" sm onClick={iniciarEdicion}>✏️ Editar items</Bt>
           : <div style={{display:'flex',gap:6}}>
-              <Bt v="suc" sm onClick={guardar} dis={guardando}>
+              <Bt v="suc" sm onClick={guardar} dis={guardando||(subidos.length>0&&alertas.cargando)}>
                 {guardando?'Guardando...':'💾 Guardar'}
               </Bt>
-              <Bt v="gry" sm onClick={()=>{setEditando(false);setMsg('')}}>
+              <Bt v="gry" sm onClick={()=>{setEditando(false);setMotivo('');setMsg('')}}>
                 Cancelar
               </Bt>
             </div>
@@ -16374,8 +16409,10 @@ function EditarItemsAnalisis({sol, items, cu, onRefresh}) {
               const cl = CL[it.cat_abcd||'D']||CL.D
               const cantAct = cantidades[it.id]??it.cantidad_a_despachar??0
               const cambio  = cantAct !== (it.cantidad_a_despachar||0)
+              const al = cantAct>(it.cantidad_a_despachar||0)?alertas.de(it.sku):null
               return(
-                <div key={it.id} style={{
+                <React.Fragment key={it.id}>
+                <div style={{
                   display:'flex',alignItems:'center',gap:10,
                   padding:'8px 10px',borderRadius:8,
                   background:cambio?'#6941C610':'#FAFBFC',
@@ -16412,9 +16449,16 @@ function EditarItemsAnalisis({sol, items, cu, onRefresh}) {
                     </span>
                   </div>
                 </div>
+                <AlertaReparto r={al} detalle onAjustar={n=>setCant(it.id,n)}/>
+                </React.Fragment>
               )
             })}
           </div>
+          {subidos.length>0&&<EstadoAlertas alertas={alertas} s={{marginTop:8}}/>}
+          {pideMotivo&&(
+            <input style={{...css.input,fontSize:12,padding:'8px 12px',marginTop:6}} placeholder="¿Por qué se envía igual? *"
+              value={motivo} onChange={e=>setMotivo(e.target.value)}/>
+          )}
           {msg&&(
             <div style={{marginTop:8,fontSize:12,fontWeight:600,
               color:msg.includes('✅')?'#1E7A44':msg.includes('❌')?'#B42318':'#6E6E73'}}>
@@ -16806,6 +16850,15 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
       .then(({data})=>{ if(data) setDespachos(data) })
   },[sol.id])
 
+  // Alertas de reparto (28-12): exceso y a quién deja corta, con las cantidades que se están editando.
+  // Lo ya despachado de una solicitud parcial cuenta como tránsito de la sucursal, no como pedido.
+  const conAlertas=saleDelCD(sol)&&['solicitado','suc_confirma','analisis','cd_valida'].includes(sol.etapa)
+  const cantPropuesta=it=>(editMode?cantEdItem[it.id]:sol.etapa==='cd_valida'?cantDespItems[it.id]:undefined)??(it.cantidad_a_despachar||0)
+  const lineasAlertas=useMemo(()=>conAlertas
+    ?items.map(it=>({sku:it.sku,producto:it.producto,cantidad:Math.max(0,cantPropuesta(it)-(it.cantidad_despachada_total||0))}))
+    :[],[conAlertas,items,editMode,cantEdItem,cantDespItems,sol.etapa]) // eslint-disable-line react-hooks/exhaustive-deps
+  const alertas=useAlertasReparto({destino:sol.sucursal_codigo,lineas:lineasAlertas,sucs,excluirSol:sol.id,activo:conAlertas})
+
   // Buscador de productos para el modo corrección
   // Buscador corrección — dos queries paralelas por SKU y por nombre
   useEffect(()=>{
@@ -16962,14 +17015,10 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
     setGuardando(true)
     try{
       await supabase.from('log_sol_rep_items').update({eliminado:true,motivo_eliminacion:mot,eliminado_por:cu.nombre,fecha_eliminacion:hoy(),tipo_cambio:'eliminado',updated_at:new Date().toISOString()}).eq('id',it.id)
-      // Anti-fantasma: devolver stock al CD Maipú
-      const cantDevolver=it.cantidad_a_despachar||0
-      if(cantDevolver>0){
-        const{data:pCD}=await supabase.from('log_productos').select('stock_actual').eq('sku',it.sku).eq('sucursal_codigo','cd_mp').single()
-        if(pCD){
-          await supabase.from('log_productos').update({stock_actual:(pCD.stock_actual||0)+cantDevolver}).eq('sku',it.sku).eq('sucursal_codigo','cd_mp')
-        }
-      }
+      // Anti-fantasma: soltar la reserva. Hasta el 28-12 sumaba las unidades al stock físico del CD
+      // y la copia disponible quedaba descontada hasta la carga siguiente del Excel.
+      // La fase 2 de una lateral no reserva en el CD: no hay nada que soltar.
+      if(sol.tipo_sol!=='lateral') await liberarReservaStock([it])
       setMsg('✅ Ítem eliminado de la solicitud');await reload()
     }catch(e){setMsg(`❌ ${e.message}`)}finally{setGuardando(false)}
   }
@@ -16986,6 +17035,9 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
     const editados=items.filter(it=>cantEdItem[it.id]!==undefined||motivoEdItem[it.id])
     if(!editados.length){setEditMode(false);return}
     for(const it of editados){const v=validarObs(motivoEdItem[it.id]);if(!v.ok){setMsg(`⚠️ Ítem ${it.producto}: ${v.msg}`);return}}
+    const subidos=conAlertas?editados.filter(it=>(cantEdItem[it.id]??0)>(it.cantidad_a_despachar||0)):[]
+    const sinStock=subidos.find(it=>alertas.de(it.sku)?.nivel==='bloqueo')
+    if(sinStock){setMsg(`⚠️ ${sinStock.producto}: el CD tiene ${fN(alertas.de(sinStock.sku).cdAntes)} disponibles`);return}
     setGuardando(true)
     try{
       // 1. Actualizar ítems editados: update por id — nunca inserta
@@ -17020,6 +17072,11 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
           return Promise.resolve()
         }))
       }
+      // 3. Si se subió con alerta roja, queda registrado con el motivo de cada ítem
+      const reg=registroAlertas({momento:'cd_modifica',por:cu?.nombre,fechaStock:alertas.fechaStock,
+        motivo:[...new Set(subidos.map(it=>(motivoEdItem[it.id]||'').trim()))].join('; '),
+        lineas:alertas.lineas.filter(l=>subidos.some(it=>it.sku===l.sku))})
+      if(reg){const{error:eA}=await supabase.from('log_solicitudes_reposicion').update(agregarRegistro(sol,reg)).eq('id',sol.id);if(eA) throw eA}
       setMsg('✅ Cambios guardados');setEditMode(false);setCantEdItem({});setMotivoEdItem({});await reload()
     }catch(e){setMsg(`❌ ${e.message}`)}finally{setGuardando(false)}
   }
@@ -18613,6 +18670,8 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
         })()}
       </Cd>
 
+      <AlertasSolicitud sol={sol} alertas={conAlertas?alertas:null}/>
+
       {/* ── PANEL SUC_CONFIRMA — acciones de sucursal y CD ─────────────────── */}
       {sol.etapa==='suc_confirma'&&(()=>{
         const esSucDest = mismaSuc(cu?.sucursal_codigo,sol.sucursal_codigo) && isSucursalOnly(cu)
@@ -18763,8 +18822,10 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
                 const diff=it.cant_recibida!==null&&it.cant_recibida!==it.cantidad_a_despachar
                 const editado=it.editado_post_analisis||it.editado_en_despacho
                 const elim=!!it.eliminado
+                const al=conAlertas&&!elim&&cantPropuesta(it)>(it.cantidad_a_despachar||0)?alertas.de(it.sku):null
                 return(
-                  <tr key={it.id} style={{background:elim?'#FFEBEB':editado?'#FFF9E6':diff?'#FFF0CD':i%2===0?'#fff':'#FAFAFA',opacity:elim?0.7:1}}>
+                  <React.Fragment key={it.id}>
+                  <tr style={{background:elim?'#FFEBEB':editado?'#FFF9E6':diff?'#FFF0CD':i%2===0?'#fff':'#FAFAFA',opacity:elim?0.7:1}}>
                     <td style={tdS}><Bd c={elim?'#767A83':cl.c} bg={elim?'#767A8315':cl.bg}>{it.cat_abcd}</Bd></td>
                     <td style={tdS}>
                       {/* P13: nombre completo, P6: tachado si eliminado */}
@@ -18853,6 +18914,12 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
                       )}
                     </td>}
                   </tr>
+                  {al&&al.nivel!=='ok'&&(
+                    <tr><td colSpan={8+((editMode||sol.etapa==='analisis')&&puedeCd?1:0)} style={{padding:'0 10px 10px'}}>
+                      <AlertaReparto r={al} detalle onAjustar={n=>editMode?setCantEdItem(p=>({...p,[it.id]:n})):setCantDespItems(p=>({...p,[it.id]:n}))}/>
+                    </td></tr>
+                  )}
+                  </React.Fragment>
                 )
               })}
             </tbody>
@@ -19091,7 +19158,7 @@ function RepoDetalle({sol:solProp,cu,sucs,onBack,onRefresh}) {
           {sol.etapa==='analisis'&&(cu?.rol==='admin'||cu?.rol==='jefe_bodega')&&!subetapaPicking&&(
             <>
               <EditarItemsAnalisis
-                sol={sol} items={items} cu={cu}
+                sol={sol} items={items} cu={cu} sucs={sucs}
                 onRefresh={async()=>{ await reload() }}/>
               {/* Eliminar solicitud — solo admin, solo en analisis */}
               {cu?.rol==='admin'&&(
@@ -22739,7 +22806,7 @@ function VentaDirectaModal({show,onClose,cu,onCreado}){
     if(!busqD.trim()) return prodsCDDB.slice(0,80) // mostrar primeros 80 sin búsqueda
     const q=busqD.toLowerCase()
     return prodsCDDB.filter(p=>(p.producto||'').toLowerCase().includes(q)||(p.sku||'').toLowerCase().includes(q)).slice(0,80)
-  },[prodsCDDB,busq])
+  },[prodsCDDB,busqD])
 
   const enCarrito=new Set(items.map(i=>i.sku))
 
@@ -23307,6 +23374,7 @@ function ReposicionView({cu,sucs,prods,config,onRefresh,loadProds,folioAlerta,on
                     {!esAnulada&&s.tiene_error_picking&&<Bd c='#B42318' bg='#B4231815'>⚠ Error picking</Bd>}
                     {!esAnulada&&s.es_correctiva&&<Bd c='#7F56D9' bg='#7F56D915'>🔁 Correctiva</Bd>}
                     {!esAnulada&&s.tipo_sol==='extraordinaria'&&<Bd c='#B25E09'>Urgente</Bd>}
+                    {!esAnulada&&registrosAlertas(s).length>0&&<Bd c='#B42318' bg='#B4231815'>⚠ Enviada con alerta</Bd>}
                     {!esAnulada&&s.tipo_sol==='traspaso_interno'&&<Bd c='#6941C6'>Traspaso interno</Bd>}
                     {!esAnulada&&s.forzado_por&&<Bd c='#B42318' bg='#B4231815'>⚡ Forzado</Bd>}
                     {!esAnulada&&s.folio_origen_error&&<div style={{fontSize:10,color:'#767A83'}}>→ {s.folio_origen_error}</div>}
