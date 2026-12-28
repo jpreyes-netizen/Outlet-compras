@@ -301,7 +301,8 @@ export async function cargarPeriodo(p, fams, codigos, conRepoTotal) {
     rec: async () => {
       const rows = await traerTodo(() => enSuc(supabase.from('log_recepciones')
         .select('id,sucursal_codigo,fecha_recepcion,cantidad_total,dias_demora,bultos_danados,estado,proveedor,tipo_documento,numero_documento')
-        .gte('fecha_recepcion', p.desde).lte('fecha_recepcion', p.hasta), codigos).order('fecha_recepcion').order('id'))
+        .gte('fecha_recepcion', p.desde).lte('fecha_recepcion', p.hasta)
+        .or('estado.is.null,estado.neq.anulada'), codigos).order('fecha_recepcion').order('id'))
       const adj = await traerPorIds(t => supabase.from('log_recepcion_adjuntos').select('recepcion_id,slot').in('recepcion_id', t), rows.map(r => r.id))
       const slots = {}
       adj.forEach(a => { (slots[a.recepcion_id] = slots[a.recepcion_id] || []).push(a.slot) })
