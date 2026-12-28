@@ -19,7 +19,7 @@ end $do$;
 
 drop function if exists public.fn_cmp_fact_listado(jsonb), public.fn_cmp_fact_pendientes();
 
-drop view if exists public.v_cmp_fact_aviso, public.v_cmp_fact_proveedor, public.v_cmp_fact_factura, public.v_cmp_fact_oc, public.v_cmp_fact_oc_item, public.v_cmp_fact_recibido, public.v_cmp_fact_saldo, public.v_cmp_fact_doc, public.v_cmp_fact_codigo, public.v_cmp_fact_oc_de, public.v_cmp_fact_oc_producto;
+drop view if exists public.v_cmp_fact_aviso, public.v_cmp_fact_proveedor, public.v_cmp_fact_factura, public.v_cmp_fact_oc, public.v_cmp_fact_oc_item, public.v_cmp_fact_reparto, public.v_cmp_fact_recibido, public.v_cmp_fact_saldo, public.v_cmp_fact_doc, public.v_cmp_fact_codigo, public.v_cmp_fact_oc_de, public.v_cmp_fact_oc_producto;
 
 drop function if exists public.fn_cmp_fact_cerrar(bigint, integer, integer, text), public.fn_cmp_fact_pagos(), public.fn_cmp_fact_corregidas(timestamptz), public.fn_cmp_danadas(text), public.fn_cmp_bsale_guardar(uuid, jsonb), public.fn_cmp_fact_por_verificar(integer), public.fn_cmp_dte_error(uuid, text, boolean), public.fn_cmp_fact_auto(boolean), public.fn_cmp_fact_estado(),
   public.fn_cmp_fact_por_leer(integer), public.fn_cmp_fact_gestionar(text, numeric, text, text, date), public.fn_cmp_fact_descartar(uuid, text, text), public.fn_cmp_fact_desasociar(uuid, text), public.fn_cmp_fact_aceptar(bigint[]), public.fn_cmp_fact_asociar(uuid, text),

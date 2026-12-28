@@ -60,7 +60,7 @@ export function razonPago(f,banco){
   return{pagar:`${fmt(f.pagable)}. Lo que cobra está recibido${f.falta_aceptada||f.precio_aceptado||f.exceso_aceptado?", contando lo que se aceptó":" y al precio de la OC"}${f.anticipo>0?`, y ya se descontó el anticipo de ${fmt(f.anticipo)}`:""}.${sinPago}`,
     parcial:`Hasta ${fmt(f.pagable)} de los ${fmt(f.saldo)} que se deben: ${menos}.${sinPago}`,
     esperar:`Lo que cobra no está recibido en la OC.${sinPago}`,registrar:`Llegó, pero la recepción no está en la OC. Al registrarla queda respaldada.${sinPago}`,
-    sin_aprobar:f.cambio?`La ${f.oc_id} tiene un cambio sin aprobar${f.cambio_falta?`: falta ${f.cambio_falta}`:""}.`:`La ${f.oc_id} está ${f.oc_estado}.`,
+    sin_aprobar:f.oc_pend&&f.oc_pend!==f.oc_id?`Cobra también productos de la ${f.oc_pend}, que ${f.pend_falta?`tiene un cambio sin aprobar: falta ${f.pend_falta}`:"no está aprobada"}.`:f.cambio?`La ${f.oc_id} tiene un cambio sin aprobar${f.cambio_falta?`: falta ${f.cambio_falta}`:""}.`:`La ${f.oc_id} está ${f.oc_estado}.`,
     oc_anulada:`La ${f.oc_id} quedó ${f.oc_estado||"eliminada"}: hay que pasarla a la OC que corresponde o reclamarla.`,otra_oc:`Está en la ${f.oc_id} y sus papeles dicen ${f.otra_oc}: hay que cambiarla de OC o confirmar que está bien.`,
     por_conciliar:`El pago del ${fF(f.pago_fecha)} por ${fmt(f.pago_monto)} ${f.pago_parte?"la incluye":varias?`es de las facturas ${lista(f.pago_folios)}`:f.pago_transf>1?`, en ${f.pago_transf} transferencias, es de esta factura`:"es de esta factura"}${f.pago_otras?.length?` y Finanzas lo tiene en la ${f.pago_otras.join(", la ")}`:" y falta conciliarlo en Finanzas"}. No hay que pagarla de nuevo.`.replace(/ ,/g,","),
     anticipo:`El pago del ${fF(f.pago_fecha)} por ${fmt(f.pago_monto)} salió antes que la factura y en Finanzas no tiene ninguna asociada. No hay que pagarla de nuevo.`,
@@ -147,13 +147,20 @@ export function EnviosOC({ocId,verFactura,sello}){
   const[d,setD]=useState(null);const[err,setErr]=useState("");const[soloDif,setSoloDif]=useState(true)
   useEffect(()=>{let vivo=true;setErr("");setD(null)
     Promise.all([supabase.from('v_cmp_fact_oc').select('*').eq('oc_id',ocId).limit(1),supabase.from('v_cmp_fact_factura').select('*').or(`oc_id.eq.${ocId},sug_oc.eq.${ocId}`).order('fecha').order('folio'),
-      supabase.from('v_cmp_fact_recibido').select('rec_id,fecha,numero_doc,uds').eq('oc_id',ocId).eq('origen','compras').order('fecha'),supabase.from('v_cmp_fact_oc_item').select('*').eq('oc_id',ocId),
-      supabase.from('v_cmp_fact_doc').select('libro_id,folio,tipo,fecha,neto,corrige').eq('oc_id',ocId).in('tipo',['56','61']).order('fecha')])
-      .then(r=>{const mal=r.find(x=>x.error);if(mal)throw mal.error;if(vivo)setD({oc:r[0].data?.[0]||null,facturas:(r[1].data||[]).filter(f=>f.oc_id===ocId),porConfirmar:(r[1].data||[]).filter(f=>f.oc_id!==ocId),recs:r[2].data||[],items:r[3].data||[],notas:r[4].data||[]})}).catch(e=>{if(vivo)setErr(e.message||String(e))})
+      supabase.from('v_cmp_fact_recibido').select('rec_id,fecha,numero_doc,uds,valor').eq('oc_id',ocId).eq('origen','compras').order('fecha'),supabase.from('v_cmp_fact_oc_item').select('*').eq('oc_id',ocId),
+      supabase.from('v_cmp_fact_doc').select('libro_id,folio,tipo,fecha,neto,corrige').eq('oc_id',ocId).in('tipo',['56','61']).order('fecha'),supabase.from('v_cmp_fact_reparto').select('*').eq('otra_oc',ocId)])
+      .then(async r=>{const mal=r.find(x=>x.error);if(mal)throw mal.error
+        // Facturas de otra OC que cobran también productos de esta: aquí se muestra solo su parte
+        const parte=Object.fromEntries((r[5].data||[]).map(x=>[x.libro_id,x])),ids=Object.keys(parte);let ajenas=[]
+        if(ids.length){const y=await supabase.from('v_cmp_fact_factura').select('*').in('libro_id',ids);if(y.error)throw y.error;ajenas=(y.data||[]).map(f=>({...f,deOC:f.oc_id,uds:f.uds==null?null:parte[f.libro_id].uds,neto:parte[f.libro_id].neto,falta:0,danadas:0}))}
+        if(vivo)setD({oc:r[0].data?.[0]||null,facturas:[...(r[1].data||[]).filter(f=>f.oc_id===ocId),...ajenas],porConfirmar:(r[1].data||[]).filter(f=>f.oc_id!==ocId),recs:r[2].data||[],items:r[3].data||[],notas:r[4].data||[]})}).catch(e=>{if(vivo)setErr(e.message||String(e))})
     return()=>{vivo=false}},[ocId,sello])
-  // Un envío es una guía con su factura. Si la factura no cita guía, queda en su propia línea.
+  // Un envío es una guía con su factura. Si la factura no cita guía, va con el envío que vale lo mismo, con todo lo que llegó un mismo día o con toda la OC; si nada calza, queda en su propia línea.
   const filas=useMemo(()=>{if(!d)return[];const porId=Object.fromEntries(d.recs.map(r=>[r.rec_id,r])),f=[],usadas=new Set()
-    for(const x of d.facturas){const recs=(x.rec_ids||[]).map(i=>porId[i]).filter(Boolean),ya=f.find(y=>y.recs.some(r=>recs.includes(r)));recs.forEach(r=>usadas.add(r.rec_id))
+    const citados=new Set(d.facturas.flatMap(x=>x.rec_ids||[])),libres=()=>d.recs.filter(r=>r.valor>0&&!citados.has(r.rec_id)&&!usadas.has(r.rec_id)),suma=l=>l.reduce((a,r)=>a+Number(r.valor),0)
+    const porMonto=x=>{const m=x.deOC?Number(x.neto):Number(x.neto)-(x.tambien||[]).reduce((a,t)=>a+Number(t.neto||0),0),igual=v=>m>0&&Math.abs(v-m)<=.0005*m+1,l=libres(),uno=l.filter(r=>igual(Number(r.valor)));if(uno.length)return uno.slice(0,1)
+      for(const dia of new Set(l.map(r=>r.fecha))){const g=l.filter(r=>r.fecha===dia);if(g.length>1&&igual(suma(g)))return g}return l.length>1&&igual(suma(l))?l:[]}
+    for(const x of d.facturas){let recs=(x.rec_ids||[]).map(i=>porId[i]).filter(Boolean);if(!recs.length&&!x.guias?.length&&x.recepcion!=="ajuste")recs=porMonto(x);const ya=f.find(y=>y.recs.some(r=>recs.includes(r)));recs.forEach(r=>usadas.add(r.rec_id))
       if(ya){ya.facts.push(x);recs.forEach(r=>{if(!ya.recs.includes(r))ya.recs.push(r)})}else f.push({recs,facts:[x]})}
     for(const r of d.recs)if(!usadas.has(r.rec_id))f.push({recs:[r],facts:[]})
     return f.sort((a,b)=>String(a.recs[0]?.fecha||a.facts[0]?.fecha).localeCompare(String(b.recs[0]?.fecha||b.facts[0]?.fecha)))},[d])
@@ -169,9 +176,11 @@ export function EnviosOC({ocId,verFactura,sello}){
     o.exceso_neto>0&&[AMBAR,`Llegó y se facturó más de lo aprobado: ${o.por_plata?"":`${plural(o.exceso,"unidad","unidades")}, `}${fmt(o.exceso_neto)} neto.`],
     o.sobreprecio>20000&&[AMBAR,`Cobrado sobre el precio de la OC: ${fmt(o.sobreprecio)} neto.`],
     o.cruzadas>0&&[SLATE,`${plural(o.cruzadas,"unidad calza","unidades calzan")} en el total, pero no en el mismo producto.`],
-    o.por_plata&&[SLATE,"Hay facturas sin detalle por producto, así que se compara por monto."]].filter(Boolean)
-  const sinGuia=d.facturas.some(f=>f.recepcion!=="ajuste"&&!f.guias?.length&&!f.rec_ids?.length) // una factura por varias guías, sin decir cuáles
-  const estado=x=>{const f=x.facts[0],rec=x.recs.reduce((a,r)=>a+Number(r.uds||0),0),fac=x.facts.reduce((a,y)=>a+Number(y.uds||0),0),falta=x.facts.reduce((a,y)=>a+Number(y.falta||0),0)
+    o.por_plata&&[SLATE,"Hay facturas sin detalle por producto, así que se compara por monto."],
+    ...d.facturas.flatMap(f=>f.deOC?[[SLATE,`La factura ${f.folio}, de la ${f.deOC}, cobra también ${fmt(f.neto)} neto de esta OC: llegó todo en el mismo envío.`]]:(f.tambien||[]).map(t=>[SLATE,`La factura ${f.folio} cobra también ${fmt(t.neto)} neto de la ${t.oc}, que llegaron en el mismo envío.`]))].filter(Boolean)
+  const suyas=y=>y.uds==null?0:Number(y.uds)-(y.deOC?0:(y.tambien||[]).reduce((a,t)=>a+Number(t.uds||0),0)) // unidades de la factura que son de esta OC
+  const sinGuia=filas.some(x=>!x.recs.length&&x.facts.some(f=>f.recepcion!=="ajuste"&&!f.guias?.length)) // una factura por varias guías, sin decir cuáles
+  const estado=x=>{const f=x.facts[0],rec=x.recs.reduce((a,r)=>a+Number(r.uds||0),0),fac=x.facts.reduce((a,y)=>a+suyas(y),0),falta=x.facts.reduce((a,y)=>a+Number(y.falta||0),0)
     if(!f)return sinGuia?[SLATE,"En una factura sin guía"]:o.rec_sin_fact>0||!o.n_facturas?[AMBAR,"Sin factura"]:[SLATE,"Dentro de lo facturado"]
     if(f.recepcion==="ajuste")return[SLATE,"Ajuste de precio"]
     if(f.recepcion==="por_registrar")return[AMBAR,f.log_uds>0?f.log_oc===f.oc_id?"Logística la recibió, no pasó a Compras":f.log_oc?`Está en Logística en la ${f.log_oc}`:"Está en Logística sin OC":"Está en BSALE, falta en Logística"]
@@ -198,7 +207,7 @@ export function EnviosOC({ocId,verFactura,sello}){
         <td style={td}>{f.length?f.map(y=><div key={y.libro_id}>{verFactura?<button style={enlace} onClick={()=>verFactura(y)}>{y.folio}</button>:y.url_pdf?<a href={y.url_pdf} target="_blank" rel="noreferrer" style={{color:AZUL,fontWeight:700}}>{y.folio}</a>:<b>{y.folio}</b>}</div>):<span style={{color:GRIS}}>—</span>}</td>
         <td style={{...td,whiteSpace:"nowrap"}}>{f.map(y=><div key={y.libro_id}>{fF(y.fecha)}</div>)}</td>
         <td style={{...td,...der}}>{f.map(y=><div key={y.libro_id}>{y.uds==null?"s/d":fN(y.uds)}</div>)}</td>
-        <td style={{...td,...der}}>{f.map(y=><div key={y.libro_id}>{fmt(y.neto)}</div>)}</td>
+        <td style={{...td,...der}}>{f.map(y=><div key={y.libro_id}>{fmt(y.neto)}{y.deOC&&<div style={{fontSize:11.5,color:SLATE}}>de la {y.deOC}</div>}</div>)}</td>
         <td style={{...td,whiteSpace:"nowrap"}}>{f.map(y=><div key={y.libro_id}>{fF(y.vence)}</div>)}</td>
         <td style={td}>{f.map(y=><div key={y.libro_id} style={{color:PAGO[y.pago]?.c}}>{PAGO[y.pago]?.l||y.pago}</div>)}</td>
         <td style={td}><Tag c={c}>{t}</Tag></td></tr>})}
@@ -245,13 +254,13 @@ function ElegirOC({f,ocs,onClose,onListo,noEsEsa}){
 function FichaFactura({f,banco,puede,onClose,abrirOC,elegir,quitar,verEnvios,reabrir}){
   const[d,setD]=useState(null)
   useEffect(()=>{let vivo=true
-    Promise.all([supabase.from('cmp_dte_linea').select('*').eq('libro_id',f.libro_id).order('n'),f.oc_id?supabase.from('v_cmp_fact_oc_item').select('oc_item_id,producto,costo,factor').eq('oc_id',f.oc_id):{data:[]},
+    Promise.all([supabase.from('cmp_dte_linea').select('*').eq('libro_id',f.libro_id).order('n'),f.oc_id?supabase.from('v_cmp_fact_oc_item').select('oc_item_id,producto,costo,factor').in('oc_id',[f.oc_id,...(f.tambien||[]).map(t=>t.oc)]):{data:[]},
       supabase.from('cmp_fact_sugerencia').select('*').eq('libro_id',f.libro_id).order('id',{ascending:false}).limit(12),f.oc_id&&f.rec_ids?.length&&!f.compartida?supabase.from('recepciones_items').select('oc_item_id,producto,cantidad').in('recepcion_id',f.rec_ids):{data:null}])
       .then(([l,i,h,r])=>{if(!vivo)return;const llego=r.data?{}:null;for(const x of r.data||[]){const y=llego[x.oc_item_id]=llego[x.oc_item_id]||{p:x.producto,u:0};y.u+=Number(x.cantidad)||0}
         setD({lineas:l.data||[],items:Object.fromEntries((i.data||[]).map(x=>[x.oc_item_id,x])),hist:h.data||[],llego})})
     return()=>{vivo=false}},[f.libro_id,f.oc_id,f.rec_ids,f.compartida])
   const r=recDe(f),uso=d?.hist.find(h=>["automatica","aceptada"].includes(h.estado)&&h.oc_id===f.oc_id)
-  const docs=f.guias?.length?`guía ${f.guias.join(", ")}`:"no cita guía",rotas=f.danadas>0&&f.danadas>=f.falta
+  const cita=[f.oc_texto&&`OC «${f.oc_texto}»`,f.guias?.length&&`guía ${f.guias.join(", ")}`,f.notas_ped?.length&&`nota de pedido ${f.notas_ped.join(", ")}`].filter(Boolean),rotas=f.danadas>0&&f.danadas>=f.falta
   const llego=[]
   if(f.recepcion==="ajuste")llego.push("Es un ajuste de precio: no trae unidades que recibir.")
   else if(f.recepcion==="oc_anulada")llego.push(`La ${f.oc_id} quedó ${f.oc_estado||"eliminada"}, así que no hay contra qué compararla.`)
@@ -275,11 +284,12 @@ function FichaFactura({f,banco,puede,onClose,abrirOC,elegir,quitar,verEnvios,rea
   const caja={border:`1px solid ${BORDE}`,borderRadius:8,padding:"12px 14px",marginBottom:12},tit={fontSize:13.5,fontWeight:800,color:NAVY,marginBottom:4}
   return <Panel titulo={`Factura ${f.folio} · ${f.proveedor}`} sub={`Emitida el ${fF(f.fecha)}${f.vence?` · vence el ${fF(f.vence)}`:""} · ${fmt(f.total)} con IVA · ${PAGO[f.pago]?.l||f.pago}`} onClose={onClose}>
     <div style={caja}><div style={{display:"flex",justifyContent:"space-between",gap:10,flexWrap:"wrap"}}><div style={{minWidth:260,flex:1}}><div style={tit}>Orden de compra</div>
-      {f.oc_id?<><button style={{...enlace,fontSize:15}} onClick={()=>(abrirOC||verEnvios)(f.oc_id)}>{f.oc_id}</button><span style={{fontSize:12.5,color:SLATE}}> · {f.oc_estado} · {uso?uso.estado==="automatica"?`la asoció el agente el ${fF(uso.resuelta_at)}`:`la asoció ${uso.resuelta_por||"una persona"} el ${fF(uso.resuelta_at)}`:QUIEN[f.oc_match]||"asociada"}</span>{uso&&<Evidencia e={uso.evidencia}/>}</>
+      {f.oc_id?<><button style={{...enlace,fontSize:15}} onClick={()=>(abrirOC||verEnvios)(f.oc_id)}>{f.oc_id}</button><span style={{fontSize:12.5,color:SLATE}}> · {f.oc_estado} · {uso?uso.estado==="automatica"?`la asoció el agente el ${fF(uso.resuelta_at)}`:`la asoció ${uso.resuelta_por||"una persona"} el ${fF(uso.resuelta_at)}`:QUIEN[f.oc_match]||"asociada"}</span>{uso&&<Evidencia e={uso.evidencia}/>}
+        {(f.tambien||[]).map(t=><div key={t.oc} style={{fontSize:13,marginTop:6,lineHeight:1.5}}>También cobra {plural(t.uds,"unidad","unidades")} de la <button style={enlace} onClick={()=>(abrirOC||verEnvios)(t.oc)}>{t.oc}</button> ({fmt(t.neto)} neto), que llegaron en el mismo envío. Cada OC cuenta lo suyo.</div>)}</>
         :f.sug_id?<><span style={{fontSize:13}}>Parece de la <button style={enlace} onClick={()=>(abrirOC||verEnvios)(f.sug_oc)}>{f.sug_oc}</button> <Tag c={NIVEL[f.sug_nivel].c}>{NIVEL[f.sug_nivel].l}</Tag></span><Evidencia e={f.sug_evidencia}/></>:<span style={{fontSize:13,color:SLATE}}>No tiene OC asociada.</span>}</div>
       <div style={{display:"flex",gap:8,alignItems:"flex-start",flexWrap:"wrap"}}>{f.oc_id&&<button style={btn(false)} onClick={()=>verEnvios(f.oc_id)}>Ver todos los envíos</button>}{puede&&<button style={btn(!f.oc_id)} onClick={()=>elegir(f)}>{f.oc_id?"Cambiar la OC":"Elegir la OC"}</button>}{puede&&f.oc_id&&<button style={btn(false,{color:ROJO})} onClick={()=>quitar(f)}>Quitar</button>}{f.url_pdf&&<a href={f.url_pdf} target="_blank" rel="noreferrer" style={{...btn(false),textDecoration:"none",display:"inline-flex",alignItems:"center"}}>Ver la factura</a>}</div></div></div>
     <div style={caja}><div style={{...tit,display:"flex",gap:8,alignItems:"center"}}>¿Está recibida? <Tag c={r.c}>{r.l}</Tag></div>{llego.map((t,i)=><div key={i} style={{fontSize:13,lineHeight:1.55}}>{t}</div>)}
-      <div style={{fontSize:12,color:SLATE,marginTop:4}}>La factura cita {[f.oc_texto&&`OC «${f.oc_texto}»`,docs,f.notas_ped?.length&&`nota de pedido ${f.notas_ped.join(", ")}`].filter(Boolean).join(", ")}.</div></div>
+      <div style={{fontSize:12,color:SLATE,marginTop:4}}>{f.lectura!=="leida"?"No se sabe qué OC o guía cita: falta su documento electrónico.":cita.length?`La factura cita ${cita.join(", ")}.`:"La factura no cita OC, guía ni nota de pedido."}</div></div>
     {f.veredicto!=="pagada"&&<div style={caja}><div style={{...tit,display:"flex",gap:8,alignItems:"center"}}>¿Se puede pagar? <Tag c={ver.c}>{ver.l}</Tag></div><div style={{fontSize:13,lineHeight:1.55}}>{pagar}</div>{f.revision&&<div style={{fontSize:12.5,color:SLATE,marginTop:4,lineHeight:1.5}}>{f.revision}{puede&&<> <button style={{...enlace,fontSize:12.5}} onClick={()=>reabrir(f)}>Deshacer esa revisión</button></>}</div>}</div>}
     {f.oc_id&&f.calce_producto!=null&&<div style={{display:"flex",gap:10,marginBottom:12,flexWrap:"wrap"}}>{[["Productos que están en la OC",fP(f.calce_producto),f.calce_producto<.995],["Al precio de la OC",fP(f.calce_precio),f.calce_precio<.995],["Cobra sobre la OC",fmt(f.cobro_extra),f.cobro_extra>20000]].map(([l,v,mal])=><div key={l} style={{...caja,marginBottom:0,flex:1,minWidth:150}}><div style={{fontSize:11.5,color:SLATE,fontWeight:600}}>{l}</div><div style={{fontSize:20,fontWeight:800,color:mal?AMBAR:NAVY}}>{v}</div></div>)}</div>}
     {!d&&<div style={{fontSize:12.5,color:SLATE}}>Cargando el detalle…</div>}
@@ -369,7 +379,7 @@ export function FacturasOC({abrirOC}){
   // Los productos de las facturas se traen solo si se busca por palabra
   const texto=sinTilde(q).trim();useEffect(()=>{if(lineas||texto.replace(/[^a-z]/g,"").length<3)return;let vivo=true;traerTodo(()=>supabase.from('cmp_dte_linea').select('libro_id,nombre,descripcion,codigo').order('libro_id').order('n')).then(l=>{if(!vivo)return;const m={};for(const x of l)m[x.libro_id]=(m[x.libro_id]||"")+" "+sinTilde(`${x.nombre} ${x.descripcion||""} ${x.codigo||""}`);setLineas(m)},()=>{});return()=>{vivo=false}},[texto,lineas])
 
-  const idx=useMemo(()=>{const f={},o={};if(!d)return{f,o};for(const x of d.f){f[x.libro_id]=sinTilde([x.folio,...(x.guias||[]),...(x.notas_ped||[]),x.oc_id,x.sug_oc,x.proveedor].join(" "))+(lineas?.[x.libro_id]||"");if(x.oc_id)o[x.oc_id]=(o[x.oc_id]||"")+" "+f[x.libro_id]}
+  const idx=useMemo(()=>{const f={},o={};if(!d)return{f,o};for(const x of d.f){f[x.libro_id]=sinTilde([x.folio,...(x.guias||[]),...(x.notas_ped||[]),x.oc_id,...(x.tambien||[]).map(t=>t.oc),x.sug_oc,x.proveedor].join(" "))+(lineas?.[x.libro_id]||"");for(const oc of[x.oc_id,...(x.tambien||[]).map(t=>t.oc)])if(oc)o[oc]=(o[oc]||"")+" "+f[x.libro_id]}
     for(const x of d.o)o[x.oc_id]=sinTilde(`${x.oc_id} ${x.proveedor} `)+(o[x.oc_id]||"");return{f,o}},[d,lineas])
   const pasa=t=>!texto||texto.split(/\s+/).every(w=>(t||"").includes(w))
   const facturas=useMemo(()=>d?d.f.filter(x=>pasa(idx.f[x.libro_id])):[],[d,idx,texto]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -408,7 +418,7 @@ export function FacturasOC({abrirOC}){
   const pct=(key,de,label,width=100)=>({key,label,width,align:"right",value:r=>r[de]?r[key]/r[de]:-1,exportValue:r=>r[de]?Math.round(r[key]/r[de]*100)/100:"",render:r=>r[de]?fP(r[key]/r[de]):<span style={{color:GRIS}}>—</span>})
   const colsF=[
     {key:"folio",label:"Factura",width:104,value:r=>r.folio,render:r=><b>{r.folio}</b>},{key:"proveedor",label:"Proveedor",width:220,value:r=>r.proveedor},{key:"fecha",label:"Emitida",width:104,fecha:true,value:r=>r.fecha},
-    {key:"oc_id",label:"OC",width:160,value:r=>r.oc_id||(r.sug_oc?`por confirmar: ${r.sug_oc}`:""),render:r=>r.oc_id?<b style={{color:AZUL}}>{r.oc_id}</b>:r.sug_oc?<span style={{color:AMBAR,fontWeight:600}}>¿{r.sug_oc}?</span>:<span style={{color:GRIS}}>sin OC</span>},
+    {key:"oc_id",label:"OC",width:160,value:r=>r.oc_id?[r.oc_id,...(r.tambien||[]).map(t=>t.oc)].join(" y "):r.sug_oc?`por confirmar: ${r.sug_oc}`:"",render:r=>r.oc_id?<b style={{color:AZUL}} title={r.tambien?`También cobra productos de la ${r.tambien.map(t=>t.oc).join(" y la ")}`:undefined}>{r.oc_id}{r.tambien?` +${r.tambien.length}`:""}</b>:r.sug_oc?<span style={{color:AMBAR,fontWeight:600}}>¿{r.sug_oc}?</span>:<span style={{color:GRIS}}>sin OC</span>},
     {key:"recepcion",label:"¿Está recibida?",width:180,value:r=>recDe(r).l,render:r=>{const x=recDe(r);return <Tag c={x.c}>{x.l}</Tag>}},
     {key:"veredicto",label:"¿Se puede pagar?",width:188,value:r=>VER[r.veredicto]?.l||"",render:r=>{const x=VER[r.veredicto]||VER.sin_oc;return <Tag c={x.c}>{x.l}</Tag>}},num("pagable","Se puede pagar ($)",124,{plata:true}),num("saldo","Saldo",116,{plata:true}),
     {key:"guias",label:"Guía",width:88,value:r=>(r.guias||[]).join(", ")},num("uds","Cobra (u.)",108),num("cmp_uds","Llegó con su guía o folio",128),num("falta","Faltan",92,{b:true,c:ROJO}),num("difs","Productos con otra cantidad",128,{c:AMBAR}),num("falta_neto","Faltan ($)",116,{plata:true,c:ROJO}),num("bs_uds","En BSALE",96),
@@ -486,7 +496,7 @@ export function FacturasOC({abrirOC}){
       <DataGrid columns={colsO} rows={ocsVis} getRowId={r=>r.oc_id} title="Clic en una OC para verla envío por envío" exportName="oc_facturas_y_recepcion" emptyText="Ninguna OC coincide." onRowClick={r=>setPanel({t:"oc",id:r.oc_id})}/></>}
     {vista==="facturas"&&<><Chips v={fRec} set={setFRec} ops={[["","Todas",facturas.length],...["por_registrar","parcial","sin_recepcion","repetida","oc_anulada","sin_oc","recibida","ajuste"].map(r=>[r,REC[r].l,rec(r)]),["impagas","Por pagar",impagas.length],["conciliar","Ya pagadas o por revisar",conciliar.length]]}/>
       <DataGrid columns={colsF} rows={facturasVis} getRowId={r=>r.libro_id} title="Clic en una factura para ver qué cobra y si llegó" exportName="facturas_por_oc" emptyText="Ninguna factura coincide." onRowClick={r=>setPanel({t:"f",id:r.libro_id})}/></>}
-    {vista==="proveedores"&&<><DataGrid columns={colsP} rows={d.p.filter(p=>p.ocs&&pasa(sinTilde(p.proveedor))).map(p=>({...p,nf:p.facturas-p.previas}))} getRowId={r=>r.rut} title="Cómo despacha y factura cada proveedor, 2026" exportName="proveedores_envios_y_facturas" emptyText="Sin datos."/>
+    {vista==="proveedores"&&<><DataGrid columns={colsP} rows={d.p.filter(p=>p.ocs&&pasa(sinTilde(p.proveedor))).map(p=>({...p,nf:p.facturas-p.previas}))} getRowId={r=>r.rut} title="Cómo despacha y factura cada proveedor, desde enero de 2026" exportName="proveedores_envios_y_facturas" emptyText="Sin datos."/>
       <div style={{fontSize:12,color:SLATE,marginTop:8,lineHeight:1.5}}>No cuenta las facturas pedidas antes de que el ERP tuviera OC. Los plazos de entrega están en Planificación › Rendimiento de proveedores. “La escribe bien” compara la OC que el proveedor puso en la factura con la que correspondía. “Días hasta la factura” se cuenta desde que llega el envío: si es negativo, facturó antes de entregar.</div></>}
 
     {panel?.t==="oc"&&(()=>{const o=d.o.find(x=>x.oc_id===panel.id);return <Panel titulo={`${panel.id} · ${o?.proveedor||""}`} sub={o?`${o.estado} · del ${fF(o.fecha)} · ${fmt(o.total_oc)} con IVA`:""} onClose={()=>setPanel(null)} ancho={1180}>

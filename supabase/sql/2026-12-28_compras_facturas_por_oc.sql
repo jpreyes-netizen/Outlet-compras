@@ -363,14 +363,19 @@ select public.fn_rut_norm(b.rut_proveedor) rut, upper(l.codigo) codigo, min(uppe
 -- Parea lo que cambió de OC, lo nuevo y las OC editadas. Sin argumento revisa todo; es rápido si no hay nada pendiente.
 create or replace function public.fn_cmp_fact_parear(p_libros uuid[] default null) returns integer
 language plpgsql security definer set search_path = public, extensions as $$
-declare v_ids uuid[]; n int;
+declare v_ids uuid[]; v_dos uuid[]; n int;
 begin
+  -- Facturas con productos de dos OC que todavía no se comparan con la otra, o que ya no los tienen
+  with p as materialized (select libro_id, otra_oc from public.v_cmp_fact_reparto), l as materialized (
+    select distinct l.libro_id, i.oc_id from public.cmp_dte_linea l join public.oc_items i on i.id = l.oc_item_id join public.v_cmp_fact_oc_de o on o.libro_id = l.libro_id where i.oc_id <> o.oc_id)
+  select array_agg(x.libro_id) into v_dos from (select p.libro_id from p where not exists (select 1 from l where l.libro_id = p.libro_id and l.oc_id = p.otra_oc)
+    union select l.libro_id from l where not exists (select 1 from p where p.libro_id = l.libro_id and p.otra_oc = l.oc_id)) x;
   select array_agg(d.libro_id) into v_ids
     from public.cmp_dte d
     left join public.v_cmp_fact_oc_de o on o.libro_id = d.libro_id
     left join public.ordenes_compra oc on oc.id = o.oc_id
    where d.estado = 'leida' and (p_libros is null or d.libro_id = any(p_libros))
-     and (d.pareada_oc is distinct from o.oc_id or oc.updated_at > d.pareada_at
+     and (d.pareada_oc is distinct from o.oc_id or oc.updated_at > d.pareada_at or d.libro_id = any(v_dos)
           or exists (select 1 from public.cmp_dte_linea l where l.libro_id = d.libro_id and l.oc_item_id is not null and not exists (select 1 from public.oc_items i where i.id = l.oc_item_id)));
   if v_ids is null then return 0; end if;
 
@@ -383,24 +388,24 @@ begin
      and not exists (select 1 from public.cmp_fact_sugerencia s where s.libro_id = d.libro_id and s.oc_id = d.pareada_oc and s.estado in ('desasociada', 'descartada'));
 
   with lin as (
-    select l.*, o.oc_id, public.fn_rut_norm(b.rut_proveedor) rut from public.cmp_dte_linea l join public.v_cmp_fact_oc_de o on o.libro_id = l.libro_id join public.libro_compras b on b.id = l.libro_id
+    select l.*, o.oc_id, array[o.oc_id] || array(select p.otra_oc from public.v_cmp_fact_reparto p where p.libro_id = l.libro_id and l.libro_id = any(v_dos)) ocs, public.fn_rut_norm(b.rut_proveedor) rut from public.cmp_dte_linea l join public.v_cmp_fact_oc_de o on o.libro_id = l.libro_id join public.libro_compras b on b.id = l.libro_id
      where l.libro_id = any(v_ids) and l.uds > 0 and not (l.cantidad = 1 and l.uds > 1 and l.medidas is null) -- «1.580 puertas varios modelos» no es un producto
   ), prod as materialized (
-    select * from public.v_cmp_fact_oc_producto where oc_id in (select oc_id from lin)
+    select * from public.v_cmp_fact_oc_producto where oc_id in (select unnest(ocs) from lin)
   ), cod as materialized (
     select * from public.v_cmp_fact_codigo
   ), mejor as materialized (
-    select distinct on (l.libro_id, l.n) l.libro_id, l.n, l.oc_id, l.codigo, l.palabras, l.uds, l.precio_neto, p.id item, p.uds item_uds, s.pts
-      from lin l join prod p on p.oc_id = l.oc_id
+    select distinct on (l.libro_id, l.n) l.libro_id, l.n, l.oc_id, l.ocs, l.codigo, l.palabras, l.uds, l.precio_neto, p.id item, p.uds item_uds, s.pts
+      from lin l join prod p on p.oc_id = any(l.ocs)
       left join cod c on c.rut = l.rut and c.codigo = upper(l.codigo)
       cross join lateral (select case when c.sku = upper(p.sku) then 120 else public.fn_cmp_parecido(l.codigo, l.medidas, l.palabras, l.precio_neto, l.uds, p.sku, p.medidas, p.palabras, p.costo, p.uds) end pts) s
-     order by l.libro_id, l.n, s.pts desc, abs(p.uds - l.uds), p.id
+     order by l.libro_id, l.n, s.pts desc, p.oc_id = l.oc_id desc, abs(p.uds - l.uds), p.id
   ), orden as (
     -- Dos líneas de la misma factura en el mismo producto y pasadas de lo pedido: una de las dos es otro producto
     select m.*, m.pts >= 50 and sum(m.uds) over (partition by m.libro_id, m.item) > m.item_uds * 1.02 and row_number() over (partition by m.libro_id, m.item order by m.pts desc, m.n) > 1 repetida from mejor m
   ), otra as (
     select distinct on (o.libro_id, o.n) o.libro_id, o.n, p.id item, s.pts
-      from orden o join prod p on p.oc_id = o.oc_id and not exists (select 1 from mejor x where x.libro_id = o.libro_id and x.item = p.id and x.pts >= 50)
+      from orden o join prod p on p.oc_id = any(o.ocs) and not exists (select 1 from mejor x where x.libro_id = o.libro_id and x.item = p.id and x.pts >= 50)
       cross join lateral (select public.fn_cmp_parecido(o.codigo, null, o.palabras, o.precio_neto, o.uds, p.sku, null, p.palabras, p.costo, p.uds) pts) s
      where o.repetida and s.pts >= 50 order by o.libro_id, o.n, s.pts desc, p.id
   ), precio as (
@@ -503,16 +508,52 @@ select 'compras'::text origen, r.id rec_id, r.oc_id, public.fn_rut_norm(p.rut) r
   join public.ordenes_compra o on o.id = r.oc_id and o.tipo_oc = 'Nacional'
   left join public.proveedores p on p.id = o.proveedor_id
   left join public.log_recepciones lg on lg.id = r.log_recepcion_id
-  left join lateral (select sum(i.cantidad) uds, sum(i.cantidad * oi.costo_unitario) valor from public.recepciones_items i left join public.oc_items oi on oi.id = i.oc_item_id where i.recepcion_id = r.id) x on true
+  left join (select i.recepcion_id, sum(i.cantidad) uds, sum(i.cantidad * oi.costo_unitario) valor from public.recepciones_items i left join public.oc_items oi on oi.id = i.oc_item_id group by 1) x on x.recepcion_id = r.id
  where r.tipo in ('guia', 'guia_factura')
 union all
 (select distinct on (g.numero_documento, g.proveedor) 'logistica', g.id::text, nullif(btrim(g.orden_compra), ''), public.fn_rut_norm(p.rut), g.proveedor, g.fecha_recepcion, g.numero_documento, public.fn_cmp_docs(g.numero_documento),
-        coalesce((select sum(coalesce(i.cantidad_recibida, i.cantidad)) from public.log_recepcion_items i where i.recepcion_id = g.id), g.cantidad_total, 0), null::numeric, public.fn_cmp_danadas(g.notas), public.fn_cmp_sucursal(g.sucursal_codigo)
+        coalesce(li.uds, g.cantidad_total, 0), null::numeric, public.fn_cmp_danadas(g.notas), public.fn_cmp_sucursal(g.sucursal_codigo)
    from public.log_recepciones g
+   left join (select i.recepcion_id, sum(coalesce(i.cantidad_recibida, i.cantidad)) uds from public.log_recepcion_items i group by 1) li on li.recepcion_id = g.id
    left join public.ordenes_compra o on o.id = nullif(btrim(g.orden_compra), '')
    left join public.proveedores p on p.id = o.proveedor_id
   where g.tipo_recepcion = 'proveedor_nacional' and g.estado = 'completado' and g.compras_recepcion_id is null and not exists (select 1 from public.recepciones r where r.log_recepcion_id = g.id)
   order by g.numero_documento, g.proveedor, g.created_at);
+
+-- Una factura que cobra productos de dos OC. El libro guarda una sola OC por factura; esta es la parte que es de la otra, y se reconoce si la factura
+-- cubre todo el envío: su guía se recibió en ambas OC y cobra al menos las unidades de las dos o, si no trae guía, vale al peso la suma de ambas partes.
+create or replace view public.v_cmp_fact_reparto with (security_invoker = on) as
+with r as materialized (
+  select public.fn_rut_norm(p.rut) rut, r.oc_id, r.fecha, r.numero_doc, public.fn_cmp_docs(r.numero_doc) docs, cardinality(public.fn_cmp_docs(r.numero_doc)) > 1 varias, x.uds, coalesce(x.valor, 0) valor
+    from public.recepciones r join public.ordenes_compra o on o.id = r.oc_id and o.tipo_oc = 'Nacional' join public.proveedores p on p.id = o.proveedor_id
+    join (select i.recepcion_id, sum(i.cantidad) uds, sum(i.cantidad * oi.costo_unitario) valor from public.recepciones_items i left join public.oc_items oi on oi.id = i.oc_item_id group by 1) x on x.recepcion_id = r.id
+   where r.tipo in ('guia', 'guia_factura') and x.uds > 0 and public.fn_rut_norm(p.rut) is not null
+), env as materialized (
+  select x.rut, x.doc, sum(x.valor) valor, min(x.fecha) fecha, array_agg(distinct x.oc_id) ocs, bool_or(x.varias) varias
+    from (select r.*, unnest(r.docs) doc from r) x group by 1, 2 having count(distinct x.oc_id) > 1
+), f as materialized (
+  select l.id libro_id, l.oc_id, l.fecha_emision fecha, e.rut, coalesce(l.monto_neto, 0) + coalesce(l.monto_exento, 0) neto, coalesce(d.guias, '{}') || public.fn_cmp_docs(l.folio) docs, u.uds
+    from (select distinct rut from env) e join public.libro_compras l on public.fn_rut_norm(l.rut_proveedor) = e.rut left join public.cmp_dte d on d.libro_id = l.id
+    left join lateral (select case when not bool_or(x.cantidad = 1 and x.uds > 1) then sum(x.uds) end uds from public.cmp_dte_linea x where x.libro_id = l.id) u on true
+   where l.codigo_sii in ('33', '34') and l.oc_id is not null and coalesce(l.anulado, false) = false and l.fecha_emision >= date '2026-01-01'
+), s as (
+  -- Por su guía, salvo que la otra OC tenga su propia factura por ella
+  select f.libro_id, f.oc_id, r.oc_id otra_oc, string_agg(distinct r.numero_doc, ', ') envio, sum(r.uds) uds, sum(r.valor) neto, case when f.uds > 0 then sum(r.uds) else sum(r.valor) end parte, case when f.uds > 0 then f.uds - a.uds else f.neto - a.valor end queda
+    from f join r on r.rut = f.rut and r.oc_id <> f.oc_id and r.docs && f.docs and not r.varias and r.fecha between f.fecha - 120 and f.fecha + 180
+    cross join lateral (select sum(y.uds) uds, sum(y.valor) valor from r y where y.rut = f.rut and y.oc_id = f.oc_id and y.docs && f.docs and y.fecha between f.fecha - 120 and f.fecha + 180) a
+   where a.uds > 0 and not exists (select 1 from f x where x.rut = f.rut and x.oc_id = r.oc_id and x.docs && r.docs)
+   group by f.libro_id, f.oc_id, f.uds, f.neto, r.oc_id, a.uds, a.valor
+  union all
+  select f.libro_id, f.oc_id, r.oc_id, string_agg(distinct r.numero_doc, ', '), sum(r.uds), sum(r.valor), sum(r.valor), min(e.valor) - (select sum(y.valor) from r y where y.rut = f.rut and y.oc_id = f.oc_id and e.doc = any(y.docs))
+    from f join env e on e.rut = f.rut and f.oc_id = any(e.ocs) and not e.varias and f.neto > 0 and abs(e.valor - f.neto) <= 0.0005 * f.neto + 1 and e.fecha between f.fecha - 45 and f.fecha + 20
+      join r on r.rut = e.rut and e.doc = any(r.docs) and r.oc_id <> f.oc_id
+   where not exists (select 1 from r y where y.rut = f.rut and y.docs && f.docs)
+   group by f.libro_id, f.oc_id, f.rut, e.doc, r.oc_id
+)
+select x.libro_id, x.oc_id, x.otra_oc, x.envio, round(x.uds * x.cabe) uds, round(x.neto * x.cabe) neto
+  from (select s.*, sum(s.parte) over (partition by s.libro_id) todo, least(greatest(s.queda - coalesce(sum(s.parte) over (partition by s.libro_id order by s.parte desc, s.otra_oc rows between unbounded preceding and 1 preceding), 0), 0) / nullif(s.parte, 0), 1) cabe from s) x
+ where x.queda >= 0.9 * x.todo and x.cabe > 0;
+comment on view public.v_cmp_fact_reparto is 'Facturas que cobran productos de dos OC del mismo proveedor (28-12-2026): oc_id = la OC de la factura en el libro; otra_oc, uds y neto = lo que corresponde a la otra, según lo que recibió con el mismo envío.';
 
 -- Cada producto de la OC: pedido, recibido y facturado. Si el proveedor factura por set, lo pedido se lleva a sets.
 create or replace view public.v_cmp_fact_oc_item with (security_invoker = on) as
@@ -544,13 +585,20 @@ with doc as materialized (
 ), nota_uds as (
   select l.libro_id, sum(case when it.id is null or l.precio_neto >= 0.5 * it.costo_unitario then l.uds else 0 end) uds
     from public.cmp_dte_linea l join doc d on d.libro_id = l.libro_id and d.tipo = '61' left join public.oc_items it on it.id = l.oc_item_id group by 1
+), rep as materialized (
+  select p.* from public.v_cmp_fact_reparto p join doc d on d.libro_id = p.libro_id
+), parte as (
+  -- Si una factura cobra productos de dos OC, cada una cuenta los suyos. El saldo queda en la OC de la factura.
+  select d.libro_id, d.oc_id, d.tipo, d.fecha, d.lectura, d.englobada, d.uds - coalesce(r.uds, 0) uds, d.neto - coalesce(r.neto, 0) neto, true propia from doc d left join (select x.libro_id, sum(x.uds) uds, sum(x.neto) neto from rep x group by 1) r on r.libro_id = d.libro_id
+  union all
+  select d.libro_id, r.otra_oc, d.tipo, d.fecha, d.lectura, d.englobada, case when d.uds is not null then r.uds end, r.neto, false from rep r join doc d on d.libro_id = r.libro_id
 ), fac as (
   select d.oc_id, count(*) filter (where d.tipo in ('33', '34')) n_facturas, count(*) filter (where d.tipo in ('33', '34') and d.lectura is distinct from 'leida') n_sin_leer,
          sum(case when d.tipo in ('33', '34') then d.uds when d.tipo = '61' then -coalesce(n.uds, 0) else 0 end) uds, sum(case when d.tipo = '61' then -d.neto else d.neto end) neto,
          sum(coalesce(n.uds, 0)) uds_nc, sum(case when d.tipo = '61' then d.neto else 0 end) neto_nc,
          min(d.fecha) filter (where d.tipo in ('33', '34')) primera, max(d.fecha) filter (where d.tipo in ('33', '34')) ultima, bool_or(d.englobada) englobada,
-         count(*) filter (where s.pago in ('pagada', 'compensada_nc', 'por_conciliar')) n_pagadas, sum(s.saldo - s.anticipo) filter (where s.pago in ('sin_pagar', 'parcial', 'por_revisar')) por_pagar
-    from doc d left join nota_uds n on n.libro_id = d.libro_id left join public.v_cmp_fact_saldo s on s.libro_id = d.libro_id group by 1
+         count(*) filter (where s.pago in ('pagada', 'compensada_nc', 'por_conciliar')) n_pagadas, sum(s.saldo - s.anticipo) filter (where d.propia and s.pago in ('sin_pagar', 'parcial')) por_pagar
+    from parte d left join nota_uds n on n.libro_id = d.libro_id left join public.v_cmp_fact_saldo s on s.libro_id = d.libro_id group by 1
 ), cu as (
   select oc_id, count(*) n, sum(monto) monto from public.pagos where estado <> 'Pagado' group by 1
 ), rec as (
@@ -621,9 +669,15 @@ with f as materialized (
    where extensions.similarity(upper(b.nota), upper(f.proveedor)) >= 0.3 or x.ajuste or b.nota !~ '[A-Za-z]{4}'
       or exists (select 1 from jsonb_array_elements(b.detalle) e join public.oc_items i on i.oc_id = f.oc_id and upper(btrim(i.sku)) = upper(btrim(e->>'sku')))
    group by 1
+), tam as (
+  -- Lo que cobra de otras OC, y cuál de ellas no está aprobada o tiene un cambio pendiente
+  select p.libro_id, jsonb_agg(jsonb_build_object('oc', p.otra_oc, 'uds', p.uds, 'neto', p.neto, 'envio', p.envio) order by p.neto desc) tambien, min(x.id) filter (where e.pend) oc_pend,
+         min(case when x.reaprobacion_neg_por is null then 'Dir. Negocios' when x.reaprobacion_fin_por is null then 'Dir. Finanzas' end) filter (where x.reaprobacion_pendiente) pend_falta
+    from public.v_cmp_fact_reparto p join public.ordenes_compra x on x.id = p.otra_oc cross join lateral (select coalesce(x.reaprobacion_pendiente, false) or x.estado in ('Pend. Dir. Negocios', 'Proyectar costeo', 'Pend. Dir. Finanzas') pend) e group by 1
 ), rep as (
-  -- Otra factura del proveedor que cobra la misma guía
-  select f.libro_id, string_agg(distinct x.folio, ', ') con from f join f x on x.rut = f.rut and x.libro_id <> f.libro_id and x.guias && f.guias and x.uds > 0 where f.uds > 0 group by 1
+  -- Otra factura de la OC que cobra lo mismo por la misma guía: igual producto e igual cantidad
+  select f.libro_id, string_agg(distinct x.folio, ', ') con from f join f x on x.oc_id = f.oc_id and x.libro_id <> f.libro_id and x.guias && f.guias and x.uds > 0
+   where f.uds > 0 and exists (select 1 from public.cmp_dte_linea a join public.cmp_dte_linea b on b.libro_id = x.libro_id and b.uds > 0 and b.uds = a.uds and coalesce(b.oc_item_id, upper(b.nombre)) = coalesce(a.oc_item_id, upper(a.nombre)) where a.libro_id = f.libro_id and a.uds > 0) group by 1
 ), lin as materialized (
   -- Lo que cobra: qué parte está en la OC, cuánto sobre sus precios y cuánto en líneas sin unidades que la OC no tiene (un flete)
   select l.libro_id, sum(l.neto) filter (where l.uds > 0 and l.oc_item_id is not null) / nullif(sum(l.neto) filter (where l.uds > 0), 0) calce_producto,
@@ -676,7 +730,7 @@ select n.libro_id, n.id_bsale, n.folio, n.tipo, n.fecha, n.vence, n.rut, n.prove
             when n.sin_oc_viva then 'oc_anulada'
             when n.uds = 0 then 'ajuste'
             when n.falta = 0 then 'recibida'
-            when n.repite is not null then 'repetida'
+            when n.repite is not null and n.falta >= 0.9 * n.uds_e then 'repetida'
             when coalesce(n.log_uds, 0) + coalesce(n.bs_uds, 0) > 0 and n.cmp_uds is null then 'por_registrar'
             when n.falta < n.uds_e then 'parcial'
             else 'sin_recepcion' end recepcion,
@@ -700,12 +754,12 @@ select n.libro_id, n.id_bsale, n.folio, n.tipo, n.fecha, n.vence, n.rut, n.prove
 select z.libro_id, z.id_bsale, z.folio, z.tipo, z.fecha, z.vence, z.rut, z.proveedor, z.proveedor_id, z.neto, z.total, z.oc_id, z.oc_match, z.oc_estado, z.url_pdf, z.lectura, z.oc_texto, z.oc_citada, z.guias, z.notas_ped, z.uds, z.n_lineas, z.englobada, z.nc_neto, z.nc_total, z.nc_folios,
        z.via, z.danadas, z.cmp_uds, z.cmp_fecha, z.cmp_ocs, z.rec_ids, z.compartida, z.log_uds, z.log_fecha, z.log_oc, z.log_rec, z.bs_uds, z.bs_n, z.bs_fecha, z.bs_sucursal, z.sucursal, z.repite, z.oc_uds_ped, z.oc_uds_rec, z.oc_uds_fact, z.difs, z.falta, z.falta_neto, z.por_plata, z.calce_producto, z.calce_precio,
        z.sobreprecio, z.cargos, greatest(z.cobro_extra, 0) cobro_extra, z.exceso_neto, z.bsale_at, z.guia_parecida, z.recepcion, z.oc_anulada, z.cambio, z.cambio_falta, z.otra_oc, z.saldo, z.pagado, z.pago, z.pago_fecha, z.pago_monto, z.pago_folios, z.pago_transf, z.pago_bruto, z.pago_como, z.pago_otras, z.pago_parte, z.anticipo, z.a_favor, z.revision_clave, z.revision,
-       z.sug_id, z.sug_oc, z.sug_nivel, z.sug_evidencia, z.falta_aceptada, z.precio_aceptado, z.exceso_aceptado, y.veredicto, case when y.veredicto in ('pagar', 'parcial', 'registrar') then t.tope else 0 end pagable
-  from z
+       z.sug_id, z.sug_oc, z.sug_nivel, z.sug_evidencia, z.falta_aceptada, z.precio_aceptado, z.exceso_aceptado, u.tambien, u.oc_pend, u.pend_falta, y.veredicto, case when y.veredicto in ('pagar', 'parcial', 'registrar') then t.tope else 0 end pagable
+  from z left join lateral (select t.tambien, case when z.cambio or z.oc_estado in ('Pend. Dir. Negocios', 'Proyectar costeo', 'Pend. Dir. Finanzas') then z.oc_id else t.oc_pend end oc_pend, coalesce(z.cambio_falta, t.pend_falta) pend_falta from (select 1) uno left join tam t on t.libro_id = z.libro_id) u on true
   cross join lateral (select greatest(least(z.saldo - z.anticipo, round(z.total - z.nc_total - z.pagado - z.anticipo - (z.d_falta + z.d_precio + z.exceso_neto) * z.total / nullif(z.neto, 0))), 0) tope) t
   cross join lateral (select case when z.pago in ('pagada', 'compensada_nc') then 'pagada' when z.pago = 'por_conciliar' then 'por_conciliar' when z.pago = 'anticipo' then 'anticipo' when z.pago = 'por_revisar' then 'revisar'
             when z.oc_id is null then 'sin_oc' when z.oc_anulada then 'oc_anulada' when z.otra_oc is not null then 'otra_oc'
-            when z.cambio or z.oc_estado in ('Pend. Dir. Negocios', 'Proyectar costeo', 'Pend. Dir. Finanzas') then 'sin_aprobar'
+            when u.oc_pend is not null then 'sin_aprobar'
             when t.tope >= z.saldo - z.anticipo - greatest(1000, 0.005 * z.saldo) then 'pagar' when z.recepcion = 'por_registrar' then 'registrar' when t.tope > 1000 then 'parcial' else 'esperar' end veredicto) y;
 comment on view public.v_cmp_fact_factura is 'Facturas de proveedores con OC y su recepción (28-12-2026). falta = unidades cobradas que no están recibidas en la OC. recepcion: recibida, parcial, sin_recepcion, por_registrar (está en BSALE o Logística y no en la OC), ajuste (sin unidades), repetida (cobra una guía que ya cobró otra), sin_oc, oc_anulada. uds nulas = el documento no trae XML. pagable = monto con IVA respaldado por lo recibido en una OC aprobada. difs = productos cuya cantidad en la factura no es la que llegó con su guía. repite = otra factura que cobra la misma guía. otra_oc = sus papeles son de otra OC. cobro_extra = sobre el precio de la OC o en cargos que no tiene. veredicto: pagar, parcial, esperar, registrar (llegó y falta registrarla), sin_aprobar, oc_anulada, otra_oc, por_conciliar (el banco ya la pagó), anticipo (la cubre un pago anterior), revisar (podría estar pagada), pagada, sin_oc.';
 
@@ -734,11 +788,11 @@ begin
   ), envs as materialized (
     select distinct rut, oc_id, numero_doc, fecha, valor from rec where valor > 0
   ), env as materialized (
-    select 1 o, rut, oc_id, fecha, valor, 'el envío ' || numero_doc txt from envs
+    select 1 o, rut, oc_id, fecha, valor, valor suyo, 'el envío ' || numero_doc txt from envs
     union all -- todo lo que llegó ese día
-    select 2, rut, oc_id, fecha, sum(valor), 'los envíos del ' || to_char(fecha, 'DD-MM') || ' (' || string_agg(numero_doc, ' y ' order by numero_doc) || ')' from envs group by rut, oc_id, fecha having count(*) > 1
+    select 2, rut, oc_id, fecha, sum(valor), sum(valor), 'los envíos del ' || to_char(fecha, 'DD-MM') || ' (' || string_agg(numero_doc, ' y ' order by numero_doc) || ')' from envs group by rut, oc_id, fecha having count(*) > 1
     union all -- una guía con productos de dos OC: va a la de mayor monto
-    select 3, rut, (array_agg(oc_id order by valor desc))[1], min(fecha), sum(valor), 'el envío ' || numero_doc || ', que trae además productos de la ' || (array_agg(oc_id order by valor desc))[2] from envs group by rut, numero_doc having count(distinct oc_id) = 2
+    select 3, rut, (array_agg(oc_id order by valor desc))[1], min(fecha), sum(valor), max(valor), 'el envío ' || numero_doc || ', que trae además productos de la ' || (array_agg(oc_id order by valor desc))[2] from envs group by rut, numero_doc having count(distinct oc_id) = 2
   ), np as materialized (
     -- Notas de pedido aprendidas de las facturas ya asociadas
     select d.rut, n nota, d.oc_id, d.libro_id from public.v_cmp_fact_doc d, unnest(d.notas_ped) n where d.oc_id is not null and d.tipo in ('33', '34') and d.rut in (select rut from f)
@@ -749,24 +803,26 @@ begin
            exists (select 1 from rec r where r.rut = f.rut and r.oc_id = o.oc_id and r.doc = ltrim(f.folio, '0')) folio_rec,
            (select n from unnest(f.notas_ped) n where exists (select 1 from np where np.rut = f.rut and np.nota = n and np.oc_id = o.oc_id and np.libro_id <> f.libro_id) limit 1) nota,
            -- Un envío que vale lo mismo que la factura, al peso y por esas fechas
-           (select e.txt from env e where e.rut = f.rut and e.oc_id = o.oc_id and f.neto > 0 and abs(e.valor - f.neto) <= 0.0005 * f.neto + 1 and e.fecha between f.fecha - 45 and f.fecha + 20 order by e.o, abs(e.fecha - f.fecha) limit 1) envio,
+           v.txt envio, v.suyo, (select sum(r.valor) from rec r where r.rut = f.rut and r.oc_id = o.oc_id and r.doc = any(f.guias || ltrim(f.folio, '0'))) suyo_guia,
            -- Lo que apunta a otra OC del mismo proveedor
            (f.oc_citada <> o.oc_id and exists (select 1 from oc x where x.oc_id = f.oc_citada and x.rut = f.rut)) is true cita_otra,
            (select r.oc_id from rec r where r.rut = f.rut and r.oc_id <> o.oc_id and r.doc = any(f.guias || ltrim(f.folio, '0')) limit 1) doc_otra
       from f join oc o on o.rut = f.rut and o.fecha <= f.fecha + 15 and f.fecha <= o.fecha + 270
+      left join lateral (select e.txt, e.suyo from env e where e.rut = f.rut and e.oc_id = o.oc_id and f.neto > 0 and abs(e.valor - f.neto) <= 0.0005 * f.neto + 1 and e.fecha between f.fecha - 45 and f.fecha + 20 order by e.o, abs(e.fecha - f.fecha) limit 1) v on true
      where not exists (select 1 from public.cmp_fact_sugerencia s where s.libro_id = f.libro_id and s.oc_id = o.oc_id and s.estado in ('descartada', 'desasociada') and f.oc_id is distinct from o.oc_id)
   ), calce as (
     -- Qué parte de la factura está en la OC. Sin parecido suficiente vale el precio, si es el de un solo producto de la OC
     select x.libro_id, x.oc_id, sum(x.neto) filter (where x.pts >= 50 or x.n_precio = 1) / nullif(sum(x.neto), 0) prod, sum(x.neto) filter (where case when x.pts >= 50 then x.igual else x.n_precio = 1 end) / nullif(sum(x.neto), 0) precio,
            count(*) n, count(*) filter (where x.pts >= 50 or x.n_precio = 1) n_ok
-      from (select p.libro_id, p.oc_id, l.n, l.neto, max(s.pts) pts, (array_agg(s.igual order by s.pts desc, s.igual desc))[1] igual, count(*) filter (where s.igual) n_precio
+      from (select p.libro_id, p.oc_id, l.n, l.neto, max(s.pts) pts, (array_agg(s.igual order by s.pts desc, s.igual desc))[1] igual, count(*) filter (where s.exacto) n_precio
               from par p join public.cmp_dte_linea l on l.libro_id = p.libro_id and l.uds > 0 and not (l.cantidad = 1 and l.uds > 1 and l.medidas is null)
               join prod i on i.oc_id = p.oc_id
-              cross join lateral (select public.fn_cmp_parecido(l.codigo, l.medidas, l.palabras, l.precio_neto, l.uds, i.sku, i.medidas, i.palabras, i.costo, i.uds) pts, l.precio_neto > 0 and abs(l.precio_neto - i.costo * public.fn_cmp_factor(l.precio_neto, l.uds, i.costo, i.uds)) <= 0.01 * l.precio_neto + 1 igual) s
+              cross join lateral (select public.fn_cmp_parecido(l.codigo, l.medidas, l.palabras, l.precio_neto, l.uds, i.sku, i.medidas, i.palabras, i.costo, i.uds) pts, l.precio_neto > 0 and abs(l.precio_neto - i.costo * public.fn_cmp_factor(l.precio_neto, l.uds, i.costo, i.uds)) <= 0.01 * l.precio_neto + 1 igual,
+                                  l.precio_neto > 0 and abs(l.precio_neto - i.costo) <= 0.01 * l.precio_neto + 1 exacto) s
              group by 1, 2, 3, 4) x group by 1, 2
   ), ev as (
     select p.*, coalesce(c.prod, 0) prod, coalesce(c.precio, 0) precio, c.n, c.n_ok, c.n is not null con_lineas,
-           abs(p.neto - p.neto_oc) <= 0.005 * p.neto_oc + 1 total_igual, abs(p.neto - p.saldo) <= 0.005 * greatest(p.saldo, 1) + 1 saldo_igual, p.neto <= p.saldo * 1.03 + 1000 cabe, coalesce(p.uds, 0) > 0 and p.uds = p.uds_ped uds_igual
+           abs(p.neto - p.neto_oc) <= 0.005 * p.neto_oc + 1 total_igual, abs(p.neto - p.saldo) <= 0.005 * greatest(p.saldo, 1) + 1 saldo_igual, least(p.neto, p.suyo, case when p.doc_otra is not null then p.suyo_guia end) <= p.saldo * 1.03 + 1000 cabe, coalesce(p.uds, 0) > 0 and p.uds = p.uds_ped uds_igual
       from par p left join calce c on c.libro_id = p.libro_id and c.oc_id = p.oc_id
   ), pt as (
     select e.*, (e.cita is true)::int + (e.guia is not null)::int + (e.nota is not null)::int + e.folio_rec::int identidad,
@@ -794,7 +850,7 @@ begin
             (7, true,  case when p.envio is not null and p.guia is null then 'Vale lo mismo que ' || p.envio || ', en esta OC' end),
             (7, true,  case when p.englobada and p.uds_igual then 'Trae las mismas unidades que la OC' end),
             (8, false, case when p.cita_otra then 'Cita la ' || p.oc_citada end),
-            (9, false, case when p.doc_otra is not null then 'Su guía está recibida en la ' || p.doc_otra end),
+            (9, false, case when p.doc_otra is not null then case when p.guia is not null or p.folio_rec then 'Su guía trae además productos de la ' else 'Su guía está recibida en la ' end || p.doc_otra end),
             (10, false, case when not p.cabe then 'Supera lo que queda por facturar en la OC' end),
             (11, false, case when p.sin_aprobar then 'La OC todavía no está aprobada' end)) e(o, ok, t) where e.t is not null)
     from pj p where p.nivel is not null
@@ -809,7 +865,7 @@ begin
   perform public.fn_cmp_fact_parear();
   for pasada in 1..4 loop -- cada asociación enseña su nota de pedido y cambia el saldo de la OC: se repite con esos proveedores hasta que no haya nuevas
     select array_agg(d.libro_id) into v_ids from public.v_cmp_fact_doc d
-     where d.tipo in ('33', '34') and d.oc_id is null and not d.anulada and (not d.previa or d.fecha >= d.primera_oc) and (pasada = 1 or d.rut = any(v_ruts))
+     where d.tipo in ('33', '34') and d.oc_id is null and not d.anulada and (not d.previa or d.fecha >= d.primera_oc - 15) and (pasada = 1 or d.rut = any(v_ruts))
        and (d.lectura is not null or d.url_pdf is null) -- primero se lee; después se propone
        and coalesce(d.oc_texto, '') !~* '\mMUESTRAS?\M' -- las muestras no llevan OC
        and not exists (select 1 from public.cmp_fact_sugerencia s where s.libro_id = d.libro_id and s.estado = 'descartada' and s.oc_id is null);
@@ -818,7 +874,7 @@ begin
     insert into tmp_fact_cand
     select x.libro_id, x.oc_id, x.puntos, x.nivel, x.evidencia, x.puntos - coalesce(x.segunda, 0)
       from (select c.*, lead(c.puntos) over w segunda, row_number() over w o from public.fn_cmp_fact_candidatas(coalesce(v_ids, '{}')) c window w as (partition by c.libro_id order by c.puntos desc, c.oc_id)) x
-     where x.o = 1 and not (x.nivel = 'baja' and (x.puntos = x.segunda or x.libro_id in (select d.libro_id from public.v_cmp_fact_doc d where d.previa))); -- dos OC igual de posibles y sin identidad: no se propone ninguna
+     where x.o = 1 and not (x.nivel = 'baja' and (x.puntos = coalesce(x.segunda, 0) or x.libro_id in (select d.libro_id from public.v_cmp_fact_doc d where d.previa))); -- dos OC igual de posibles y sin identidad: no se propone ninguna
     update public.cmp_fact_sugerencia s set estado = 'reemplazada', resuelta_at = now()
      where s.estado = 'pendiente' and (pasada = 1 or s.libro_id = any(v_ids)) and not exists (select 1 from tmp_fact_cand c where c.libro_id = s.libro_id and c.oc_id = s.oc_id);
     update public.cmp_fact_sugerencia s set nivel = c.nivel, puntos = c.puntos, evidencia = c.evidencia from tmp_fact_cand c where s.estado = 'pendiente' and c.libro_id = s.libro_id and c.oc_id = s.oc_id;
@@ -897,7 +953,7 @@ with f as materialized (select * from public.v_cmp_fact_factura), o as materiali
   select f.*, not exists (select 1 from o o3 where o3.oc_id = f.oc_id and o3.n_envios > 0) oc_sin_rec, coalesce(f.uds, 0) = 0 or f.falta >= f.uds todo, f.danadas > 0 and f.danadas >= f.falta rotas, round(f.falta_neto * f.total / nullif(f.neto, 0)) falta_total,
          (select i2.oc_id from public.cmp_dte_linea l join it i1 on i1.oc_item_id = l.oc_item_id join it i2 on upper(i2.sku) = upper(i1.sku) and i2.oc_id <> f.oc_id and (i2.uds_rec - i2.uds_fact = f.falta or (i2.uds_rec - i2.uds_fact > f.falta and f.falta >= f.uds))
             join o o2 on o2.oc_id = i2.oc_id and o2.rut = f.rut and o2.n_facturas > 0 where l.libro_id = f.libro_id order by i2.uds_rec - i2.uds_fact - f.falta limit 1) oc_con_sobra
-    from f where f.falta > 0 and f.falta_neto >= 50000 and f.recepcion <> 'oc_anulada' and f.otra_oc is null and f.repite is null
+    from f where f.falta > 0 and f.falta_neto >= 50000 and f.recepcion not in ('oc_anulada', 'repetida') and f.otra_oc is null
 ), a as (
   -- Se está acabando el plazo para reclamar una factura que no llegó completa. Los primeros días no se avisa: hay proveedores que facturan antes de despachar.
   select 'reclamar' tipo, 'alta' severidad, 'Finanzas' area, x.oc_id, x.libro_id, x.folio, x.proveedor, x.falta_total monto, p.hasta fecha, x.vence,
@@ -947,8 +1003,8 @@ with f as materialized (select * from public.v_cmp_fact_factura), o as materiali
   union all
   -- La cubre un pago que salió antes de que llegara la factura
   select 'anticipo', case when sum(x.anticipo) >= 300000 then 'alta' else 'baja' end, 'Finanzas', min(x.oc_id), (array_agg(x.libro_id order by x.folio))[1], string_agg(x.folio, ', ' order by x.folio), x.proveedor, sum(x.anticipo), x.pago_fecha, null::date,
-         'El anticipo del ' || to_char(x.pago_fecha, 'DD-MM') || ' por $' || public.fn_cmp_miles(x.pago_monto) || case when count(*) = 1 then ' cubre la factura ' else ' cubre las facturas ' end || string_agg(x.folio, ', ' order by x.folio),
-         'En Finanzas ese pago no tiene factura y estas figuran impagas: se podrían pagar dos veces.' || coalesce(' Después de cubrirlas quedan $' || public.fn_cmp_miles((select sum(t.resto) from public.cmp_fact_anticipo t where t.rut = x.rut and t.fecha = x.pago_fecha and t.tipo = 'sin_factura')) || ' por facturar.'
+         'El anticipo del ' || to_char(x.pago_fecha, 'DD-MM') || ' por $' || public.fn_cmp_miles(x.pago_monto) || case when sum(x.anticipo) < sum(x.saldo) - 100 then ' cubre parte de ' else ' cubre ' end || case when count(*) = 1 then 'la factura ' else 'las facturas ' end || string_agg(x.folio, ', ' order by x.folio),
+         'En Finanzas ese pago no tiene factura y ' || case when count(*) = 1 then 'esta figura impaga: se podría pagar dos veces.' else 'estas figuran impagas: se podrían pagar dos veces.' end || case when sum(x.anticipo) < sum(x.saldo) - 100 then ' Al descontarlo quedan $' || public.fn_cmp_miles(sum(x.saldo - x.anticipo)) || ' por pagar.' else '' end || coalesce(' Después de cubrirlas quedan $' || public.fn_cmp_miles((select sum(t.resto) from public.cmp_fact_anticipo t where t.rut = x.rut and t.fecha = x.pago_fecha and t.tipo = 'sin_factura')) || ' por facturar.'
            || coalesce(' Es justo el total de la ' || (select q.oc_id || ', de ' || q.proveedor from o q join public.cmp_fact_anticipo t on t.rut = x.rut and t.fecha = x.pago_fecha and t.tipo = 'sin_factura' and abs(q.total_oc - t.resto) <= 2 where q.n_facturas = 0 order by q.fecha desc limit 1) || '.', ''), ''), 'Asociar el anticipo en Finanzas'
     from f x where x.anticipo > 0 group by x.rut, x.proveedor, x.pago_fecha, x.pago_monto
   union all
@@ -973,7 +1029,7 @@ with f as materialized (select * from public.v_cmp_fact_factura), o as materiali
   union all
   select 'repetida', 'alta', 'Finanzas', x.oc_id, x.libro_id, x.folio, x.proveedor, round(x.falta_neto * x.total / nullif(x.neto, 0)), x.fecha, x.vence, 'Las facturas ' || x.folio || ' y ' || x.repite || ' cobran la misma guía',
          'La guía ' || array_to_string(x.guias, ', ') || ' trajo ' || public.fn_cmp_miles(coalesce(x.cmp_uds, 0)) || ' unidades y entre las dos cobran más.' || coalesce((select p.txt from plazo p where p.libro_id = x.libro_id), ''), 'Pedir la nota de crédito de una de las dos'
-    from f x where x.repite is not null and x.falta > 0
+    from f x where x.recepcion = 'repetida'
   union all
   select 'oc_anulada', 'alta', 'Abastecimiento', x.oc_id, x.libro_id, x.folio, x.proveedor, x.total, x.fecha, x.vence, 'La factura ' || x.folio || ' está en la ' || x.oc_id || ', que quedó ' || coalesce(x.oc_estado, 'eliminada'), 'Cobra $' || public.fn_cmp_miles(x.total) || ' con IVA.' || coalesce((select p.txt from plazo p where p.libro_id = x.libro_id), ''), 'Pasarla a la OC que corresponde o reclamarla'
     from f x where x.oc_anulada
@@ -993,9 +1049,9 @@ with f as materialized (select * from public.v_cmp_fact_factura), o as materiali
   -- Facturada sin que la OC esté aprobada, o con un cambio que falta aprobar
   select 'sin_aprobar', case when not o.cambio_sin_aprobar or min(f.vence) <= h.d + 10 then 'alta' else 'media' end, 'Dirección', o.oc_id, null::uuid, string_agg(f.folio, ', ' order by f.folio), f.proveedor, sum(f.total), max(f.fecha), min(f.vence),
          case when o.cambio_sin_aprobar then 'La ' || o.oc_id || ' tiene un cambio sin aprobar y ya se facturó' else 'Ya facturaron la ' || o.oc_id || ', que sigue en ' || o.estado end,
-         case when count(*) = 1 then 'Factura ' else 'Facturas ' end || string_agg(f.folio, ', ' order by f.folio) || ' por $' || public.fn_cmp_miles(sum(f.total)) || ' con IVA.' || case when o.cambio_sin_aprobar then coalesce(' Falta la aprobación de ' || max(f.cambio_falta) || '.', '') || ' Mientras tanto no se pagan.' else '' end || coalesce((select p.txt from plazo p where p.libro_id = (array_agg(f.libro_id order by f.fecha desc))[1]), ''),
+         case when count(*) = 1 then 'Factura ' else 'Facturas ' end || string_agg(f.folio, ', ' order by f.folio) || ' por $' || public.fn_cmp_miles(sum(f.total)) || ' con IVA.' || case when o.cambio_sin_aprobar then coalesce(' Falta la aprobación de ' || max(f.pend_falta) || '.', '') || ' Mientras tanto no se pagan.' else '' end || coalesce((select p.txt from plazo p where p.libro_id = (array_agg(f.libro_id order by f.fecha desc))[1]), ''),
          case when o.cambio_sin_aprobar then 'Aprobar el cambio o rechazarlo' else 'Aprobar la OC o devolver la factura' end
-    from f join o on o.oc_id = coalesce(f.oc_id, f.sug_oc), hoy h where (o.estado in ('Pend. Dir. Negocios', 'Proyectar costeo', 'Pend. Dir. Finanzas') and o.uds_rec < o.uds_ped) or (o.cambio_sin_aprobar and f.pago in ('sin_pagar', 'parcial')) group by o.oc_id, o.estado, o.cambio_sin_aprobar, f.proveedor, h.d
+    from f join o on o.oc_id = coalesce(f.oc_pend, f.oc_id, f.sug_oc), hoy h where (o.estado in ('Pend. Dir. Negocios', 'Proyectar costeo', 'Pend. Dir. Finanzas') and o.uds_rec < o.uds_ped) or (o.cambio_sin_aprobar and f.pago in ('sin_pagar', 'parcial')) group by o.oc_id, o.estado, o.cambio_sin_aprobar, f.proveedor, h.d
   union all
   select 'exceso', 'media', 'Dirección', o.oc_id, null, null, o.proveedor, o.exceso_neto, o.ultima_rec, null, case when o.por_plata then 'Llegó y se facturó más de lo aprobado en la ' || o.oc_id else 'Llegaron y se facturaron ' || public.fn_cmp_miles(o.exceso) || ' unidades más que las aprobadas en la ' || o.oc_id end,
          case when o.por_plata then 'La OC es por $' || public.fn_cmp_miles(o.neto_oc) || ' neto y van $' || public.fn_cmp_miles(o.neto_fact) || '.' else (select string_agg(left(i.producto, 45) || ': ' || public.fn_cmp_miles(least(i.uds_rec, i.uds_fact)) || ' de ' || public.fn_cmp_miles(i.uds_ped), ' · ' order by (least(i.uds_rec, i.uds_fact) - i.uds_ped) * i.costo desc) from it i where i.oc_id = o.oc_id and least(i.uds_rec, i.uds_fact) > i.uds_ped) || '.' end, 'Aprobar el exceso o devolverlo'
@@ -1459,7 +1515,7 @@ begin
     execute format('drop policy if exists %I on public.%I', t || '_lectura', t);
     execute format('create policy %I on public.%I for select to authenticated using (true)', t || '_lectura', t);
   end loop;
-  foreach t in array array['v_cmp_fact_oc_producto', 'v_cmp_fact_oc_de', 'v_cmp_fact_codigo', 'v_cmp_fact_doc', 'v_cmp_fact_saldo', 'v_cmp_fact_recibido', 'v_cmp_fact_oc_item', 'v_cmp_fact_oc', 'v_cmp_fact_factura', 'v_cmp_fact_proveedor', 'v_cmp_fact_aviso'] loop
+  foreach t in array array['v_cmp_fact_oc_producto', 'v_cmp_fact_oc_de', 'v_cmp_fact_codigo', 'v_cmp_fact_doc', 'v_cmp_fact_saldo', 'v_cmp_fact_recibido', 'v_cmp_fact_reparto', 'v_cmp_fact_oc_item', 'v_cmp_fact_oc', 'v_cmp_fact_factura', 'v_cmp_fact_proveedor', 'v_cmp_fact_aviso'] loop
     execute format('revoke all on public.%I from anon, authenticated', t);
     execute format('grant select on public.%I to authenticated, service_role', t);
   end loop;
