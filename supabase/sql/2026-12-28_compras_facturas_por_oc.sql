@@ -514,7 +514,7 @@ with f as materialized (
       or exists (select 1 from jsonb_array_elements(b.detalle) e join public.oc_items i on i.oc_id = f.oc_id and upper(btrim(i.sku)) = upper(btrim(e->>'sku')))
    group by 1
 ), j as (
-  select f.*, o.estado oc_estado, o.por_repartir oc_falta, o.uds_rec oc_uds_rec, o.uds_fact oc_uds_fact, o.uds_ped oc_uds_ped, coalesce(o.por_plata, false) por_plata,
+  select f.*, o.estado oc_estado, o.por_repartir oc_falta, o.uds_rec oc_uds_rec, o.uds_fact oc_uds_fact, o.uds_ped oc_uds_ped, coalesce(o.por_plata, false) por_plata, case when o.detalle and o.cruzadas = 0 then o.fact_sin_rec end oc_falta_exacta, o.fact_sin_rec_neto oc_falta_neto, o.neto_rec oc_neto_rec,
          case when f.lectura = 'leida' then f.uds else round(f.neto * o.uds_ped / nullif(o.neto_oc, 0)) end uds_e,
          case when cmp.ocs is null or f.oc_id is null or f.oc_id = any(cmp.ocs) then cmp.uds end cmp_uds, cmp.via, cmp.fecha cmp_fecha, cmp.ocs cmp_ocs, cmp.rec_ids, cmp.compartida,
          log.uds log_uds, log.fecha log_fecha, log.oc_id log_oc, bs.uds bs_uds, bs.n bs_n, bs.fecha bs_fecha, bs.sucursal bs_sucursal
@@ -526,11 +526,14 @@ with f as materialized (
 ), m as (
   select k.*, coalesce(sum(k.tope) over (partition by k.oc_id order by k.orden, k.fecha desc, k.folio desc rows between unbounded preceding and 1 preceding), 0) antes from k
 ), n as (
-  select m.*, case when m.oc_id is not null then least(m.tope, greatest(coalesce(m.oc_falta, 0) - m.antes, 0)) when m.cmp_uds is not null then m.tope end falta from m
+  -- Si la OC se compara por monto, un resto bajo la tolerancia (1 %) no es una falta
+  select m.*, case when m.oc_id is not null and m.por_plata and x.resto * m.neto / nullif(m.uds_e, 0) <= 0.01 * m.oc_neto_rec + 1000 then 0 when m.oc_id is not null then x.resto when m.cmp_uds is not null then m.tope end falta
+    from m cross join lateral (select least(m.tope, greatest(coalesce(m.oc_falta, 0) - m.antes, 0)) resto) x
 )
 select n.libro_id, n.id_bsale, n.folio, n.tipo, n.fecha, n.vence, n.rut, n.proveedor, n.proveedor_id, n.neto, n.total, n.oc_id, n.oc_match, n.oc_estado, n.url_pdf, n.lectura, n.oc_texto, n.oc_citada, n.guias, n.notas_ped,
        n.uds, n.n_lineas, n.englobada, n.nc_neto, n.nc_folios, n.via, n.cmp_uds, n.cmp_fecha, n.cmp_ocs, n.rec_ids, n.log_uds, n.log_fecha, n.log_oc, n.bs_uds, n.bs_n, n.bs_fecha, n.bs_sucursal, n.oc_uds_ped, n.oc_uds_rec, n.oc_uds_fact,
-       n.falta, round(coalesce(n.falta, 0) * n.neto / nullif(n.uds_e, 0)) falta_neto, n.por_plata, c.calce_producto, c.calce_precio, coalesce(c.sobreprecio, 0) sobreprecio, n.bsale_at,
+       -- Si esta factura explica sola lo que falta en la OC, vale lo que valen esos productos; si no, el promedio de la factura
+       n.falta, case when n.falta > 0 and n.falta = n.oc_falta_exacta then least(round(n.oc_falta_neto), n.neto) else round(coalesce(n.falta, 0) * n.neto / nullif(n.uds_e, 0)) end falta_neto, n.por_plata, c.calce_producto, c.calce_precio, coalesce(c.sobreprecio, 0) sobreprecio, n.bsale_at,
        -- Guía mal digitada: en la OC hay un envío que ninguna factura cita y que cambia en un solo dígito
        case when n.cmp_uds is null and n.oc_id is not null then (select r.numero_doc from rec r, unnest(n.guias) g, unnest(r.docs) d
            where r.origen = 'compras' and r.oc_id = n.oc_id and length(g) = length(d) and length(g) >= 4 and (select count(*) from generate_series(1, length(g)) k where substr(g, k, 1) <> substr(d, k, 1)) = 1
