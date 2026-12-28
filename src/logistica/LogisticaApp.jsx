@@ -119,6 +119,8 @@ import InvAjusteRespaldo from './InvAjusteRespaldo.jsx'
 import InvCorregirFecha, { leerMetaBD, hoyCL, fmtFechaCL, AVISO_FECHA_EXCEL } from './InvCorregirFecha.jsx'
 import { enLotes, aplicarFotoEnVivo } from './invTomaNativa.js'
 import { sincronizarStockBsale, leerFotoBsale } from './invFotoBsale.js'
+import { useAlertasReparto, AlertaReparto, LineaSugerido, EstadoAlertas, ModalAlertas, AlertasSolicitud, registrosAlertas, colorAlerta } from './AlertasReparto.jsx'
+import { registroAlertas } from './alertasReparto.js'
 import InvAnular, { anularInventario, restaurarInventario, esAdminLog, tieneRespaldoBsale } from './InvAnular.jsx'
 import InvDocumentos, { subirDocumento } from './InvDocumentos.jsx'
 import { useCierreDocumental, InvCierreResumen } from './InvCierre.jsx'
@@ -130,8 +132,6 @@ import { leerToma, resolverDocumento, categoriaDe, lineasDesdeFoto, FORMA_AB, FO
 import { traerTodas } from '../paginar'
 import { calcVtaDiaria, calcVtaDiariaHist, PARAMS_CALC_DEFAULT, SUCS_MODO_RECIENTE } from './demandaDiaria.js'
 import VincularOCPanel from './VincularRecepcionOC.jsx'
-import { useAlertasReparto, AlertaReparto, LineaSugerido, EstadoAlertas, ModalAlertas, AlertasSolicitud, registrosAlertas, colorAlerta } from './AlertasReparto.jsx'
-import { registroAlertas } from './alertasReparto.js'
 // ── Librerías pesadas — lazy load bajo demanda ────────────────────────────
 // jsPDF (~500KB) + autotable (~100KB) + XLSX (~800KB) = ~1.4MB que NO se cargan
 // al iniciar la app. Solo se descargan la primera vez que el usuario genera un
