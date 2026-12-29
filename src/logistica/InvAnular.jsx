@@ -19,7 +19,7 @@
 // SQL: supabase/sql/2026-12-04_logistica_inv_anulacion.sql
 // ═══════════════════════════════════════════════════════════════════════════
 
-import React, { useState } from 'react'
+import React, { useState, useEffect } from 'react'
 import { supabase } from '../supabase'
 
 export const MIN_MOTIVO = 15
@@ -37,6 +37,45 @@ const etqEstado = e => ETQ_ESTADO[e] || e || '—'
 
 /** Administrador de Logística real (no simulado con "ver como"). */
 export const esAdminLog = cu => cu?.rol === 'admin' && !cu?._simulado
+
+// ── Inventario cerrado: solo el Director de Operaciones (JP, 15-12-2026) ──
+// Anular, restaurar, corregir la fecha o eliminar adjuntos de un inventario
+// CERRADO lo hace una sola persona: el usuario guardado en config_sistema
+// (clave log_inv_director_id). Sin esa clave, la regla no aplica y decide el
+// rol admin, como antes. La base impone lo mismo en fn_inv_anular / fn_inv_restaurar.
+// SQL: supabase/sql/2026-12-15_logistica_inv_cerrado_director.sql
+export const CLAVE_DIRECTOR_INV = 'log_inv_director_id'
+export const MSG_SOLO_DIRECTOR = 'Un inventario cerrado solo lo anula, restaura o corrige el Director de Operaciones.'
+
+/** Id del usuario Director de Operaciones, o null si no está configurado. */
+export async function leerDirectorInv(sb = supabase) {
+  const { data, error } = await sb.from('config_sistema').select('valor').eq('clave', CLAVE_DIRECTOR_INV).maybeSingle()
+  if (error) throw new Error(error.message)
+  return String(data?.valor || '').trim() || null
+}
+
+/** undefined mientras carga; después el id del Director o null. */
+export function useDirectorInv() {
+  const [id, setId] = useState(undefined)
+  useEffect(() => {
+    let vivo = true
+    leerDirectorInv().then(v => { if (vivo) setId(v) }).catch(() => { if (vivo) setId(undefined) })
+    return () => { vivo = false }
+  }, [])
+  return id
+}
+
+/** ¿Puede actuar sobre un inventario cerrado? dirId undefined (sin cargar) = no. */
+export const puedeSobreCerrado = (cu, dirId) =>
+  esAdminLog(cu) && dirId !== undefined && (!dirId || cu?.id === dirId)
+
+/** ¿El inventario está cerrado, o anulado desde cerrado? */
+export const esCerradoInv = inv => inv?.estado === 'CERRADO' ||
+  (inv?.estado === 'ANULADO' && (inv.estado_antes_anulacion || 'CERRADO') === 'CERRADO')
+
+/** ¿Anular o restaurar este inventario es solo del Director? Las cargas históricas
+ *  reemplazadas por el importador (y deshacer ese reemplazo) siguen siendo del rol admin. */
+export const requiereDirector = inv => esCerradoInv(inv) && !(inv?.estado === 'ANULADO' && inv.reemplazado_por)
 
 /** ¿Tiene ajuste o consumo BSALE registrado? Esos no se anulan: se reemplazan. */
 export const tieneRespaldoBsale = inv => !!(inv && (
@@ -74,6 +113,8 @@ export async function anularInventario({ inv, cu, motivo, reemplazadoPor = null,
   if (!inv?.id) throw new Error('No se encontró el inventario.')
   if (!esAdminLog(cu)) throw new Error('Solo un administrador de Logística puede anular inventarios.')
   if (inv.estado === 'ANULADO') throw new Error('El inventario ya está anulado.')
+  if (inv.estado === 'CERRADO' && !reemplazadoPor && !puedeSobreCerrado(cu, await leerDirectorInv(sb)))
+    throw new Error(MSG_SOLO_DIRECTOR)
   const mot = String(motivo || '').trim()
   if (mot.length < MIN_MOTIVO)
     throw new Error(`Escribe el motivo de la anulación (al menos ${MIN_MOTIVO} caracteres).`)
@@ -95,6 +136,7 @@ export async function restaurarInventario({ inv, cu, motivo, sb = supabase }) {
   if (!inv?.id) throw new Error('No se encontró el inventario.')
   if (!esAdminLog(cu)) throw new Error('Solo un administrador de Logística puede restaurar inventarios.')
   if (inv.estado !== 'ANULADO') throw new Error('El inventario no está anulado.')
+  if (requiereDirector(inv) && !puedeSobreCerrado(cu, await leerDirectorInv(sb))) throw new Error(MSG_SOLO_DIRECTOR)
   const mot = String(motivo || '').trim()
   if (mot.length < MIN_MOTIVO)
     throw new Error(`Escribe el motivo de la restauración (al menos ${MIN_MOTIVO} caracteres).`)
@@ -133,9 +175,10 @@ export default function InvAnular({ inv, cu, onCambio }) {
   const [motivo, setMotivo]       = useState('')
   const [error, setError]         = useState('')
   const [guardando, setGuardando] = useState(false)
+  const dirId = useDirectorInv()
 
   if (!inv?.id) return null
-  const admin   = esAdminLog(cu)
+  const admin   = requiereDirector(inv) ? puedeSobreCerrado(cu, dirId) : esAdminLog(cu)
   const anulado = inv.estado === 'ANULADO'
   if (!anulado && !admin) return null
 

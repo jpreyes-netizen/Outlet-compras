@@ -41,6 +41,9 @@ const COSTO_MIN = 10
 const num = v => (v === null || v === undefined || v === '' ? null : Number(v))
 const n0 = v => Number(v) || 0
 const kSku = s => String(s ?? '').trim().toUpperCase()
+const sinTilde = s => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+/** Categoría para comparar: sin tildes, sin espacios repetidos y en mayúsculas. */
+const kCat = s => sinTilde(s).replace(/\s+/g, ' ').trim().toUpperCase()
 const cmp = new Intl.Collator('es', { numeric: true, sensitivity: 'base' })
 
 /** Categoría (planilla) de una línea: su tipo de producto, en mayúsculas. */
@@ -48,9 +51,17 @@ export const categoriaDe = d => String(d?.tipo_producto ?? '').trim().toUpperCas
 
 export const costoDe = d => (n0(d?.costo_unitario) > 0 ? n0(d.costo_unitario) : n0(d?.precio_costo_ref))
 
+/**
+ * Tolerancias que rigen (F7). Se editan en Configuración; al abrir un documento
+ * que ya partió se usan las que quedaron guardadas en él.
+ */
+let toleranciasVigentes = UMBRAL_ABC
+export const usarTolerancias = t => { toleranciasVigentes = t && t.D ? t : UMBRAL_ABC }
+export const tolerancias = () => toleranciasVigentes
+
 /** ¿La diferencia entre la cantidad y la foto supera la tolerancia de su clase? */
-export function fueraDeTolerancia(d, cantidad) {
-  const u = UMBRAL_ABC[d?.cat_abcd] || UMBRAL_ABC.D
+export function fueraDeTolerancia(d, cantidad, tol = toleranciasVigentes) {
+  const u = tol[d?.cat_abcd] || tol.D
   const dif = Math.abs(n0(cantidad) - n0(d?.stock_sistema))
   if (dif > u.uds) return true
   const costo = costoDe(d)
@@ -241,27 +252,49 @@ export function resumenFoto(lineas = []) {
   return r
 }
 
+/** Margen del valor de la foto contra el reporte de BSALE, en pesos (B1). */
+export const TOLERANCIA_VALOR = 1
+
 /**
- * Compara los totales de la foto con los del reporte de stock de BSALE que
- * digita el jefe de bodega. SKU con stock y unidades deben ser iguales. El
- * valor admite el redondeo de costos: el documento guarda el costo unitario
- * en pesos enteros, así que puede diferir hasta $0,50 por unidad.
+ * Compara los totales de la foto con los del reporte de stock de BSALE. SKU con
+ * stock y unidades deben ser iguales; el valor, con un margen de $1: la foto
+ * se valoriza con el costo del mismo reporte, con decimales.
  */
 export function cuadraFoto(resumen, bsale = {}) {
   const dSku = num(bsale.skuConStock) === null ? null : resumen.skuConStock - Number(bsale.skuConStock)
   const dUds = num(bsale.unidades) === null ? null : resumen.unidades - Number(bsale.unidades)
   const dVal = num(bsale.valor) === null ? null : resumen.valor - Number(bsale.valor)
-  const tolValor = Math.max(1, Math.ceil(Math.abs(resumen.unidades) * 0.5))
+  const tolValor = TOLERANCIA_VALOR
   const okSku = dSku === 0, okUds = dUds === 0
   const okVal = dVal === null ? null : Math.abs(dVal) <= tolValor
   return { dSku, dUds, dVal, okSku, okUds, okVal, tolValor, cuadra: okSku && okUds && okVal === true }
 }
 
+/** Categorías que cuenta el documento; null en un general, que cuenta todas. */
+export function categoriasDelDocumento(inv = {}) {
+  if (inv?.tipo_inventario !== 'CICLICO') return null
+  const cats = inv.categorias_asignadas?.length ? inv.categorias_asignadas : [inv.categoria_asignada]
+  const limpias = cats.map(c => String(c ?? '').trim()).filter(Boolean)
+  return limpias.length ? limpias : null
+}
+
+/**
+ * SKU con stock en BSALE que faltan en el documento y le corresponden: en un
+ * general, todos menos los servicios; en un cíclico, los de sus categorías. Un
+ * cíclico parcial cuenta solo los productos elegidos: no se le agrega nada.
+ */
+export function faltantesDelDocumento(nuevas = [], inv = {}) {
+  if (leerToma(inv?.toma).alcance?.tipo === 'PARCIAL') return []
+  const cats = categoriasDelDocumento(inv)
+  const set = cats ? new Set(cats.map(kCat)) : null
+  return (nuevas || []).filter(l => seInventaria(l) && (!set || set.has(kCat(l.tipo_producto))))
+}
+
 /**
  * Líneas que hay que agregar al documento porque BSALE tiene stock de un SKU
- * que no está en él (general). Toma nombre, categoría y costo del maestro de
- * la bodega; si no está, del catálogo de la app Inventario; si tampoco, queda
- * con el SKU como nombre y sin categoría.
+ * que no está en él. Toma nombre, categoría y costo del maestro de la bodega;
+ * si no está, del catálogo de la app Inventario; si tampoco, queda con el SKU
+ * como nombre y sin categoría.
  */
 export function lineasDesdeFoto(fueraDelDoc = [], maestro = [], catalogo = []) {
   const m = new Map((maestro || []).map(p => [kSku(p.sku), p]))
@@ -312,39 +345,106 @@ export function resumenCategorias(lineas = [], toma = null) {
   })
 }
 
-// ── R6 · Ajuste para BSALE ────────────────────────────────────────────
+// ── R6 y D1 · Ajuste para BSALE ───────────────────────────────────────
 /**
- * Filas del ajuste que se ingresa en BSALE, por diferencia y no por total.
- * ajuste = conteo − foto. Si se entrega el stock actual de BSALE y cambió
- * desde la foto (hubo una venta, recepción o traspaso durante el conteo), la
- * fila queda marcada y el ajuste se calcula sobre el stock actual.
- * Solo líneas con cantidad oficial; las que tienen reconteo pendiente van en
+ * Filas del ajuste que se ingresa en BSALE, por diferencia y no por total:
+ * ajuste = conteo − foto. Usa solo la foto guardada y lo digitado, nunca el
+ * stock de este minuto: una venta posterior al conteo ya está descontada en
+ * BSALE y restarla otra vez deja mal el ajuste (foto 100, conteo 98 y 3
+ * vendidas después: el ajuste es −2, no +1). Los movimientos entre la foto y
+ * el conteo se resuelven antes, con la marca "con movimiento" (F8).
+ * Solo líneas con cantidad final; las que tienen reconteo pendiente van en
  * `pendientes` y no se exportan.
  */
-export function ajusteBsale(lineas = [], actual = null) {
-  const act = actual instanceof Map ? actual : null
+export function ajusteBsale(lineas = []) {
   const filas = [], pendientes = []
   for (const d of lineas || []) {
     if (!d) continue
+    if (esReconteoPendiente(d)) { pendientes.push(d); continue }
     const fisico = num(d.stock_fisico)
-    if (d.requiere_reconteo && !d.reconteo_completado) { pendientes.push(d); continue }
     if (fisico === null) continue
     const foto = n0(d.stock_sistema)
-    const hoy = act && act.has(kSku(d.sku)) ? n0(act.get(kSku(d.sku))) : null
-    const cambio = hoy !== null && hoy !== foto
-    const ajuste = fisico - (cambio ? hoy : foto)
-    if (ajuste === 0 && !cambio) continue
+    const ajuste = fisico - foto
+    if (ajuste === 0) continue
+    const costo = costoDe(d)
     filas.push({
-      sku: d.sku, producto: d.producto, categoria: categoriaDe(d), clase: d.cat_abcd || '',
-      foto, conteo: fisico, diferencia: fisico - foto,
-      stockBsale: hoy, cambio, ajuste,
-      tipo: ajuste > 0 ? 'Recepción de stock (sobrante)' : ajuste < 0 ? 'Consumo de stock (faltante)' : 'Sin ajuste',
-      costo: costoDe(d), monto: Math.round(Math.abs(ajuste) * costoDe(d)),
+      id: d.id, sku: d.sku, producto: d.producto, categoria: categoriaDe(d), clase: d.cat_abcd || '',
+      foto, conteo: fisico, ajuste,
+      tipo: ajuste > 0 ? 'Recepción de stock (sobrante)' : 'Consumo de stock (faltante)',
+      costo, monto: Math.round(Math.abs(ajuste) * costo),
       causa: String(d.observacion || '').trim(),
     })
   }
   filas.sort((x, y) => cmp.compare(x.categoria, y.categoria) || cmp.compare(x.producto || '', y.producto || ''))
   return { filas, pendientes }
+}
+
+/** Reconteo marcado (obligatorio o pedido a mano) que todavía no se digita. */
+export const esReconteoPendiente = d => !!d?.requiere_reconteo && !d?.reconteo_completado
+
+/** Reconteos por digitar del documento, sin las excepciones (C2). */
+export function reconteosPendientes(lineas = [], toma = null) {
+  const exc = leerToma(toma).excepciones
+  return (lineas || []).filter(d => d && !exc[d.id] && esReconteoPendiente(d))
+}
+
+/** Por qué la línea está en reconteo, sin revelar cantidades (el reconteo es ciego). */
+export function motivoReconteo(d, toma = null) {
+  if (leerToma(toma).movimientos?.[d?.id]) return 'Se movió durante el conteo'
+  if (num(d?.stock_fisico) === null) return num(d?.contador1_cantidad) !== null && num(d?.contador2_cantidad) !== null ? 'A y B no coinciden' : 'Sin cantidad final'
+  if (fueraDeTolerancia(d, d.stock_fisico)) return 'Obligatorio: supera la tolerancia'
+  return d?.reconteo_solicitado_por ? `Lo pidió ${d.reconteo_solicitado_por}` : 'Pedido por el jefe de bodega'
+}
+
+/**
+ * Cantidad escrita a mano → número; null si está vacía, NaN si no se entiende.
+ * "1.250" son mil doscientas cincuenta (punto de miles) y "1,5" es uno y medio.
+ */
+export function leerCantidad(texto) {
+  const s = String(texto ?? '').trim()
+  if (s === '') return null
+  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(s)) return Number(s.replace(/\./g, '').replace(',', '.'))
+  return Number(s.replace(',', '.'))
+}
+
+/** Diferencia de una línea con cantidad final (conteo − foto); null si todavía no la tiene. */
+export const diferenciaDe = d => (num(d?.stock_fisico) === null ? null : num(d.stock_fisico) - n0(d?.stock_sistema))
+
+/** Deja la diferencia de cada línea igual a la que calcula la base (conteo − foto). No toca las que ya están bien. */
+export const recalcularDiferencias = (lineas = []) => (lineas || []).map(d => {
+  const x = diferenciaDe(d)
+  return num(d?.diferencia) === x ? d : { ...d, diferencia: x }
+})
+
+/** ¿La línea tiene diferencia? Una diferencia 0 cuadra: no es sobrante ni se recuenta (C1). */
+export const conDiferencia = d => { const x = diferenciaDe(d); return x !== null && x !== 0 }
+
+/** Líneas con diferencia que el jefe puede mandar a recontar: ni marcadas ni ya recontadas (C1). */
+export function diferenciasSinRecontar(lineas = [], toma = null) {
+  const exc = leerToma(toma).excepciones
+  return (lineas || []).filter(d => d && !exc[d.id] && conDiferencia(d) && !d.requiere_reconteo && !d.reconteo_completado)
+}
+
+// ── F8 · Movimientos entre la foto y la conciliación ──────────────────
+/**
+ * SKU del documento cuyo stock en BSALE cambió desde la foto (venta, traspaso
+ * o recepción mientras se contaba). Se revisa una sola vez, al pasar a
+ * Conciliación. La línea se compara contra el stock nuevo y se recuenta: no se
+ * sabe si el movimiento fue antes o después de contarla.
+ * actual = Map SKU → unidades en BSALE; un SKU sin dato no se toca.
+ */
+export function movimientosDesdeFoto(lineas = [], actual = null, toma = null) {
+  if (!(actual instanceof Map)) return []
+  const exc = leerToma(toma).excepciones
+  return (lineas || []).filter(d => d && !exc[d.id] && actual.has(kSku(d.sku)) && n0(actual.get(kSku(d.sku))) !== n0(d.stock_sistema))
+    .map(d => ({ id: d.id, sku: d.sku, producto: d.producto, foto: n0(d.stock_sistema), actual: n0(actual.get(kSku(d.sku))) }))
+}
+
+/** Stock por SKU a partir de las filas {sku, qty} de la foto en vivo. */
+export function mapaStock(filas = []) {
+  const m = new Map()
+  for (const f of filas || []) { const k = kSku(f?.sku); if (k) m.set(k, (m.get(k) || 0) + n0(f.qty)) }
+  return m
 }
 
 // ── R4 · Cuadrar la foto con el reporte de stock de BSALE (archivo) ────
@@ -373,6 +473,7 @@ export function leerReporteStockBsale(raw = [], codigoDe = () => null, bodega = 
   const iStock = h.findIndex(x => x.includes('stock actual')) >= 0 ? h.findIndex(x => x.includes('stock actual')) : h.findIndex(x => x.includes('stock'))
   const iValor = h.findIndex(x => x.includes('valor total'))
   const iSuc = h.findIndex(x => x === 'sucursal' || x === 'nombre sucursal')
+  const iCat = h.findIndex(x => /^tipo|categor/.test(sinTilde(x))), iProd = h.findIndex(x => /^(nombre )?(del )?producto/.test(sinTilde(x)))
   if (iStock < 0) return { error: 'No se encontró la columna de stock en el archivo.' }
   if (iSuc < 0 && codigoDe(sucB1) !== bodega)
     return { error: `El archivo es de "${sucB1 || 'una sucursal no identificada'}" y este inventario es de otra bodega.` }
@@ -384,43 +485,75 @@ export function leerReporteStockBsale(raw = [], codigoDe = () => null, bodega = 
     const suc = iSuc >= 0 ? String(r[iSuc] ?? '').trim() : sucB1
     sucursales.add(suc)
     if (codigoDe(suc) !== bodega) continue
-    const a = porSku.get(sku) || { sku, qty: 0, valor: 0 }
+    const a = porSku.get(sku) || { sku, qty: 0, valor: 0, categoria: iCat >= 0 ? categoriaDe({ tipo_producto: r[iCat] }) : null, producto: iProd >= 0 ? String(r[iProd] ?? '').trim() : '' }
     a.qty += n0(r[iStock]); a.valor += iValor >= 0 ? n0(r[iValor]) : 0
     porSku.set(sku, a)
   }
   if (!porSku.size) return { error: `El archivo no trae productos de esta bodega (trae: ${[...sucursales].slice(0, 5).join(', ') || 'ninguna'}).` }
-  return { fecha, sucursales: [...sucursales], conValor: iValor >= 0, filas: [...porSku.values()] }
+  return { fecha, sucursales: [...sucursales], conValor: iValor >= 0, conCategoria: iCat >= 0, filas: [...porSku.values()] }
 }
 
 /**
  * Compara la foto del documento con el reporte de BSALE, línea por línea.
- * Devuelve los totales del reporte, los SKU con cantidad distinta, los SKU
- * con stock en el reporte que no están en el documento y los costos de la
- * foto que no coinciden con el del reporte (valor ÷ stock).
+ * El reporte se sube completo: de sus filas se usan las de los productos del
+ * documento y, para detectar lo que falta, solo las de sus categorías (B2). Sin
+ * `categorias` (inventario general) se comparan todas.
+ * Los productos inactivos en BSALE no salen en ese reporte: si tienen stock van
+ * en `inactivos`, como aviso, y no cuentan como diferencia.
+ * Devuelve los totales de la foto y del reporte para esas filas, los SKU con
+ * cantidad distinta, los SKU con stock que no están en el documento, los costos
+ * que hay que llevar a la foto (valor ÷ stock, con decimales) y las líneas con
+ * stock que en BSALE no tienen costo.
  */
-export function compararFotoConReporte(lineas = [], filas = []) {
-  const rep = new Map((filas || []).map(f => [kSku(f.sku), f]))
-  const enDoc = new Set()
-  const difs = [], costos = []
+export function compararFotoConReporte(lineas = [], filas = [], { categorias = null, inactivos = null, soloDocumento = false } = {}) {
+  const enDoc = new Set((lineas || []).map(d => kSku(d?.sku)).filter(Boolean))
+  const cats = categorias && categorias.length ? new Set(categorias.map(kCat)) : null
+  const excluidas = new Set(CATEGORIAS_EXCLUIDAS.map(kCat))
+  const delDoc = (filas || []).filter(f => enDoc.has(kSku(f.sku))
+    || (!soloDocumento && !excluidas.has(kCat(f.categoria)) && (!cats || f.categoria == null || cats.has(kCat(f.categoria)))))
+  const rep = new Map(delDoc.map(f => [kSku(f.sku), f]))
+  const difs = [], costos = [], sinCosto = [], inactivosConStock = [], comparadas = []
+  let valorSinCosto = 0
   for (const d of lineas || []) {
     const k = kSku(d?.sku)
     if (!k) continue
-    enDoc.add(k)
     const f = rep.get(k)
     const b = f ? n0(f.qty) : 0
-    if (n0(d.stock_sistema) !== b) difs.push({ id: d.id, sku: d.sku, producto: d.producto, foto: n0(d.stock_sistema), bsale: b })
-    if (f && b > 0 && n0(f.valor) > 0) {
-      const c = Math.round(f.valor / b)
-      if (c !== Math.round(costoDe(d))) costos.push({ id: d.id, sku: d.sku, antes: Math.round(costoDe(d)), ahora: c })
-    }
+    if (!f && inactivos?.has(k)) { if (n0(d.stock_sistema) !== 0) inactivosConStock.push(d); continue }
+    comparadas.push(d)
+    if (n0(d.stock_sistema) !== b) difs.push({ id: d.id, sku: d.sku, producto: d.producto, categoria: categoriaDe(d), foto: n0(d.stock_sistema), bsale: b })
+    if (!f || b === 0) continue
+    const c = costoExacto(f.valor, b)
+    if (c > 0) { if (Math.abs(c - costoDe(d)) > 1e-6) costos.push({ id: d.id, sku: d.sku, antes: costoDe(d), ahora: c }) }
+    else if (costoDe(d) > 0) { sinCosto.push(d); valorSinCosto += b * costoDe(d) }
   }
-  const fueraDelDoc = (filas || []).filter(f => n0(f.qty) > 0 && !enDoc.has(kSku(f.sku))).map(f => ({ sku: f.sku, qty: n0(f.qty) }))
+  const fueraDelDoc = delDoc.filter(f => n0(f.qty) > 0 && !enDoc.has(kSku(f.sku)))
+    .map(f => ({ sku: f.sku, producto: f.producto || '', categoria: f.categoria || '', qty: n0(f.qty), valor: n0(f.valor) }))
   const reporte = {
-    skuConStock: (filas || []).filter(f => n0(f.qty) > 0).length,
-    unidades: (filas || []).reduce((s, f) => s + n0(f.qty), 0),
-    valor: Math.round((filas || []).reduce((s, f) => s + n0(f.valor), 0)),
+    skuConStock: delDoc.filter(f => n0(f.qty) > 0).length,
+    unidades: delDoc.reduce((s, f) => s + n0(f.qty), 0),
+    valor: Math.round(delDoc.reduce((s, f) => s + n0(f.valor), 0)),
   }
-  return { reporte, difs, fueraDelDoc, costos }
+  return {
+    reporte, foto: resumenFoto(comparadas), difs, fueraDelDoc, costos, sinCosto, valorSinCosto: Math.round(valorSinCosto),
+    inactivos: inactivosConStock, filasUsadas: delDoc.length, filasReporte: (filas || []).length,
+  }
+}
+
+/** Cuadratura del valor, sin contar lo que BSALE tiene sin costo (la foto lo valoriza con el maestro). */
+export function cuadraValor(c) {
+  const dif = n0(c?.foto?.valor) - n0(c?.reporte?.valor) - n0(c?.valorSinCosto)
+  return { dif, ok: Math.abs(dif) <= TOLERANCIA_VALOR }
+}
+
+/** Costo unitario del reporte (valor ÷ stock) con 6 decimales: en 100.000 unidades el error queda bajo $0,1. */
+export const costoExacto = (valor, unidades) => Math.round(n0(valor) / n0(unidades) * 1e6) / 1e6
+
+/** Resultado de la cuadratura: 'cuadra', 'cantidades' (hay diferencias de stock) o 'fecha' (reporte de otro día). */
+export function resultadoCuadratura(cmpReporte, fechaReporte, hoy) {
+  if (!cmpReporte) return null
+  if (fechaReporte && fechaReporte !== hoy) return 'fecha'
+  return cmpReporte.difs.length || cmpReporte.fueraDelDoc.length ? 'cantidades' : 'cuadra'
 }
 
 // ── Ajustes del ensayo del 15-12-2026 (Christian Reyes) ────────────────
@@ -494,6 +627,3 @@ export function seInventaria(prod, { excluidas = CATEGORIAS_EXCLUIDAS, inactivos
   if (inactivos && inactivos.has(kSku(prod?.sku)) && n0(prod?.stock_actual) <= 0) return false
   return true
 }
-
-/** Umbrales de auditoría (R9). En conteos chicos el % de productos con error no sirve. */
-export const UMBRAL_AUDITORIA = { pctPerdida: 0.5, pctSkuError: 5, difClaseA: 500000, minProductos: 20, perdidaChico: 100000 }

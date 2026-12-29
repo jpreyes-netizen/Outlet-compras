@@ -77,29 +77,24 @@ export function InvCierrePanel({ inv, detalles = [], docs = [] }) {
         Respaldos e informe que pide el Director de Operaciones para cada inventario cerrado. Cada archivo se sube abajo eligiendo qué contiene;
         un mismo PDF puede respaldar varias cosas (botón «Contiene»).
       </div>
-      <table style={{ width:'100%', borderCollapse:'collapse' }}>
-        <tbody>
+      <div>
           {e.items.map(it => (
-            <tr key={it.k}>
-              <td style={{ width:22, padding:'4px 0', verticalAlign:'top', fontWeight:800, fontSize:13,
-                color:!it.aplica ? K.slate : it.ok ? K.verde : K.rojo }}>{!it.aplica ? '–' : it.ok ? '✓' : '✗'}</td>
-              <td style={{ padding:'4px 8px 4px 0', fontSize:12, color:it.aplica ? K.ink : K.slate, verticalAlign:'top', width:'42%' }}>{it.l}</td>
-              <td style={{ padding:'4px 0', fontSize:11.5, color:K.slate, verticalAlign:'top' }}>
+            <div key={it.k} style={{ display:'flex', flexWrap:'wrap', gap:'0 10px', padding:'4px 0' }}>
+              <span style={{ flex:'2 1 240px', display:'flex', fontSize:12, color:it.aplica ? K.ink : K.slate }}>
+                <strong style={{ width:22, flexShrink:0, fontSize:13, color:!it.aplica ? K.slate : it.ok ? K.verde : K.rojo }}>{!it.aplica ? '–' : it.ok ? '✓' : '✗'}</strong>{it.l}</span>
+              <span style={{ flex:'3 1 240px', minWidth:0, overflowWrap:'anywhere', paddingLeft:22, boxSizing:'border-box', fontSize:11.5, color:K.slate }}>
                 {!it.aplica ? `No aplica: ${it.motivo}`
                   : it.k === 'comprobantes'
                     ? (it.ok ? `Registrados en "Respaldo del ajuste"${it.at ? ` · ${fmtFH(it.at)}` : ''}` : `Falta registrar en "Respaldo del ajuste": ${it.falta.join(' y ')}`)
+                    : it.ok && !it.archivos.length ? `${it.fuente} · ${fmtFH(it.at)}`
                     : it.ok
                       ? `${it.archivos[0].nombre || 'archivo'}${it.archivos.length > 1 ? ` (+${it.archivos.length - 1})` : ''} · ${fmtFH(it.at)}`
-                      : `Falta. Súbelo abajo eligiendo «${CONTENIDOS[it.doc]}».`}
-                {(it.avisos || []).map(a => <div key={a} style={{ color:K.ambar, fontWeight:600 }}>⚠ {a}</div>)}
-              </td>
-            </tr>
+                      : it.k === 'informe_cierre' ? 'Falta enviarlo: se llena más arriba, en Informe de cierre.' : `Falta. Súbelo abajo eligiendo «${CONTENIDOS[it.doc]}».`}
+                {(it.avisos || []).map(a => <span key={a} style={{ display:'block', color:K.ambar, fontWeight:600 }}>⚠ {a}</span>)}
+              </span>
+            </div>
           ))}
-        </tbody>
-      </table>
-      {!e.validadoDirector && (
-        <div style={{ marginTop:6, fontSize:11, color:K.ambar, fontWeight:600 }}>⚠ Este inventario se cerró sin validación del Director de Operaciones.</div>
-      )}
+      </div>
     </div>
   )
 }

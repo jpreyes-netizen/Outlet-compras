@@ -34,6 +34,8 @@
 import { useState, useEffect, useMemo, useCallback, createContext, useContext } from 'react'
 import { supabase } from '../supabase'
 import { FONT } from './ui_compartida.jsx'
+import { eriResumen, muestraAmbas, ERI_META, ERI_MINIMO } from './invEri.js'
+import { agruparPlan, enlazar, estadoEvento, ESTADO_PLAN, TIPOS_PLAN, cumplimiento as cumplimientoPlan } from './invPlan.js'
 import { DataGrid } from '../finanzas/conciliacion/DataGrid'
 
 // ── Paleta (la misma del menú de Logística) ─────────────────────────────────
@@ -110,9 +112,9 @@ export const KPIS = [
   { k: 'mer_back', area: 'mer', rol: 'ctrl', tipo: 'n', meta: 0, tol: 3, foto: true,
     l: 'Bajas pendientes con más de 3 días', c: 'Pendientes > 3 días', falta: 'con más de 3 días sin respaldo',
     def: 'Bajas pendientes de respaldo con más de 3 días, de cualquier fecha. Se mide al momento.' },
-  { k: 'inv_eri', area: 'inv', rol: 'efect', tipo: 'pct', meta: 95, tol: 10,
+  { k: 'inv_eri', area: 'inv', rol: 'efect', tipo: 'pct', meta: ERI_META, tol: ERI_META - ERI_MINIMO,
     l: 'Exactitud de inventario', c: 'Exactitud', falta: 'líneas con diferencia',
-    def: 'Líneas contadas sin diferencia / líneas contadas, en inventarios cerrados con fecha de conteo en el período.' },
+    def: 'Líneas contadas sin diferencia / líneas contadas, en inventarios cerrados con fecha de conteo en el período. Desde enero de 2027 no cuentan las que estaban en 0 y se contaron en 0.' },
   { k: 'inv_resp', area: 'inv', rol: 'resp', tipo: 'pct', meta: 100, tol: 10,
     l: 'Ajustes BSALE respaldados', c: 'Ajustes respaldados', falta: 'inventarios con ajuste sin respaldo',
     def: 'Inventarios del período con diferencias cuyo ajuste o consumo en BSALE está respaldado / inventarios del período con diferencias.' },
@@ -122,6 +124,9 @@ export const KPIS = [
   { k: 'inv_cob', area: 'inv', rol: 'ctrl', tipo: 'n', meta: 0, tol: 2, foto: true,
     l: 'Categorías sin contar hace más de 90 días', c: 'Categorías > 90 días', falta: 'categorías sin contar',
     def: 'Categorías cuyo último inventario tiene más de 90 días o que nunca se han contado. Se mide al momento.' },
+  { k: 'inv_plan', area: 'inv', rol: 'ctrl', tipo: 'pct', meta: 90, tol: 20,
+    l: 'Conteos del plan a tiempo', c: 'Plan de conteos', falta: 'conteos del plan con atraso o sin hacer',
+    def: 'Conteos planificados cerrados que se hicieron el mismo día o el siguiente / conteos planificados cuya fecha ya pasó.' },
   { k: 'bit_tiempo', area: 'bit', rol: 'efect', tipo: 'pct', meta: 100, tol: 10,
     l: 'Bitácora enviada a tiempo', c: 'A tiempo', falta: 'días sin bitácora a tiempo',
     def: 'Días obligatorios con bitácora enviada antes del plazo / días obligatorios ya vencidos. Regla del sistema (config_sistema): lunes a sábado, plazo 09:00 del día siguiente, descontando las excepciones cargadas.' },
@@ -347,9 +352,20 @@ export async function cargarPeriodo(p, fams, codigos, conRepoTotal) {
       const aj = await traerTodo(() => enSuc(supabase.from('v_inv_ajuste_pendiente')
         .select('id,sucursal_codigo,tipo_inventario,fecha,estado_respaldo,dif_neta_clp,dif_abs_clp')
         .gte('fecha', p.desde).lte('fecha', p.hasta), codigos).order('fecha').order('id'))
-      const res = await traerPorIds(t => supabase.from('v_inv_resumen').select('inventario_id,lineas_conciliadas,lineas_cuadran').in('inventario_id', t), aj.map(r => r.id))
+      const res = await traerPorIds(t => supabase.from('v_inv_resumen').select('*').in('inventario_id', t), aj.map(r => r.id))
       const m = Object.fromEntries(res.map(r => [r.inventario_id, r]))
-      return aj.map(r => ({ ...r, conc: Number(m[r.id]?.lineas_conciliadas) || 0, cuad: Number(m[r.id]?.lineas_cuadran) || 0 }))
+      // Los cíclicos parciales se miden aparte: no suman a la exactitud, sí al respaldo de su ajuste
+      const par = new Set((await traerPorIds(t => supabase.from('log_inv_cabeceras').select('id').eq('toma->alcance->>tipo', 'PARCIAL').in('id', t), aj.map(r => r.id))).map(r => r.id))
+      return aj.map(r => { const e = eriResumen(m[r.id], r.fecha), p = par.has(r.id); return { ...r, parcial: p, conc: p ? 0 : e.base, cuad: p ? 0 : e.cuadran, eri0: !p && muestraAmbas(r.fecha) ? e.limpio : null } })
+    },
+    plan: async () => {
+      const filas = await traerTodo(() => enSuc(supabase.from('log_plan_inventarios').select('*')
+        .gte('fecha_inicio', p.desde).lte('fecha_inicio', p.hasta), codigos).order('fecha_inicio').order('id'))
+      if (!filas.length) return []
+      const invs = await traerTodo(() => enSuc(supabase.from('log_inv_cabeceras')
+        .select('id,sucursal_codigo,estado,tipo_inventario,categoria_asignada,categorias_asignadas,fecha_planificada,fecha_ejecucion_real,fecha_inicio_conteo,es_prueba,es_historico,alcance:toma->alcance')
+        .gte('fecha_planificada', sumDias(p.desde, -10)).lte('fecha_planificada', sumDias(p.hasta, 10)), codigos).order('fecha_planificada').order('id'))
+      return enlazar(agruparPlan(filas), invs).eventos.map(e => ({ ...e, sucursal_codigo: e.sucursal }))
     },
     bit: () => traerTodo(() => enSuc(supabase.from('v_log_bit_cumplimiento')
       .select('sucursal_codigo,fecha,obligatorio,estado_registro,validado_at,responsable_nombre')
@@ -501,6 +517,7 @@ export function calcularUbicacion(f, per, foto, { hoy = hoyCL(), ahora = Date.no
           return N(af.length, { acum: af.length ? `diferencia absoluta ${fM(S(af, 'dif_abs_clp'))}` : '', monto: S(af, 'dif_abs_clp') })
         }),
         inv_cob: fotoN('cat', cat => N(cat.filter(enF).filter(c => c.dias_sin_inventario == null || Number(c.dias_sin_inventario) > 90).length)),
+        inv_plan: d.plan ? (c => P(c.hechos, c.exigibles))(cumplimientoPlan(d.plan.filter(enF), hoy)) : SIN_FUENTE,
       },
       difNeta: S(rows, 'dif_neta_clp'), difAbs: S(rows, 'dif_abs_clp'),
     }
@@ -685,7 +702,7 @@ const DICE = {
   repo_pend: 'solicitudes están fuera de plazo',
   mer_clas: 'bajas tienen tipo asignado', mer_resp: 'bajas tienen respaldo', mer_back: 'bajas llevan más de 3 días sin respaldo',
   inv_eri: 'líneas contadas cuadraron con el sistema', inv_resp: 'inventarios con diferencias tienen su ajuste respaldado',
-  inv_back: 'inventarios siguen sin respaldo de su ajuste', inv_cob: 'categorías llevan más de 90 días sin contarse',
+  inv_back: 'inventarios siguen sin respaldo de su ajuste', inv_cob: 'categorías llevan más de 90 días sin contarse', inv_plan: 'conteos planificados se hicieron a tiempo',
   bit_tiempo: 'días obligatorios tuvieron bitácora a tiempo', bit_valid: 'bitácoras enviadas están validadas por la jefatura', bit_falt: 'días obligatorios quedaron sin bitácora',
 }
 // De dónde sale cada dato (se muestra en el popup)
@@ -708,6 +725,7 @@ const SRC = {
   inv_resp: ['v_inv_ajuste_pendiente', 'Inventarios cerrados del período con diferencias y el estado del respaldo de su ajuste en BSALE.'],
   inv_back: ['v_inv_ajuste_pendiente', 'Inventarios cerrados sin respaldo o con folio sin documento, de cualquier fecha. Foto al momento.'],
   inv_cob: ['v_log_cat_riesgo', 'Categorías de la bodega y días desde su último inventario. Foto al momento.'],
+  inv_plan: ['log_plan_inventarios + log_inv_cabeceras', 'Conteos del calendario con fecha en el período y el inventario que los cumplió: la misma bodega y categoría, desde un día antes hasta 7 después.'],
   bit_tiempo: ['v_log_bit_cumplimiento', 'Un registro por bodega y día obligatorio, con su estado frente al plazo.'],
   bit_valid: ['v_log_bit_cumplimiento', 'Bitácoras enviadas del período y si tienen validación de jefatura.'],
   bit_falt: ['v_log_bit_cumplimiento', 'Días obligatorios vencidos sin bitácora enviada.'],
@@ -818,11 +836,16 @@ export function fuenteDe(k, fam, per, foto, det, { hoy = hoyCL(), ahora = Date.n
         costo: Number(r.costo_total) || 0, dias, nota: r.nota || '', cuenta: dias > 3 ? 'Sí' : 'No, aún en plazo' } }).sort((a, b) => b.dias - a.dias)
       cols = [C_('fecha', 'Fecha', 92, { fecha: true }), C_('suc', 'Ubicación', 130), C_('tipo', 'Tipo de baja', 150), C_('costo', 'Costo', 110, plata('costo')), C_('dias', 'Días pendiente', 110, num), C_('nota', 'Nota en BSALE', 260), C_('cuenta', 'Cuenta en el dato', 130)]
       break
+    case 'inv_plan':
+      if (!d.plan) { falta = 'plan'; break }
+      rows = d.plan.filter(enF).map(e => ({ id: e.clave, fecha: e.fecha, suc: nomSuc(e.sucursal), tipo: TIPOS_PLAN[e.tipo], cat: e.tipo === 'CICLICO' ? e.categorias.join(', ') : '—', inv: e.doc?.id || '—', est: ESTADO_PLAN[estadoEvento(e, hoy)].l }))
+      cols = [C_('fecha', 'Fecha', 92, { fecha: true }), C_('suc', 'Bodega', 130), C_('tipo', 'Tipo', 110), C_('cat', 'Categorías', 260), C_('inv', 'Inventario', 170), C_('est', 'Estado', 130)]
+      nota = 'Los que todavía están en plazo no cuentan.'; break
     case 'inv_eri': case 'inv_resp':
       if (!d.inv) { falta = 'inv'; break }
-      rows = d.inv.filter(enF).map(r => ({ id: r.id, fecha: r.fecha, suc: nomSuc(r.sucursal_codigo), inv: r.id, tipo: r.tipo_inventario === 'GENERAL' ? 'General' : 'Cíclico', conc: r.conc, cuad: r.cuad,
-        eri: r.conc ? fP(100 * r.cuad / r.conc) : '—', resp: RESP_INV[r.estado_respaldo] || r.estado_respaldo || '—', abs: Number(r.dif_abs_clp) || 0 }))
-      cols = [C_('fecha', 'Conteo', 92, { fecha: true }), C_('suc', 'Ubicación', 130), C_('inv', 'Inventario', 170), C_('tipo', 'Tipo', 84), C_('conc', 'Líneas contadas', 116, num), C_('cuad', 'Sin diferencia', 110, num), C_('eri', 'Exactitud', 90, num), C_('resp', 'Ajuste en BSALE', 150), C_('abs', 'Dif. absoluta $', 120, plata('abs'))]
+      rows = d.inv.filter(enF).filter(r => k !== 'inv_eri' || !r.parcial).map(r => ({ id: r.id, fecha: r.fecha, suc: nomSuc(r.sucursal_codigo), inv: r.id, tipo: r.tipo_inventario === 'GENERAL' ? 'General' : 'Cíclico', conc: r.conc, cuad: r.cuad,
+        eri: r.conc ? fP(100 * r.cuad / r.conc) : '—', eri0: r.eri0 === null ? '—' : fP(r.eri0), resp: RESP_INV[r.estado_respaldo] || r.estado_respaldo || '—', abs: Number(r.dif_abs_clp) || 0 }))
+      cols = [C_('fecha', 'Conteo', 92, { fecha: true }), C_('suc', 'Ubicación', 130), C_('inv', 'Inventario', 170), C_('tipo', 'Tipo', 84), C_('conc', 'Líneas contadas', 116, num), C_('cuad', 'Sin diferencia', 110, num), C_('eri', 'Exactitud', 90, num), C_('eri0', 'Sin las 0/0', 100, num), C_('resp', 'Ajuste en BSALE', 150), C_('abs', 'Dif. absoluta $', 120, plata('abs'))]
       break
     case 'inv_back':
       if (!ft.ajPend) { falta = 'ajPend'; break }
