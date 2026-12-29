@@ -943,8 +943,12 @@ const TIPOS_PROGRAMADA = {
   "Capacitación": {tarea:"", hora:"09:00", duracion:60, todoEquipo:true, cierraAtencion:false},
   "Mantención, fumigación o reparación": {tarea:"ordenLimpieza", hora:"18:30", duracion:120, todoEquipo:false, personas:2, cierraAtencion:false},
   "Visita de gerencia o proveedor": {tarea:"supervision", hora:"11:00", duracion:120, todoEquipo:false, personas:1, cierraAtencion:false},
+  "Día sin operación": {tarea:"", hora:"10:00", duracion:480, todoEquipo:false, personas:0, cierraAtencion:true, sinOperacion:true},
   "Otra actividad": {tarea:"", hora:"10:00", duracion:60, todoEquipo:false, personas:0, cierraAtencion:false}
 };
+// Paseo, cierre o inventario general con la bodega cerrada: ese día no cuenta para la bitácora del ERP y corre el plazo de la
+// anterior (fn_log_bit_calendario_refrescar lee este tipo por su nombre: no cambiarlo sin cambiar la función).
+const sinOperacion = a => !!(TIPOS_PROGRAMADA[a.tipo] || {}).sinOperacion;
 const programadas = () => (GLOBAL.programadas = GLOBAL.programadas || []);
 /* ---------- Registro de cambios (auditoría): cada cancelación, reprogramación o publicación deja una línea con fecha, rol y motivo.
    Solo se agrega: no hay botón para editar ni borrar, y «Reiniciar todas las semanas» no lo toca. ---------- */
@@ -992,7 +996,7 @@ function personasTodoEquipo(cfg, dia, a){
   return Math.max(0, ps.length - enColacion);
 }
 function eventoProgramado(a, s, cfg, dia){
-  return {id:idProgramada(a, s), programadaId:a.id, origen:"programada", k:a.tarea === "inventario" ? "inventario" : "otro", nombre:a.nombre, tarea:a.tarea || "", hora:a.hora,
+  return {id:idProgramada(a, s), programadaId:a.id, origen:"programada", k:a.tarea === "inventario" ? "inventario" : "otro", nombre:(sinOperacion(a) && a.nombre !== a.tipo ? "Día sin operación: " : "") + a.nombre, tarea:a.tarea || "", hora:a.hora,
     duracion:Number(a.duracion), personas: a.todoEquipo ? personasTodoEquipo(cfg, dia, a) : Number(a.personas || 0), cantidad:"", unidad:"", detalle:a.detalle || "",
     cierraAtencion: cfg.tipo === "sucursal" && !!a.cierraAtencion, estadoProgramada:a.estado};
 }
@@ -1027,7 +1031,7 @@ function sincronizarProgramadas(cfg, w){
 }
 // Avisos de una actividad programada: días sin jornada, feriados y horas fuera del horario del centro.
 function avisosProgramada(a){
-  const out = []; if (!activa(a)) return out;
+  const out = []; if (!activa(a) || sinOperacion(a)) return out;   // nadie trabaja: no hay jornada que revisar
   for (const cid of a.centros){
     const cfg = CFG[cid];
     for (let s = a.desde; s <= (a.hasta || a.desde); s = addDays(s, 1)){
@@ -1064,17 +1068,20 @@ async function abrirProgramada(id){
       <label class="check ancho"><input type="checkbox" id="pgCierra" ${a.cierraAtencion ? "checked" : ""}> Cerrar la atención a público durante la actividad (solo sucursales: no se exige personal en sala)</label>
       <label class="campo ancho"><span>Preparativos y detalle (lo verá el jefe de bodega en el día)</span><textarea id="pgDetalle" rows="2" placeholder="Por ejemplo: sin reposición desde el centro de distribución el día anterior; recepciones cerradas a las 18:30 del día previo; avisar a clientes con despachos pendientes.">${esc(a.detalle)}</textarea></label>
     </div>
+    <p class="banner ambar-b" id="pgSinOp" hidden>Ese día no cuenta para la bitácora de los centros marcados, y la bitácora del día anterior se puede enviar hasta el siguiente día de operación. En el nombre escribe qué ocurre: paseo, cierre, inventario general con bodega cerrada.</p>
     <ul class="avisos" id="pgAvisos"></ul><p class="sec" id="pgMsg"></p>
     <div class="fila-botones" style="justify-content:flex-end"><button class="btn" id="pgNo">Cancelar</button><button class="btn principal" id="pgSi">${a0 ? "Guardar cambios" : "Programar"}</button></div></div>`;
   dlg.onclick = null; dlg.showModal();
   const leerForm = () => { a.tipo = $("#pgTipo").value; a.nombre = $("#pgNombre").value.trim() || a.tipo; a.desde = $("#pgDesde").value; a.hasta = $("#pgHasta").value || a.desde;
     a.hora = $("#pgHora").value; a.duracion = Number($("#pgDuracion").value); a.tarea = $("#pgTarea").value; a.todoEquipo = $("#pgPersonas").value === "todo";
     a.personas = a.todoEquipo ? 0 : Number($("#pgPersonas").value); a.estado = $("#pgEstado").value; a.cierraAtencion = $("#pgCierra").checked; a.detalle = $("#pgDetalle").value.trim(); };
-  const vista = () => { leerForm(); const av = a.desde ? avisosProgramada(a) : [];
+  const vista = () => { leerForm(); const av = a.desde ? avisosProgramada(a) : []; $("#pgSinOp").hidden = !sinOperacion(a);
     $("#pgAvisos").innerHTML = av.map(t => `<li class="aviso ${/irrenunciable/.test(t) ? "critico" : "fragil"}"><span>${esc(t)}</span></li>`).join(""); };
   $("#pgTipo").onchange = () => { const t = TIPOS_PROGRAMADA[$("#pgTipo").value];
     // Al cambiar el tipo se proponen valores habituales; todo sigue siendo editable.
-    $("#pgNombre").value = $("#pgTipo").value; $("#pgHora").value = t.hora; $("#pgDuracion").value = t.duracion; $("#pgTarea").value = t.tarea;
+    // El nombre solo se reemplaza si era el de un tipo: uno escrito a mano se conserva.
+    const nom = $("#pgNombre").value.trim(); if (!nom || TIPOS_PROGRAMADA[nom]) $("#pgNombre").value = $("#pgTipo").value;
+    $("#pgHora").value = t.hora; $("#pgDuracion").value = t.duracion; $("#pgTarea").value = t.tarea;
     $("#pgPersonas").value = t.todoEquipo ? "todo" : String(t.personas || 0); $("#pgCierra").checked = t.cierraAtencion; vista(); };
   dlg.querySelectorAll("[data-pgc]").forEach(b => b.onclick = () => { const c = b.dataset.pgc; a.centros = a.centros.includes(c) ? a.centros.filter(x => x !== c) : [...a.centros, c]; b.setAttribute("aria-pressed", a.centros.includes(c)); vista(); });
   ["#pgDesde","#pgHasta","#pgHora","#pgDuracion","#pgPersonas","#pgCierra"].forEach(k => $(k).addEventListener("change", vista)); vista();
@@ -1187,7 +1194,7 @@ function htmlProgramadas(soloProximas){
   return `<div class="scroll"><table class="tabla compacta"><thead><tr><th>Fecha</th><th>Actividad</th><th>Centros</th><th>Horario</th><th>Personas</th><th>Estado</th><th>Avisos</th>${soloProximas ? "" : "<th></th>"}</tr></thead><tbody>
     ${lista.map(a => { const av = avisosProgramada(a);
       return `<tr class="${activa(a) ? "" : "anulado"}"><td>${fechaCorta(a.desde)}${a.hasta && a.hasta !== a.desde ? " al " + fechaCorta(a.hasta) : ""}<small>${activa(a) ? textoFaltan(a) : "Cancelada"}</small>${(a.fechasAnteriores || []).length ? `<small>Reprogramada ${a.fechasAnteriores.length} ${a.fechasAnteriores.length === 1 ? "vez" : "veces"}</small>` : ""}</td>
-      <td><b>${esc(a.nombre)}</b><small>${esc(a.tipo)}${a.cierraAtencion ? " · atención a público cerrada" : ""}</small></td>
+      <td><b>${esc(a.nombre)}</b><small>${esc(a.tipo)}${sinOperacion(a) ? " · no cuenta para la bitácora" : a.cierraAtencion ? " · atención a público cerrada" : ""}</small></td>
       <td>${a.centros.map(c => `<span class="punto" style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${COLOR_CENTRO[c]};margin-right:4px"></span>${esc(CFG[c].nombre)}`).join("<br>")}</td>
       <td>${esc(a.hora)} a ${esc(finEvento(a))}</td><td>${a.todoEquipo ? "Todo el equipo" : Number(a.personas) ? personasTxt(Number(a.personas)) : "Ninguna exigida"}</td>
       <td><span class="pill ${a.estado === "Confirmada" ? "verde" : a.estado === "Cancelada" ? "gris" : "programada"}">${esc(a.estado)}</span>${a.motivoCancelacion ? `<small>${esc(a.motivoCancelacion)}</small>` : ""}</td>
@@ -2835,7 +2842,7 @@ function renderCalendario(){
     <p class="nota">No se planifican solas. Decide para cada fecha si se mueve a otro día de la misma semana o se cancela esa vez; la decisión queda registrada con su motivo.</p>
     ${`<div class="scroll"><table class="tabla compacta"><thead><tr><th>Fecha</th><th>Centro</th><th>Actividad</th><th>Feriado</th><th></th></tr></thead><tbody>${cf.map(c => `<tr><td>${esc(capital(fechaLarga(c.fecha)))}</td><td>${esc(nombreCentro(c.cid))}</td><td>${esc(c.nombre)}</td><td>${c.irrenunciable ? `<span class="pill rojo">Irrenunciable</span>` : `<span class="pill ambar">Feriado</span>`}</td><td>${puedeUrgente() ? `<button class="btn" data-resolver="${c.cid}|${c.reglaId}|${c.fecha}">Mover o cancelar</button>` : ""}</td></tr>`).join("")}</tbody></table></div>`}</div>` : ""; })()}
   <div class="card"><div class="card-head"><h2>Actividades programadas con fecha</h2>${puedeUrgente() ? `<button class="btn principal" id="addProgramada">Programar actividad</button>` : ""}</div>
-    <p class="nota">Inventario general, auditorías, capacitaciones, mantenciones o visitas que se conocen con anticipación. Se registran una vez, para uno o varios centros, y entran solas a cada semana cuando se crea; si la semana ya existe, se agregan al abrirla. «Programada» es tentativa; «Confirmada», con fecha cerrada.</p>
+    <p class="nota">Inventario general, auditorías, capacitaciones, mantenciones, visitas o días sin operación (paseo, cierre) que se conocen con anticipación. Se registran una vez, para uno o varios centros, y entran solas a cada semana cuando se crea; si la semana ya existe, se agregan al abrirla. «Programada» es tentativa; «Confirmada», con fecha cerrada.</p>
     ${htmlProgramadas(false)}</div>
   <div class="card"><div class="card-head"><h2>Registro de cambios</h2><button class="btn" id="bajarAuditoria">Descargar en Excel</button></div>
     <p class="nota">Cancelaciones, reprogramaciones, movimientos del calendario, contingencias urgentes y publicaciones, con fecha, rol y motivo. Solo se agregan líneas: no se pueden editar ni borrar, y no cambian los indicadores de cumplimiento.</p>
@@ -3857,7 +3864,7 @@ const MANUAL = [
     "Dotación y reglas: personas, roles, colación habitual, novedades con fechas (licencias, vacaciones, ingresos, desvinculaciones, traslados), horario del centro, mínimos de cobertura, feriados y topes de horas extra.",
     "Contingencias: matriz con qué hacer ante cada problema, qué tareas valen como hora extra y cuáles son de fuerza mayor.",
     "Los cambios aplican a las semanas nuevas. Para una semana ya creada usa «Actualizar desde la planificación general».",
-    "Actividades programadas con fecha (Calendario): para un inventario general, auditoría, capacitación, mantención o visita conocida con meses de anticipación. Toca «Programar actividad», elige tipo, centros, fechas, horario, personas y si se cierra la atención a público. Entra sola a la semana cuando se crea; si la semana ya existe, al abrirla. Se edita o cancela solo desde la planificación general.",
+    "Actividades programadas con fecha (Calendario): para un inventario general, auditoría, capacitación, mantención o visita conocida con meses de anticipación, o para un «Día sin operación» (paseo, cierre), que además deja de contar para la bitácora. Toca «Programar actividad», elige tipo, centros, fechas, horario, personas y si se cierra la atención a público. Entra sola a la semana cuando se crea; si la semana ya existe, al abrirla. Se edita o cancela solo desde la planificación general.",
     "Nada se borra: cancelar o reprogramar una actividad programada, mover o cancelar una vez una actividad del calendario fijo, o cancelar una contingencia urgente pide un motivo. La fecha original queda tachada en el día con el motivo y la acción queda en el «Registro de cambios» (descargable en Excel). Estas huellas no cambian los indicadores.",
     "Actividades del calendario que caen en feriado: aparecen en «Actividades del calendario fijo que caen en feriado» y como aviso en la semana. Toca «Mover o cancelar» para pasarlas a otro día de la misma semana o cancelarlas esa vez."]},
   {id:"semana", titulo:"Planificar una semana (Director de Operaciones)", pasos:[

@@ -25,7 +25,8 @@
 //                + log_solicitudes_reposicion + log_sol_despachos (guía real)
 //   Mermas       v_log_merma_respaldo
 //   Inventarios  v_inv_ajuste_pendiente + v_inv_resumen + v_log_cat_riesgo
-//   Bitácora     v_log_bit_cumplimiento (regla de días obligatorios y plazo de config_sistema)
+//   Bitácora     v_log_bit_cumplimiento (días de operación según la planificación de turnos y
+//                plazo de log_bit_plazos); se lee con bitacoraDias.js, igual que en Bitácora
 //
 // Metas: valores por defecto en KPIS. Se ajustan sin tocar código con
 // config_sistema.clave = 'panel_ops_metas' → JSON {"inv_eri":{"meta":90,"tol":10}, ...}
@@ -35,6 +36,7 @@ import { useState, useEffect, useMemo, useCallback, createContext, useContext } 
 import { supabase } from '../supabase'
 import { FONT } from './ui_compartida.jsx'
 import { DataGrid } from '../finanzas/conciliacion/DataGrid'
+import { estadoDia, filasBitacora, reglaBitacora, COLS_BITACORA } from './bitacoraDias.js'
 
 // ── Paleta (la misma del menú de Logística) ─────────────────────────────────
 const C = {
@@ -124,13 +126,13 @@ export const KPIS = [
     def: 'Categorías cuyo último inventario tiene más de 90 días o que nunca se han contado. Se mide al momento.' },
   { k: 'bit_tiempo', area: 'bit', rol: 'efect', tipo: 'pct', meta: 100, tol: 10,
     l: 'Bitácora enviada a tiempo', c: 'A tiempo', falta: 'días sin bitácora a tiempo',
-    def: 'Días obligatorios con bitácora enviada antes del plazo / días obligatorios ya vencidos. Regla del sistema (config_sistema): lunes a sábado, plazo 09:00 del día siguiente, descontando las excepciones cargadas.' },
+    def: 'Días obligatorios con bitácora enviada dentro del plazo / días obligatorios ya vencidos. Es obligatorio el día en que la bodega opera según la planificación de turnos: no cuentan feriados irrenunciables, días sin operación ni días excluidos por dirección. El plazo es el vigente en cada fecha (se ve en Bitácora › Cumplimiento). Un borrador no cuenta como enviada. Hasta noviembre de 2026 se midió de lunes a sábado y a las 09:00.' },
   { k: 'bit_valid', area: 'bit', rol: 'resp', tipo: 'pct', meta: 100, tol: 10,
     l: 'Bitácoras validadas por jefatura', c: 'Validadas', falta: 'bitácoras sin validar',
     def: 'Bitácoras enviadas con validación de la jefatura / bitácoras enviadas.' },
   { k: 'bit_falt', area: 'bit', rol: 'ctrl', tipo: 'n', meta: 0, tol: 1,
     l: 'Días sin bitácora', c: 'Días sin bitácora', falta: 'días sin bitácora',
-    def: 'Días obligatorios vencidos del período sin bitácora enviada.' },
+    def: 'Días obligatorios vencidos del período sin bitácora enviada. Un borrador cuenta como no enviada.' },
 ]
 export const KPI = Object.fromEntries(KPIS.map(k => [k.k, k]))
 
@@ -352,7 +354,7 @@ export async function cargarPeriodo(p, fams, codigos, conRepoTotal) {
       return aj.map(r => ({ ...r, conc: Number(m[r.id]?.lineas_conciliadas) || 0, cuad: Number(m[r.id]?.lineas_cuadran) || 0 }))
     },
     bit: () => traerTodo(() => enSuc(supabase.from('v_log_bit_cumplimiento')
-      .select('sucursal_codigo,fecha,obligatorio,estado_registro,validado_at,responsable_nombre')
+      .select('*')   // trae también plazo, envío, validación, motivo y fuente del día para el Excel
       .gte('fecha', p.desde).lte('fecha', p.hasta), codigos).order('fecha').order('sucursal_codigo')),
   })
 }
@@ -510,14 +512,17 @@ export function calcularUbicacion(f, per, foto, { hoy = hoyCL(), ahora = Date.no
   if (d.bit) {
     const rows = d.bit.filter(enF)
     const venc = rows.filter(r => r.obligatorio && r.estado_registro !== 'EN_PLAZO')
-    const env = venc.filter(r => r.estado_registro === 'A_TIEMPO' || r.estado_registro === 'TARDIO')
+    // Enviada de verdad: un día justificado como «fuera de plazo» puede no tener bitácora
+    const env = venc.filter(r => (r.estado_registro === 'A_TIEMPO' || r.estado_registro === 'TARDIO') && r.estado && r.estado !== 'BORRADOR')
     const falt = venc.filter(r => r.estado_registro === 'FALTANTE' || r.estado_registro === 'SIN_ENVIAR')
+    // Dos meses medidos con reglas distintas no se comparan (los días y el plazo cambiaron el 01-12-2026)
+    const regla = reglaBitacora(rows)
     out.bit = {
       vol: { n: venc.length, txt: `${pl(venc.length, 'día obligatorio', 'días obligatorios')} · ${pl(env.length, 'enviada', 'enviadas')}` },
       kpis: {
-        bit_tiempo: P(venc.filter(r => r.estado_registro === 'A_TIEMPO').length, venc.length),
+        bit_tiempo: { ...P(venc.filter(r => r.estado_registro === 'A_TIEMPO').length, venc.length), regla },
         bit_valid: P(env.filter(r => r.validado_at).length, env.length),
-        bit_falt: venc.length ? N(falt.length) : N(null),
+        bit_falt: { ...(venc.length ? N(falt.length) : N(null)), regla },
       },
     }
   } else out.bit = { error: eP.bit || 'sin datos' }
@@ -607,6 +612,7 @@ export function pendienteTxt(it) {
 function tendencia(def, x, xa) {
   if (def.foto || !x || !xa || x.err || xa.err || x.v == null || xa.v == null) return null
   if (def.tipo === 'pct' && ((x.den || 0) < MIN_N || (xa.den || 0) < MIN_N)) return null
+  if (x.regla !== xa.regla) return null
   const dif = x.v - xa.v
   if (Math.abs(dif) < 0.05) return { txt: '=', bueno: null, dif: 0 }
   const mejora = def.tipo === 'pct' ? dif > 0 : dif < 0
@@ -637,9 +643,13 @@ export function armarPendientes({ fam, per, foto, det, hoy = hoyCL(), ahora = Da
     detalle: c.ultimo_inv ? `Último conteo hace ${fN(c.dias_sin_inventario)} días` : 'Nunca contada', dias: c.dias_sin_inventario ?? null, monto: null,
     ref: `${c.sucursal_codigo}-${c.categoria}`, ir: ['inv', 'planificacion'] }))
   ;(d.bit || []).filter(enF).filter(b => b.obligatorio && (b.estado_registro === 'FALTANTE' || b.estado_registro === 'SIN_ENVIAR')).forEach(b => add({ area: 'bit',
-    tipo: b.estado_registro === 'SIN_ENVIAR' ? 'Bitácora creada sin enviar' : 'Día sin bitácora', fecha: b.fecha, doc: '—',
+    tipo: b.estado_registro === 'SIN_ENVIAR' ? 'Bitácora en borrador, sin enviar' : 'Día sin bitácora', fecha: b.fecha, doc: '—',
     detalle: b.responsable_nombre ? `Responsable: ${b.responsable_nombre}` : '', dias: diasEntre(b.fecha, hoy), monto: null,
     ref: `${b.sucursal_codigo}-${b.fecha}`, ir: ['bitacora', 'cumpl'] }))
+  // Bitácoras enviadas con horas extra sin decidir o con alguien sin aprobador
+  ;(d.bit || []).filter(enF).filter(b => b.pend_personas).forEach(b => add({ area: 'bit',
+    tipo: 'Horas extra por resolver en Personas', fecha: b.fecha, doc: '—', detalle: `HH.EE. pendientes: ${b.pend_personas}`,
+    dias: diasEntre(b.fecha, hoy), monto: null, ref: `${b.sucursal_codigo}-${b.fecha}-hhee`, ir: ['bitacora', 'hist'] }))
   ;(d.rec || []).filter(enF).forEach(r => {
     const f = faltanSlots(r)
     if (f.length) add({ area: 'rec', tipo: 'Recepción con respaldo incompleto', fecha: r.fecha_recepcion,
@@ -714,7 +724,6 @@ const SRC = {
 }
 const NOM_SUC = { ...NOMBRE_CORTO, la_bodega: 'Los Ángeles (bodega)' }
 const nomSuc = c => NOM_SUC[c] || c || '—'
-const ESTADO_BIT = { A_TIEMPO: 'Enviada a tiempo', TARDIO: 'Enviada tarde', FALTANTE: 'Sin bitácora', SIN_ENVIAR: 'Creada sin enviar', EN_PLAZO: 'Aún en plazo', EXCUSADO: 'Día exceptuado' }
 const RESP_INV = { RESPALDADO: 'Respaldado', SIN_RESPALDO: 'Sin respaldo', SIN_AJUSTE: 'Sin diferencias', FOLIO_SIN_DOCUMENTO: 'Folio sin documento' }
 
 export const frase = (def, x) => (!x || x.err) ? 'No se pudo leer la fuente.'
@@ -838,9 +847,10 @@ export function fuenteDe(k, fam, per, foto, det, { hoy = hoyCL(), ahora = Date.n
       break
     default: // bitácora
       if (!d.bit) { falta = 'bit'; break }
-      rows = d.bit.filter(enF).filter(b => b.obligatorio).map((b, i) => ({ id: `${b.sucursal_codigo}-${b.fecha}-${i}`, fecha: b.fecha, suc: nomSuc(b.sucursal_codigo), est: ESTADO_BIT[b.estado_registro] || b.estado_registro,
-        resp: b.responsable_nombre || '—', val: b.validado_at ? 'Sí' : (b.estado_registro === 'A_TIEMPO' || b.estado_registro === 'TARDIO') ? 'No' : '—' }))
-      cols = [C_('fecha', 'Día', 92, { fecha: true }), C_('suc', 'Bodega', 130), C_('est', 'Estado frente al plazo', 180), C_('resp', 'Responsable', 200), C_('val', 'Validada', 84)]
+      // Todos los días, también los que no se miden: el Excel tiene que explicar el denominador
+      rows = filasBitacora(d.bit.filter(enF), nomSuc)
+      cols = COLS_BITACORA
+      nota = 'También aparecen los días que no se miden, con el motivo y de dónde sale. «Se mide»: la bodega operó y el plazo ya venció.'
   }
   return { tablas: SRC[k]?.[0] || '', como: SRC[k]?.[1] || '', cols, rows, nota, falta }
 }
@@ -852,11 +862,11 @@ export function seriesDe(fam, per, p) {
   const dias = []
   for (let f = p.desde; f <= p.hasta; f = sumDias(f, 1)) dias.push(f)
   const por = (rows, campoF, val) => { const m = {}; (rows || []).filter(enF).forEach(r => { m[r[campoF]] = (m[r[campoF]] || 0) + val(r) }); return dias.map(f => ({ f, v: m[f] || 0 })) }
-  const bit = {}; (d.bit || []).filter(enF).filter(b => b.obligatorio).forEach(b => { bit[b.fecha] = b.estado_registro })
+  const bit = {}; (d.bit || []).filter(enF).forEach(b => { bit[b.fecha] = { e: b.obligatorio ? b.estado_registro : null, t: estadoDia(b).texto } })
   return {
     ordenes: por(d.otif, 'dia', r => (Number(r.n_total) || 0) - (Number(r.n_anuladas) || 0)),
     mermas: por(d.mer, 'fecha', r => Number(r.costo_total) || 0),
-    bit: dias.map(f => ({ f, e: bit[f] || null })),
+    bit: dias.map(f => ({ f, e: bit[f]?.e || null, t: bit[f]?.t || null })),
   }
 }
 
@@ -1087,7 +1097,7 @@ function Fuente({ sel, onCerrar, onCambiar, res, resAnt, metas, alcance, per, fo
           <div><div style={dato}>De dónde sale</div><div style={datoV}><code style={{ fontSize: 12, background: C.tinte, padding: '1px 5px', borderRadius: 4 }}>{f.tablas}</code><div style={{ fontWeight: 400, color: C.slate, fontSize: 12, marginTop: 4 }}>{f.como}</div></div></div>
           <div><div style={dato}>Período y alcance</div><div style={datoV}>{def.foto ? `Foto al momento (${fDMA(hoyCL())})` : `${fDMA(p.desde)} al ${fDMA(p.hasta)}`}<div style={{ fontWeight: 400, color: C.slate, fontSize: 12, marginTop: 4 }}>{fam.total ? 'Todas las ubicaciones' : fam.codigos.map(nomSuc).join(' + ')}</div></div></div>
           <div><div style={dato}>Meta y comparación</div><div style={datoV}>Meta {metaTxt(def, metas[def.k])} · tolerancia {def.tipo === 'pct' ? `${fN(metas[def.k].tol)} pts` : fN(metas[def.k].tol)}
-            <div style={{ fontWeight: 400, color: C.slate, fontSize: 12, marginTop: 4 }}>{def.foto ? 'Sin comparación: es una foto.' : t ? <>Mes anterior al mismo corte: {valorKpi(def, xa)} <Tend t={t} def={def} /></> : 'Sin comparación disponible.'}</div></div></div>
+            <div style={{ fontWeight: 400, color: C.slate, fontSize: 12, marginTop: 4 }}>{def.foto ? 'Sin comparación: es una foto.' : t ? <>Mes anterior al mismo corte: {valorKpi(def, xa)} <Tend t={t} def={def} /></> : xa && x.regla !== xa.regla ? 'Sin comparación: el mes anterior se midió con otros días y otro plazo.' : 'Sin comparación disponible.'}</div></div></div>
         </div>
         {comp.length > 0 && !fam.total && (
           <div style={{ padding: '10px 22px 4px' }}>
@@ -1148,7 +1158,7 @@ function CalBitacora({ serie }) {
         <span style={{ fontSize: 12, color: 'rgba(255,255,255,0.75)' }}>Bitácora día por día</span><b style={{ fontSize: 15, color: '#fff' }}>{ob ? `${aT} de ${ob} a tiempo` : 'sin días'}</b>
       </div>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-        {serie.map(s => <span key={s.f} onMouseEnter={e => tipTxt(e, fDMA(s.f), s.e ? ESTADO_BIT[s.e] : 'Día no obligatorio')} onMouseMove={e => tipTxt(e, fDMA(s.f), s.e ? ESTADO_BIT[s.e] : 'Día no obligatorio')} onMouseLeave={tipOff}
+        {serie.map(s => <span key={s.f} onMouseEnter={e => tipTxt(e, fDMA(s.f), s.t || 'No se mide')} onMouseMove={e => tipTxt(e, fDMA(s.f), s.t || 'No se mide')} onMouseLeave={tipOff}
           style={{ width: 19, height: 19, borderRadius: 5, fontSize: 9.5, fontWeight: 700, display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
             background: s.e ? col[s.e] : 'transparent', border: s.e ? 'none' : '1px dashed rgba(255,255,255,0.25)', color: s.e ? '#0F1830' : 'rgba(255,255,255,0.4)' }}>{Number(s.f.slice(8))}</span>)}
       </div>
