@@ -145,16 +145,18 @@ export function AsistenciaApp({ cu, onVolverHubRrhh, onCerrarSesion, embebido, s
       // ya pagado (p. ej. sábados del CD de octubre) no aparecía en el contador.
       const desdeH = pendientesDesde()
       // Paginado: la API corta en 1.000 filas y el badge contaba de más (lib/paginar)
-      const qH = traerTodasRes(() => aplicarAlcance(supabase.from('v_asis_jornadas').select('cod_contaline,fecha,departamento')
-        .gt('min_extra_dia', 0).gte('fecha', desdeH).lte('fecha', hasta), scopeSuc, scopeCods), ['cod_contaline', 'fecha'])
       // Ausencias: solo días terminados (hasta ayer) y sin licencia/permiso/vacaciones que los cubra
       // (misma regla que fn_asis_pendientes_equipo y la bandeja Por validar)
+      // 29-12-2026: horas extra y ausencias salen de una sola lectura de v_asis_jornadas (antes
+      // eran dos, y esto se repite en cada cambio de pestaña). No se cruzan: un día sin marcas
+      // no tiene horas extra.
       const ayerISO = new Date(Date.now() - 27 * 3600e3).toISOString().slice(0, 10)
-      const qA = traerTodasRes(() => aplicarAlcance(supabase.from('v_asis_jornadas').select('cod_contaline,fecha,departamento')
-        .eq('estado_dia', 'sin_marcas').is('novedad_tipo', null).gte('fecha', desdeH).lte('fecha', hasta < ayerISO ? hasta : ayerISO),
-        scopeSuc, scopeCods), ['cod_contaline', 'fecha'])
-      const [jh, ja, vals, ges, ft] = await Promise.all([
-        qH, qA,
+      const topeAus = hasta < ayerISO ? hasta : ayerISO
+      const qJ = traerTodasRes(() => aplicarAlcance(supabase.from('v_asis_jornadas').select('cod_contaline,fecha,departamento,estado_dia,min_extra_dia')
+        .or('min_extra_dia.gt.0,and(estado_dia.eq.sin_marcas,novedad_tipo.is.null)')
+        .gte('fecha', desdeH).lte('fecha', hasta), scopeSuc, scopeCods), ['cod_contaline', 'fecha'])
+      const [jor, vals, ges, ft] = await Promise.all([
+        qJ,
         // Solo decisiones de salida: una llegada anticipada decidida no resuelve
         // las horas extra del mismo día (antes las daba por resueltas).
         traerTodasRes(() => supabase.from('asis_hhee_validaciones').select('id,cod_contaline,fecha')
@@ -173,8 +175,8 @@ export function AsistenciaApp({ cu, onVolverHubRrhh, onCerrarSesion, embebido, s
       // que no le corresponden y que además no puede tocar.
       const enArea = enAlcance(scopeCods)   // el equipo ya viene resuelto por la BD
       setPend({
-        hhee: (jh.data || []).filter(enArea).filter(r => !vSet.has(k(r))).length,
-        ausencias: (ja.data || []).filter(enArea).filter(r => !gSet.has(k(r))).length,
+        hhee: (jor.data || []).filter(r => r.min_extra_dia > 0).filter(enArea).filter(r => !vSet.has(k(r))).length,
+        ausencias: (jor.data || []).filter(r => r.estado_dia === 'sin_marcas' && r.fecha <= topeAus).filter(enArea).filter(r => !gSet.has(k(r))).length,
         fuera_turno: ft?.count || 0,
       })
     } catch { setPend(null) }

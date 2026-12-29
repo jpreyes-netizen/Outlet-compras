@@ -388,11 +388,14 @@ export default function App(){
   // 19-oct-2026: el cálculo se mantiene al día solo. Antes se cargaba una vez al abrir la app y quien la tenía abierta
   // seguía viendo un cálculo viejo después del recálculo diario o del de Configuración.
   const v2AppRef=useRef(v2App);useEffect(()=>{v2AppRef.current=v2App},[v2App])
+  // 29-12-2026: esta revisión solo sirve en Abastecimiento. Corría cada 30 segundos en todas las pestañas abiertas de
+  // cualquier app (1 de cada 5 consultas a la base). Ahora solo con Abastecimiento abierto y a la vista.
+  const appActualRef=useRef(null);const revisaV2=()=>appActualRef.current==="compras"&&document.visibilityState!=="hidden"
   const[v2Aviso,setV2Aviso]=useState("")
   const recargarV2=async motivo=>{try{const{data,error}=await fetchAll(supabase.from('cmp_reposicion_v2').select('*').order('sku'));if(!error&&data){setV2App(data);if(motivo){setV2Aviso(motivo);setTimeout(()=>setV2Aviso(""),8000)}}}catch(e){console.warn('v2:',e)}}
   useEffect(()=>{
     let vivo=true
-    const revisar=async()=>{try{const{data}=await supabase.from('cmp_reposicion_v2').select('calculado_at').order('calculado_at',{ascending:false}).limit(1);const nuevo=data?.[0]?.calculado_at,actual=v2AppRef.current?.[0]?.calculado_at;if(vivo&&nuevo&&actual&&nuevo!==actual)recargarV2("Se actualizó el cálculo de reposición")}catch(e){}}
+    const revisar=async()=>{if(!revisaV2())return;try{const{data}=await supabase.from('cmp_reposicion_v2').select('calculado_at').order('calculado_at',{ascending:false}).limit(1);const nuevo=data?.[0]?.calculado_at,actual=v2AppRef.current?.[0]?.calculado_at;if(vivo&&nuevo&&actual&&nuevo!==actual)recargarV2("Se actualizó el cálculo de reposición")}catch(e){}}
     const t=setInterval(revisar,180000)
     const alVolver=()=>{if(document.visibilityState!=="hidden")revisar()}
     document.addEventListener("visibilitychange",alVolver);window.addEventListener("focus",alVolver)
@@ -401,7 +404,7 @@ export default function App(){
   const[v2Pendiente,setV2Pendiente]=useState(null) // 19-oct-2026: cambios de Política de compra aún no aplicados (el servidor recalcula solo cada minuto)
   useEffect(()=>{
     let vivo=true
-    const ver=async()=>{try{
+    const ver=async()=>{if(!revisaV2())return;try{
       const[{data:h},{data:c}]=await Promise.all([supabase.from('cmp_param_historial').select('fecha').order('fecha',{ascending:false}).limit(1),supabase.from('cmp_reposicion_v2').select('calculado_at').order('calculado_at',{ascending:false}).limit(1)])
       const f=h?.[0]?.fecha,calcDB=c?.[0]?.calculado_at,calcCargado=v2AppRef.current?.[0]?.calculado_at
       if(!vivo)return
@@ -440,6 +443,7 @@ export default function App(){
   const[moreOpen,setMoreOpen]=useState(false)
   const[cmpListo,setCmpListo]=useState(false) // datos de Abastecimiento cargados (solo si el usuario entra a esa app)
   const[appActual,setAppActual]=useState(()=>{try{if(deepLink?.app)return deepLink.app;return localStorage.getItem("outlet_app_actual")||null}catch(e){return null}})
+  appActualRef.current=appActual
   const[recoveryMode,setRecoveryMode]=useState(false)
   const[capsLoaded,setCapsLoaded]=useState(false)
   useEffect(()=>{

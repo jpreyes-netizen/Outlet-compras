@@ -10,6 +10,16 @@ import { deepLink } from '../core/deeplink'
 import { PmoGestion, PmoResumenHoy } from '../proyectos/ProyectosApp'
 import { PanelValidacionCierre } from '../rrhh/asistencia/PanelValidacionCierre'
 
+// Fecha de la primera gestión de cada cotización { doc_id: 'AAAA-MM-DD' } (base del SLA de contacto).
+// 29-12-2026: la calcula la base en una consulta (fn_com_primera_gestion). Antes se leía la bitácora
+// de a 150 cotizaciones: unas 40 consultas seguidas cada vez que alguien abría Seguimiento.
+async function traerPrimeraGestion(ids) {
+  if (!ids.length) return {}
+  const { data, error } = await supabase.rpc('fn_com_primera_gestion', { p_ids: ids.map(String) })
+  if (error) { console.warn('primera gestión:', error.message); return {} }
+  return data || {}
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
    COMERCIAL — Fase 1
    Metas de venta diaria por sucursal + seguimiento de cotizaciones (gestión del
@@ -968,18 +978,7 @@ function TabCotizaciones({ sucursales, vendedores, sucSel, setSucSel, seg, setSe
       }
       setCots(all)
       // primera gestión por cotización (bitácora): base del SLA de contacto
-      const ids = all.map(x => x.id)
-      const sm = {}
-      for (let i = 0; i < ids.length; i += 150) {
-        const { data: lg } = await supabase.from('com_seguimiento_log')
-          .select('doc_id,created_at,estado').in('doc_id', ids.slice(i, i + 150))
-        ;(lg || []).forEach(l => {
-          if (l.estado === 'sin_contactar') return
-          const f = (l.created_at || '').slice(0, 10)
-          if (!sm[l.doc_id] || f < sm[l.doc_id]) sm[l.doc_id] = f
-        })
-      }
-      setSlaMap(sm)
+      setSlaMap(await traerPrimeraGestion(all.map(x => x.id)))
     } finally { setLoading(false) }
   }
   useEffect(() => { cargar() /* eslint-disable-next-line */ }, [d1, d2])
@@ -7455,13 +7454,7 @@ function TabMiDia({ sucursales, vendedores, metas, seg, setSeg, cu, esGerente, i
         setVentaHoy(vd.data ? { venta: Number(mia?.total || 0), docs: Number(mia?.count || 0), actualizado: vd.data.actualizado_at } : null)
       }
       setCots(cq.data || [])
-      const ids = (cq.data || []).map(x => x.id)
-      const sm = {}
-      for (let i = 0; i < ids.length; i += 150) {
-        const { data: lg } = await supabase.from('com_seguimiento_log').select('doc_id,created_at,estado').in('doc_id', ids.slice(i, i + 150))
-        ;(lg || []).forEach(l => { if (l.estado === 'sin_contactar') return; const f = (l.created_at || '').slice(0, 10); if (!sm[l.doc_id] || f < sm[l.doc_id]) sm[l.doc_id] = f })
-      }
-      setSlaMapMi(sm)
+      setSlaMapMi(await traerPrimeraGestion((cq.data || []).map(x => x.id)))
       if (modoTienda) {
         const { data: vdm } = await supabase.from('com_ventas_dia').select('fecha,venta,docs').eq('sucursal_id', sucId).gte('fecha', mesIni).lte('fecha', hoyIso)
         const byF = {}
