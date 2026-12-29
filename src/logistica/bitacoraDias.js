@@ -138,7 +138,7 @@ export function filasBitacora(rows, nombre = nomBodega) {
 }
 export const COLS_BITACORA = [
   { key: 'fecha', label: 'Día', width: 92, fecha: true },
-  { key: 'dia', label: 'Semana', width: 88 },
+  { key: 'dia', label: 'Semana', width: 104 },
   { key: 'suc', label: 'Bodega', width: 116 },
   { key: 'est', label: 'Estado frente al plazo', width: 230 },
   { key: 'cuenta', label: 'Se mide', width: 90 },
