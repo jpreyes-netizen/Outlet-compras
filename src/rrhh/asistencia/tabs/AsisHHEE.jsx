@@ -225,10 +225,12 @@ export function AsisHHEE({ cu, scopeSuc, scopeCods, areaScope, initDominio, init
   const [ausencias, setAusencias] = useState([])
   const [gestiones, setGestiones] = useState([])
   const [nomValidadores, setNomValidadores] = useState({})
-  // Horas de una jefatura las valida su superior directo (usuarios.reporta_a).
-  // La base de datos lo hace cumplir (tg_asis_hhee_validador_check); acá solo
-  // se evita ofrecer botones que fallarían.
+  // Horas de una jefatura las valida su superior directo: el de su línea de reporte
+  // (usuarios.reporta_a) o, si no coinciden, su jefatura en el organigrama. La base de
+  // datos lo hace cumplir (tg_asis_hhee_validador_check); acá solo se evita ofrecer
+  // botones que fallarían.
   const [jefaturas, setJefaturas] = useState({})   // cod_contaline -> { userId, supId, supNombre }
+  const [misOrg, setMisOrg] = useState([])          // códigos que dependen de mí en el organigrama
   const [sucursales, setSucursales] = useState([])
   const [cargando, setCargando] = useState(true)
   const [puedeValidar, setPuedeValidar] = useState(false)
@@ -256,11 +258,12 @@ export function AsisHHEE({ cu, scopeSuc, scopeCods, areaScope, initDominio, init
         m[u.cod_contaline] = { userId: u.id, supId: u.reporta_a, supNombre: nom[u.reporta_a] || u.reporta_a }
       setJefaturas(m)
     })
+    supabase.rpc('fn_asis_directos_organigrama').then(({ data }) => setMisOrg(data || []))   // sin el SQL del 29-12: lista vacía
   }, [])
   // Devuelve el nombre de quien debe validar, si NO es el usuario actual.
   const reservaDe = cod => {
     const j = jefaturas[cod]
-    if (!j || cu?.rol === 'admin' || j.supId === cu?.id) return null
+    if (!j || cu?.rol === 'admin' || j.supId === cu?.id || misOrg.includes(cod)) return null
     return j.supNombre
   }
 

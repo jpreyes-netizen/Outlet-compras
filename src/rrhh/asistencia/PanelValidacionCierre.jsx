@@ -8,8 +8,10 @@
 // de Asistencia, así que todo el ERP las ve igual (costo, cuadratura, correos).
 // Equipo = organigrama (fn_asis_mi_alcance). Las horas propias de la jefatura
 // no aparecen: las decide su superior.
-// Avisa al padre con onEstado({ puede, pendientes, decididas }) para que el
-// cierre se bloquee mientras queden pendientes.
+// Avisa al padre con onEstado({ puede, pendientes, decididas, items }).
+// obligatorio (por defecto): el cierre se bloquea mientras queden pendientes. Así
+// sigue el cierre diario de Comercial. Logística lo usa con obligatorio={false}: la
+// bitácora se envía igual y lo que falte queda como desvío (29-12-2026).
 // ═══════════════════════════════════════════════════════════════════════════
 import { useState, useEffect, useCallback } from 'react'
 import { supabase } from '../../supabase'
@@ -29,7 +31,7 @@ const AUS_OPC = [
   ['licencia_medica', 'Licencia médica'], ['vacaciones', 'Vacaciones'], ['otro', 'Otro (justificada)'],
 ]
 
-export function PanelValidacionCierre({ cu, fecha, onEstado, compacto = false }) {
+export function PanelValidacionCierre({ cu, fecha, onEstado, compacto = false, obligatorio = true }) {
   const [puede, setPuede] = useState(null)
   const [items, setItems] = useState([])
   const [cargando, setCarg] = useState(true)
@@ -55,7 +57,7 @@ export function PanelValidacionCierre({ cu, fecha, onEstado, compacto = false })
   }, [hasta])
 
   useEffect(() => { cargar() }, [cargar])
-  useEffect(() => { if (puede !== null) onEstado?.({ puede, pendientes: items.length, decididas }) }, [puede, items.length, decididas]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (puede !== null) onEstado?.({ puede, pendientes: items.length, decididas, items }) }, [puede, items.length, decididas]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const clave = it => `${it.tipo}|${it.cod_contaline}|${it.fecha}`
   async function ejecutar(it, fn) {
@@ -116,6 +118,7 @@ export function PanelValidacionCierre({ cu, fecha, onEstado, compacto = false })
           <div style={{ fontSize: 13, fontWeight: 800, color: C.navy }}>Validación de jornada de tu equipo</div>
           <div style={{ fontSize: 11.5, color: C.slate, marginTop: 2, lineHeight: 1.45 }}>
             {cargando ? 'Revisando lo acumulado…'
+              : items.length && !obligatorio ? `${items.length} pendiente(s) hasta el ${fF(hasta)}. Puedes decidir aquí o después en Personas: no impide enviar la bitácora. Solo lo autorizado se paga.`
               : items.length ? `Para cerrar, decide lo acumulado hasta el ${fF(hasta)}: ${items.length} pendiente(s). Solo lo autorizado se paga.`
               : `Al día: sin horas extra, ausencias ni días fuera de turno pendientes hasta el ${fF(hasta)}.`}
           </div>

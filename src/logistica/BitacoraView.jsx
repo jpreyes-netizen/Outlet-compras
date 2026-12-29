@@ -20,6 +20,13 @@
 //   · un "No aplica" que contradice al WMS cuenta como no realizado
 //   · las HH.EE. no se digitan: se muestran las autorizadas en Personas
 //   · la bitácora enviada sin desvíos se valida sola (fn_log_bit_autovalidar)
+//
+// Días y plazo (desde config_sistema.bitacora_calendario_desde, 01-12-2026):
+//   · cuentan los días en que la bodega opera según la planificación de turnos
+//   · plazo: 12:00 del día de operación siguiente (log_bit_plazos)
+//   · dirección puede justificar un día; un borrador no cuenta en ninguna pantalla
+//   · se envía aunque haya horas extra sin decidir en Personas: queda como desvío
+//   Lectura única de los días: bitacoraDias.js · pantallas: BitacoraDias.jsx
 // ═══════════════════════════════════════════════════════════════════════════
 
 import React, { useState, useEffect, useMemo, useRef } from 'react'
@@ -27,6 +34,9 @@ import { supabase } from '../supabase'
 import { PanelValidacionCierre } from '../rrhh/asistencia/PanelValidacionCierre'
 import { css, subInicial, useNavMenu } from './ui_compartida.jsx'
 import PlanDelDiaBitacora from './PlanDelDiaBitacora.jsx'
+import { esAdminLog } from './InvAnular.jsx'
+import { EstadoDelDia, DetalleMes, PlazoEnvio, AprobadoresHHEE } from './BitacoraDias.jsx'
+import { estadoDia, resumenBodega, fPlazo, fueEnviada, tieneReglasNuevas } from './bitacoraDias.js'
 
 // ── Paleta institucional (misma del módulo Inventario) ──────────────────────
 const BV = {
@@ -179,6 +189,7 @@ function GuiaPanel({seccion, abierto, onToggle}) {
 }
 
 const ESTADOS_BIT = {
+  SIN_CREAR: {l:'SIN CREAR', c:BV.slate},
   BORRADOR:  {l:'BORRADOR',  c:BV.slate},
   ENVIADO:   {l:'ENVIADO',   c:BV.azul},
   VALIDADO:  {l:'VALIDADO',  c:BV.verde},
@@ -299,6 +310,8 @@ export default function BitacoraView({cu, sucs = [], soloSuc = undefined, onBack
   }, [soloSuc, cu?.rol, cu?.contexto_activo_sesion, cu?.sucursal_codigo, sucs])
 
   const esGlobal = alcance === null
+  // Justificar días y cambiar el plazo: administración de Logística real, no «ver como»
+  const esDir = esAdminLog(cu)
   // Códigos que este usuario puede consultar; [] cuando ve todo
   const scope = useMemo(() => Array.isArray(alcance) ? alcance : [], [alcance])
 
@@ -401,17 +414,18 @@ export default function BitacoraView({cu, sucs = [], soloSuc = undefined, onBack
       {vista==='dia' && planPerm && <PlanDelDiaBitacora bodega={bodega} fecha={fecha}
                                        onAbrir={onAbrirPlan ? ()=>salir(onAbrirPlan) : undefined}/>}
       {vista==='dia'   && <VistaDia    cu={cu} bodega={bodega} fecha={fecha} flash={flash} esGlobal={esGlobal}
-                                       sucs={sucs} onSucio={v=>{ sucioRef.current = v }}/>}
+                                       esDir={esDir} sucs={sucs} onSucio={v=>{ sucioRef.current = v }}/>}
       {vista==='hist'  && <VistaHist   cu={cu} bodega={bodega} flash={flash} esGlobal={esGlobal} scope={scope}
                                        onAbrir={(f)=>{setFecha(f); setVista('dia')}}/>}
-      {vista==='cumpl'  && <VistaCumpl  bodegas={bodegasVisibles} esGlobal={esGlobal} scope={scope}/>}
+      {vista==='cumpl'  && <VistaCumpl  bodegas={bodegasVisibles} esGlobal={esGlobal} scope={scope} esDir={esDir} flash={flash}
+                                        onAbrir={(b, f)=>{ setBodega(b); setFecha(f); setVista('dia') }}/>}
       {vista==='riesgo' && <VistaRiesgo bodegas={bodegasVisibles} esGlobal={esGlobal} scope={scope} bodega={bodega}/>}
     </div>
   )
 }
 
 // ═══════════════════════ VISTA DÍA — captura ═══════════════════════════════
-function VistaDia({cu, bodega, fecha, flash, esGlobal, sucs = [], onSucio}) {
+function VistaDia({cu, bodega, fecha, flash, esGlobal, esDir = false, sucs = [], onSucio}) {
   const [loading, setLoading]   = useState(true)
   const [guardando, setGuard]   = useState(false)
   const [bit, setBit]           = useState(null)
@@ -445,7 +459,9 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, sucs = [], onSucio}) {
   const bitId = `BIT-${bodega.toUpperCase()}-${fecha.replace(/-/g,'')}`
   const cerrada = bit?.estado === 'VALIDADO' && !esGlobal
   // Validación de jornada del equipo al cerrar (horas extra, ausencias, fuera de turno)
-  const [valJor, setValJor] = useState({ puede: false, pendientes: 0, decididas: 0 })
+  const [valJor, setValJor] = useState({ puede: false, pendientes: 0, decididas: 0, items: [] })
+  const [dia, setDia]       = useState(null)   // fila de v_log_bit_cumplimiento: si cuenta, plazo y justificación
+  const [pendP, setPendP]   = useState([])     // horas extra sin decidir y personas sin aprobador de ese día
 
   // FIX-BIT-05: foto de lo cargado para detectar cambios sin guardar
   const [snap, setSnap] = useState('')
@@ -550,10 +566,27 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, sucs = [], onSucio}) {
       cargarSistema()
       cargarTareas()
       cargarRiesgo()
+      cargarDia(miReq)
     } catch (e) {
       flash('error', 'No se pudo cargar la bitácora: ' + e.message)
     }
     setLoading(false)
+  }
+
+  // Estado del día frente al plazo y lo que falta resolver en Personas. Es aviso: si algo no
+  // responde, la bitácora se llena y se envía igual.
+  async function cargarDia(req = reqRef.current) {
+    setPendP([])
+    try {
+      const { data, error } = await supabase.from('v_log_bit_cumplimiento').select('*')
+        .eq('sucursal_codigo', bodega).eq('fecha', fecha).maybeSingle()
+      if (req !== reqRef.current) return
+      const d = error ? null : (data || null)
+      setDia(d)
+      if (!tieneReglasNuevas(d) || d.estado === 'VALIDADO' || d.estado_registro === 'NO_OPERATIVO') return
+      const { data: pp } = await supabase.rpc('fn_log_bit_pendientes_dia', { p_bodega: bodega, p_fecha: fecha })
+      if (req === reqRef.current) setPendP(pp || [])
+    } catch { if (req === reqRef.current) setDia(null) }
   }
 
   // ── Libro de movimientos del día (lo que efectivamente registró el WMS) ──
@@ -748,10 +781,9 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, sucs = [], onSucio}) {
         e.push(`${n}: indicar motivo de la ausencia`)
       }
     })
-    if (!esGlobal && valJor.puede && valJor.pendientes > 0)
-      e.push(`Validación de jornada: ${valJor.pendientes} pendiente(s) de tu equipo`)
+    // Las validaciones de Personas no están aquí: avisan y quedan como desvío, no impiden enviar
     return e
-  }, [checklist, lineas, turnos, operarios, catCats, catChecks, valJor, esGlobal, aplicaV2])  // FIX-BIT-02: el cierre no recalculaba y ENVIAR quedaba bloqueado
+  }, [checklist, lineas, turnos, operarios, catCats, catChecks, aplicaV2])  // FIX-BIT-02: el cierre no recalculaba y ENVIAR quedaba bloqueado
 
   const completadas = checklist.filter(c => lineas[c.actividad_codigo]?.avance).length
   const presentes   = Object.values(turnos).filter(t => t.presencia === 'PRESENTE').length
@@ -775,7 +807,8 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, sucs = [], onSucio}) {
         updated_at:new Date().toISOString(),
       }
       if (nuevoEstado === 'ENVIADO' && !esGlobal && valJor.puede) {
-        cab.validacion_jornada = { revisado_hasta: fecha, pendientes: valJor.pendientes, decididas: valJor.decididas, por: cu?.nombre || null, at: new Date().toISOString() }
+        cab.validacion_jornada = { revisado_hasta: fecha, pendientes: valJor.pendientes, decididas: valJor.decididas, por: cu?.nombre || null, at: new Date().toISOString(),
+          detalle: (valJor.items || []).map(i => ({ tipo: i.tipo, cod: i.cod_contaline, nombre: i.empleado, fecha: i.fecha, minutos: i.minutos ?? null })) }
       }
       if (nuevoEstado === 'VALIDADO') {
         cab.validado_por = cu?.id || null
@@ -849,7 +882,11 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, sucs = [], onSucio}) {
         if (e4) throw e4
       }
 
-      flash('ok', nuevoEstado === 'BORRADOR' ? 'Borrador guardado.'
+      // Deja anotado lo que queda por resolver en Personas (desvío «HH.EE. pendientes»). Si no
+      // responde, la bitácora ya está enviada y la revisión diaria lo anota.
+      if (nuevoEstado === 'ENVIADO') await supabase.rpc('fn_log_bit_pendientes_refrescar', { p_bitacora: bitId }).then(() => {}, () => {})
+
+      flash('ok', nuevoEstado === 'BORRADOR' ? 'Borrador guardado. Todavía no cuenta como enviada.'
           : nuevoEstado === 'ENVIADO' ? `Bitácora de ${sucNombre} enviada para validación.`
           : 'Bitácora validada.')
       cargar()
@@ -863,11 +900,13 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, sucs = [], onSucio}) {
 
   return (
     <>
+      <EstadoDelDia dia={dia} esDir={esDir} onCambio={()=>cargarDia()}/>
+
       {/* Resumen del día */}
       <div style={{display:'flex', flexWrap:'wrap', border:`1px solid ${BV.line}`, borderRadius:4,
         background:'#fff', marginBottom:12, overflow:'hidden'}}>
         <BvKpi label="Fecha" value={fecha.slice(8,10)+'/'+fecha.slice(5,7)} sub={fmtF(fecha)}/>
-        <BvKpi label="Estado" value={<BvPunto estado={bit?.estado || 'BORRADOR'}/>}
+        <BvKpi label="Estado" value={<BvPunto estado={bit?.estado || 'SIN_CREAR'}/>}
                sub={bit?.responsable_nombre || 'sin registrar'}/>
         <BvKpi label="Actividades" value={`${completadas}/${checklist.length}`}
                c={completadas===checklist.length?BV.verde:BV.ambar} sub="registradas"/>
@@ -1575,7 +1614,16 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, sucs = [], onSucio}) {
           placeholder="Observación general del día (opcional)" value={obsGeneral} disabled={cerrada}
           onChange={e=>setObsGen(e.target.value)}/>
         <div style={{flex:1, minWidth:220}}>
-          {!cerrada && !esGlobal && <PanelValidacionCierre cu={cu} fecha={fecha} onEstado={setValJor} compacto />}
+          {!cerrada && !esGlobal && <PanelValidacionCierre cu={cu} fecha={fecha} onEstado={setValJor} obligatorio={false} compacto />}
+          {!cerrada && pendP.length > 0 && (
+            <div style={{fontSize:11.5, color:BV.ambar, marginBottom:8, lineHeight:1.5}}>
+              <strong>HH.EE. pendientes:</strong>{' '}
+              {pendP.map(p => p.motivo === 'SIN_APROBADOR'
+                ? `${p.nombre} – sin aprobador asignado`
+                : `${p.nombre} (${String(p.horas ?? 0).replace('.', ',')} h) – decide ${p.aprobador || 'nadie asignado'}`).join(' · ')}.
+              {' '}La bitácora se puede enviar: queda como desvío hasta que se resuelva en Personas.
+            </div>
+          )}
           {errores.length > 0 && (
             <div style={{fontSize:11.5, color:BV.rojo, marginBottom:8, lineHeight:1.5}}>
               <strong>{errores.length} {errores.length===1?'dato pendiente':'datos pendientes'}:</strong><br/>
@@ -1590,8 +1638,9 @@ function VistaDia({cu, bodega, fecha, flash, esGlobal, sucs = [], onSucio}) {
           )}
           {!cerrada && reglasV2 && bit?.estado !== 'VALIDADO' && (
             <div style={{fontSize:11, color:BV.slate, marginBottom:8, lineHeight:1.5}}>
-              Enviada a tiempo, completa y sin desvíos (incumplimientos, "No aplica" sin motivo o
-              contradicciones con el WMS), se valida sola al día siguiente. Con desvíos, la revisa el director.
+              Enviada a tiempo, completa y sin desvíos (incumplimientos, "No aplica" sin motivo,
+              contradicciones con el WMS o horas extra sin decidir), se valida sola después del plazo.
+              Con desvíos, la revisa el director.
             </div>
           )}
           {!cerrada && (
@@ -1685,12 +1734,13 @@ function VistaHist({cu, bodega, flash, esGlobal, scope = [], onAbrir}) {
         )}
         {pendientes - conDesvios > 0 && (
           <span style={{fontSize:11.5, fontWeight:700, color:BV.azul}}
-            title="Las bitácoras enviadas a tiempo, completas y sin desvíos se validan solas al día siguiente">
+            title="Las bitácoras enviadas a tiempo, completas y sin desvíos se validan solas después del plazo">
             {pendientes - conDesvios} {pendientes - conDesvios === 1 ? 'enviada espera' : 'enviadas esperan'} validación
           </span>
         )}
         <span style={{marginLeft:'auto', fontSize:11.5, color:BV.slate, fontVariantNumeric:'tabular-nums'}}>
-          {visibles.length} registros
+          {visibles.filter(fueEnviada).length} enviadas
+          {visibles.some(f => !fueEnviada(f)) ? ` · ${visibles.filter(f => !fueEnviada(f)).length} en borrador (no cuentan)` : ''}
         </span>
       </div>
 
@@ -1732,6 +1782,9 @@ function VistaHist({cu, bodega, flash, esGlobal, scope = [], onAbrir}) {
                       <div style={{fontSize:9.5, fontWeight:700, color:BV.slate, marginTop:2, letterSpacing:0.3}}
                         title="Validada por el sistema: enviada a tiempo, completa y sin desvíos">AUTOMÁTICA</div>
                     )}
+                    {!fueEnviada(f) && (
+                      <div style={{fontSize:10.5, color:BV.slate, marginTop:2}}>No cuenta: falta enviarla</div>
+                    )}
                   </td>
                   <td style={{...tdS, color:BV.slate}}>{f.responsable_nombre || '—'}</td>
                   <td style={{...tdS, textAlign:'right', fontVariantNumeric:'tabular-nums'}}
@@ -1741,12 +1794,12 @@ function VistaHist({cu, bodega, flash, esGlobal, scope = [], onAbrir}) {
                   <td style={{...tdS, textAlign:'right', fontVariantNumeric:'tabular-nums',
                     color:inc>0?BV.rojo:BV.slate, fontWeight:inc>0?700:400}}>{inc || '—'}</td>
                   <td style={{...tdS, textAlign:'right', fontVariantNumeric:'tabular-nums', fontWeight:700,
-                    color: pct===null ? BV.slate : pct>=90 ? BV.verde : pct>=70 ? BV.ambar : BV.rojo}}>
-                    {pct === null ? '—' : pct + '%'}
+                    color: pct===null || !fueEnviada(f) ? BV.slate : pct>=90 ? BV.verde : pct>=70 ? BV.ambar : BV.rojo}}>
+                    {pct === null || !fueEnviada(f) ? '—' : pct + '%'}
                   </td>
                   <td style={{...tdS, fontSize:11, maxWidth:240, color: f.requiere_revision ? BV.rojo : BV.slate,
                     fontWeight: f.requiere_revision ? 600 : 400}} title={desv.join(' · ')}>
-                    {f.desvios === null || f.desvios === undefined ? '—'
+                    {f.desvios === null || f.desvios === undefined || !fueEnviada(f) ? '—'
                       : desv.length === 0 ? <span style={{color:BV.verde}}>Sin desvíos</span>
                       : desv.slice(0,2).join(' · ') + (desv.length > 2 ? ` · +${desv.length-2}` : '')}
                   </td>
@@ -1767,47 +1820,49 @@ function VistaHist({cu, bodega, flash, esGlobal, scope = [], onAbrir}) {
 }
 
 // ═══════════════════════ VISTA CUMPLIMIENTO ════════════════════════════════
-function VistaCumpl({bodegas, esGlobal, scope = []}) {
+// Los días salen de v_log_bit_cumplimiento, igual que en el Panel de control: mismas cifras.
+const finDeMes = ym => { const [a, m] = ym.split('-').map(Number); return `${ym}-${String(new Date(Date.UTC(a, m, 0)).getUTCDate()).padStart(2, '0')}` }
+const moverMes = (ym, n) => { const [a, m] = ym.split('-').map(Number); return new Date(Date.UTC(a, m - 1 + n, 1)).toISOString().slice(0, 7) }
+const nombreMes = ym => new Date(`${ym}-15T12:00:00Z`).toLocaleDateString('es-CL', {month:'long', year:'numeric', timeZone:'UTC'})
+const PRIMER_MES = '2026-10'   // la bitácora es obligatoria desde octubre de 2026
+
+function VistaCumpl({bodegas, esGlobal, scope = [], esDir = false, flash, onAbrir}) {
   const [loading, setLoading] = useState(true)
-  const [comp, setComp]       = useState([])
+  const [mes, setMes]         = useState(()=>hoyISO().slice(0, 7))
+  const [dias, setDias]       = useState([])
+  const [semana, setSemana]   = useState([])
+  const [suc, setSuc]         = useState(bodegas.length === 1 ? bodegas[0].k : null)   // bodega elegida para el detalle
   const [mot,  setMot]        = useState([])
   const [motNA, setMotNA]     = useState([])
-  const [sinRep, setSinRep]   = useState([])
   const [pend, setPend]       = useState([])
+  const [error, setError]     = useState(null)
+  const reqRef = useRef(0)
 
-  useEffect(() => { cargar() /* eslint-disable-next-line */ }, [])
+  useEffect(() => { cargar() /* eslint-disable-next-line */ }, [mes])
 
   async function cargar() {
-    setLoading(true)
-    const desde = new Date(); desde.setDate(1)
-    const d0 = desde.toLocaleDateString('en-CA', {timeZone:'America/Santiago'})
+    const req = ++reqRef.current
+    const d0 = `${mes}-01`, d1 = finDeMes(mes), hoy = hoyISO()
+    const d7 = new Date(new Date(`${hoy}T12:00:00Z`).getTime() - 6 * 864e5).toISOString().slice(0, 10)
+    setError(null)
     try {
       // Todas las consultas se acotan al alcance del usuario
-      const fRes  = supabase.from('v_log_bitacora_resumen').select('*').gte('fecha', d0).limit(2000)
-      // FIX-BIT-05: un borrador no cuenta como reporte
-      const fBits = supabase.from('log_bitacora').select('sucursal_codigo, fecha')
-        .eq('fecha', hoyISO()).in('estado', ['ENVIADO','VALIDADO'])
-      // Los motivos se leen a través de la cabecera para poder filtrar por bodega.
-      // "Frenos" = solo incumplimientos; los motivos de "No aplica" van en su propio ranking.
-      const fLin  = supabase.from('log_bitacora_lineas')
-        .select('motivo, avance, actividad_codigo, log_bitacora!inner(sucursal_codigo, fecha)')
-        .not('motivo','is',null).gte('log_bitacora.fecha', d0).limit(5000)
-      const [res, lin, bits] = await Promise.all([
-        esGlobal ? fRes  : fRes.in('sucursal_codigo', scope),
-        esGlobal ? fLin  : fLin.in('log_bitacora.sucursal_codigo', scope),
-        esGlobal ? fBits : fBits.in('sucursal_codigo', scope),
+      const alcance = (q, col) => esGlobal ? q : q.in(col, scope)
+      const leerDias = (a, b) => alcance(supabase.from('v_log_bit_cumplimiento').select('*').gte('fecha', a).lte('fecha', b), 'sucursal_codigo')
+        .order('fecha').order('sucursal_codigo').limit(500)
+      const [res, sem, lin] = await Promise.all([
+        leerDias(d0, d1), leerDias(d7, hoy),
+        // Los motivos se leen a través de la cabecera para poder filtrar por bodega; un borrador no cuenta.
+        // "Frenos" = solo incumplimientos; los motivos de "No aplica" van en su propio ranking.
+        alcance(supabase.from('log_bitacora_lineas')
+          .select('motivo, avance, actividad_codigo, log_bitacora!inner(sucursal_codigo, fecha, estado)')
+          .not('motivo','is',null).gte('log_bitacora.fecha', d0).lte('log_bitacora.fecha', d1)
+          .in('log_bitacora.estado', ['ENVIADO','VALIDADO','OBSERVADO']), 'log_bitacora.sucursal_codigo').limit(5000),
       ])
-      const porSuc = {}
-      ;(res.data || []).forEach(r => {
-        const s = porSuc[r.sucursal_codigo] || (porSuc[r.sucursal_codigo] = {dias:0, suma:0, n:0, inc:0})
-        s.dias++
-        s.inc += (r.parciales || 0) + (r.no_realizadas || 0)
-        if (r.pct_cumplimiento !== null) { s.suma += Number(r.pct_cumplimiento); s.n++ }
-      })
-      setComp(bodegas.map(b => ({
-        ...b, ...(porSuc[b.k] || {dias:0, suma:0, n:0, inc:0}),
-        pct: porSuc[b.k]?.n ? Math.round(porSuc[b.k].suma / porSuc[b.k].n) : null,
-      })))
+      if (req !== reqRef.current) return
+      if (res.error) throw res.error
+      setDias(res.data || [])
+      setSemana(sem.data || [])
 
       const cnt = {}, cntNA = {}
       ;(lin.data || []).forEach(l => {
@@ -1817,28 +1872,36 @@ function VistaCumpl({bodegas, esGlobal, scope = []}) {
       setMot(Object.entries(cnt).sort((a,b)=>b[1]-a[1]))
       setMotNA(Object.entries(cntNA).sort((a,b)=>b[1]-a[1]))
 
-      const hoyBod = new Set((bits.data || []).map(b=>b.sucursal_codigo))
-      setSinRep(bodegas.filter(b => !hoyBod.has(b.k)))
-
       let qp = supabase.from('v_log_bit_cat_estado').select('*').eq('pendiente', true)
         .order('dias_pendiente', {ascending:false}).limit(40)
       if (!esGlobal) qp = qp.in('sucursal_codigo', scope)
       const { data:pn } = await qp
-      setPend(pn || [])
-    } catch (e) { /* vista vacía */ }
-    setLoading(false)
+      if (req === reqRef.current) setPend(pn || [])
+    } catch (e) { if (req === reqRef.current) setError(e.message || String(e)) }
+    if (req === reqRef.current) setLoading(false)
   }
 
   if (loading) return <div style={{padding:'30px 4px', color:BV.slate, fontSize:12.5}}>Cargando…</div>
 
   const maxMot = mot.length ? mot[0][1] : 1
+  const hoy = hoyISO()
+  const comp = bodegas.map(b => ({...b, ...resumenBodega(dias.filter(r => r.sucursal_codigo === b.k))}))
+  const nomB = c => BODEGAS.find(b => b.k === c)?.l || c
+  const vencidas = semana.filter(r => r.obligatorio && ['FALTANTE','SIN_ENVIAR'].includes(r.estado_registro))
+  const deHoy = semana.filter(r => r.fecha === hoy && r.obligatorio && r.estado_registro === 'EN_PLAZO')
+  const pctC = v => v >= 90 ? BV.verde : v >= 70 ? BV.ambar : BV.rojo
 
   return (
     <>
       <BvGuia titulo="CÓMO SE LEE ESTE TABLERO">
-        <strong>Últimos 7 días:</strong> una celda por bodega y día. Verde ≥ 90%, ámbar ≥ 70%, rojo
-        bajo 70%. Fondo rojo claro con guion es un día sin bitácora — eso pesa más que un mal
-        porcentaje, porque significa que nadie miró.
+        <strong>Días obligatorios:</strong> los días en que la bodega operó según la planificación de turnos y cuyo
+        plazo ya venció. No cuentan feriados irrenunciables, días sin operación ni días excluidos por dirección. Un
+        borrador no es una bitácora enviada.
+        <div style={{marginTop:8}}>
+          <strong>Últimos 7 días:</strong> una celda por bodega y día. Verde ≥ 90%, ámbar ≥ 70%, rojo bajo 70%.
+          Fondo rojo claro es una bitácora vencida sin enviar — eso pesa más que un mal porcentaje, porque
+          significa que nadie miró.
+        </div>
         <div style={{marginTop:8}}>
           <strong>Categorías pendientes de regularizar:</strong> lo observado en el cierre de bodega que
           todavía no vuelve a estar OK. La columna de días es la métrica que importa: mide cuánto demora
@@ -1850,54 +1913,92 @@ function VistaCumpl({bodegas, esGlobal, scope = []}) {
         </div>
       </BvGuia>
 
-      {sinRep.length > 0 && (
-        <div style={{display:'flex', alignItems:'center', gap:12, padding:'8px 14px', marginBottom:12,
+      {error && (
+        <div role="alert" style={{padding:'8px 14px', marginBottom:12, borderRadius:3, fontSize:12, fontWeight:600,
+          background:'#FCF3F1', border:`1px solid ${BV.rojo}40`, borderLeft:`3px solid ${BV.rojo}`, color:BV.rojo}}>
+          No se pudo leer el cumplimiento: {error}
+        </div>
+      )}
+
+      {vencidas.length > 0 && (
+        <div style={{display:'flex', alignItems:'baseline', gap:12, padding:'8px 14px', marginBottom:12, flexWrap:'wrap',
           background:'#FCF3F1', border:`1px solid ${BV.rojo}40`, borderLeft:`3px solid ${BV.rojo}`, borderRadius:3}}>
           <div style={{fontSize:12, color:BV.rojo, fontWeight:700}}>
-            {sinRep.length === 1 ? 'Una bodega no ha reportado hoy' : `${sinRep.length} bodegas no han reportado hoy`}
+            {vencidas.length === 1 ? 'Una bitácora venció sin enviarse' : `${vencidas.length} bitácoras vencieron sin enviarse`} en los últimos 7 días
           </div>
-          <div style={{fontSize:11.5, color:BV.slate}}>{sinRep.map(b=>b.l).join(' · ')}</div>
+          <div style={{fontSize:11.5, color:BV.slate}}>
+            {vencidas.map(r=>`${nomB(r.sucursal_codigo)} ${r.fecha.slice(8,10)}-${r.fecha.slice(5,7)}${r.estado_registro === 'SIN_ENVIAR' ? ' (borrador)' : ''}`).join(' · ')}
+          </div>
+        </div>
+      )}
+      {deHoy.length > 0 && (
+        <div style={{fontSize:12, color:BV.slate, marginBottom:12, lineHeight:1.5}}>
+          <strong style={{color:BV.ink}}>Hoy falta enviar:</strong> {[...new Set(deHoy.map(r => r.plazo_local))].map(p =>
+            `${deHoy.filter(r => r.plazo_local === p).map(r => nomB(r.sucursal_codigo)).join(', ')} (hasta el ${fPlazo(p)})`).join(' · ')}
         </div>
       )}
 
       {/* Tablero semanal: bodega × día, semáforo */}
-      <SemanaGrid bodegas={bodegas} esGlobal={esGlobal} scope={scope}/>
+      <SemanaGrid bodegas={bodegas} rows={semana} onAbrir={onAbrir}/>
 
-      <div style={{fontSize:10.5, fontWeight:700, letterSpacing:0.8, color:BV.slate,
-        textTransform:'uppercase', marginBottom:8}}>Cumplimiento del mes por bodega</div>
-      <div style={{border:`1px solid ${BV.line}`, borderRadius:4, background:'#fff', marginBottom:20, overflowX:'auto'}}>
-        <table style={{width:'100%', borderCollapse:'collapse', minWidth:620}}>
+      <div style={{display:'flex', alignItems:'center', gap:10, marginBottom:8, flexWrap:'wrap'}}>
+        <div style={{fontSize:10.5, fontWeight:700, letterSpacing:0.8, color:BV.slate,
+          textTransform:'uppercase'}}>Cumplimiento por bodega</div>
+        <div style={{display:'inline-flex', alignItems:'center', border:`1px solid ${BV.line}`, borderRadius:3, background:'#fff'}}>
+          <button onClick={()=>setMes(m=>moverMes(m, -1))} disabled={mes <= PRIMER_MES} aria-label="Mes anterior"
+            style={{...bvBtn('ghost'), padding:'5px 10px', opacity: mes <= PRIMER_MES ? 0.35 : 1}}>‹</button>
+          <span style={{fontSize:12, fontWeight:700, color:BV.ink, minWidth:120, textAlign:'center'}}>{nombreMes(mes)}</span>
+          <button onClick={()=>setMes(m=>moverMes(m, 1))} disabled={mes >= hoy.slice(0, 7)} aria-label="Mes siguiente"
+            style={{...bvBtn('ghost'), padding:'5px 10px', opacity: mes >= hoy.slice(0, 7) ? 0.35 : 1}}>›</button>
+        </div>
+      </div>
+      <div style={{border:`1px solid ${BV.line}`, borderRadius:4, background:'#fff', marginBottom:14, overflowX:'auto'}}>
+        <table style={{width:'100%', borderCollapse:'collapse', minWidth:860}}>
           <thead><tr style={{background:BV.bgHead}}>
             <th style={thS()}>Bodega</th>
-            <th style={thS(true)}>Días reportados</th>
+            <th style={thS(true)} title="Días en que la bodega operó y cuyo plazo ya venció">Días obligatorios</th>
+            <th style={thS(true)}>A tiempo</th>
+            <th style={thS(true)}>Fuera de plazo</th>
+            <th style={thS(true)} title="Sin bitácora o en borrador">Sin enviar</th>
+            <th style={thS(true)} title="Feriados, días sin operación y días excluidos">No cuentan</th>
+            <th style={thS(true)}>% a tiempo</th>
             <th style={thS(true)}>Incumplimientos</th>
             <th style={thS(true)}>Cumplimiento promedio</th>
           </tr></thead>
           <tbody>
-            {comp.map(c => (
-              <tr key={c.k} style={{borderBottom:`1px solid ${BV.lineSoft}`}}>
+            {comp.map(c => {
+              const n = {...tdS, textAlign:'right', fontVariantNumeric:'tabular-nums'}
+              const sin = c.borrador + c.faltan
+              return (
+              <tr key={c.k} onClick={()=>setSuc(v => v === c.k && bodegas.length > 1 ? null : c.k)}
+                style={{borderBottom:`1px solid ${BV.lineSoft}`, cursor:'pointer', background: suc === c.k ? '#EEF1F7' : 'transparent'}}>
                 <td style={{...tdS, fontWeight:700}}>{c.l}</td>
-                <td style={{...tdS, textAlign:'right', fontVariantNumeric:'tabular-nums',
-                  color:c.dias===0?BV.rojo:BV.ink}}>{c.dias}</td>
-                <td style={{...tdS, textAlign:'right', fontVariantNumeric:'tabular-nums',
-                  color:c.inc>0?BV.rojo:BV.slate}}>{c.inc || '—'}</td>
+                <td style={n}>{c.dias}</td>
+                <td style={{...n, fontWeight:700}}>{c.aTiempo}</td>
+                <td style={{...n, color:c.tarde>0?BV.ambar:BV.slate}}>{c.tarde || '—'}</td>
+                <td style={{...n, color:sin>0?BV.rojo:BV.slate}} title={c.borrador ? `${c.borrador} en borrador` : ''}>
+                  {sin || '—'}{c.borrador > 0 ? <span style={{fontSize:10.5}}> ({c.borrador} borr.)</span> : null}</td>
+                <td style={{...n, color:BV.slate}}>{c.noCuentan || '—'}</td>
+                <td style={{...n, fontWeight:700, color:c.pctTiempo === null ? BV.slate : pctC(c.pctTiempo)}}>
+                  {c.pctTiempo === null ? '—' : `${String(c.pctTiempo).replace('.', ',')}%`}</td>
+                <td style={{...n, color:c.inc>0?BV.rojo:BV.slate}}>{c.inc || '—'}</td>
                 <td style={{...tdS, textAlign:'right'}}>
                   {c.pct === null ? <span style={{color:BV.slate}}>—</span> : (
                     <div style={{display:'inline-flex', alignItems:'center', gap:8}}>
                       <div style={{width:70, height:5, background:BV.lineSoft, borderRadius:2, overflow:'hidden'}}>
-                        <div style={{width:`${Math.min(c.pct,100)}%`, height:'100%',
-                          background:c.pct>=90?BV.verde:c.pct>=70?BV.ambar:BV.rojo}}/>
+                        <div style={{width:`${Math.min(c.pct,100)}%`, height:'100%', background:pctC(c.pct)}}/>
                       </div>
                       <span style={{fontVariantNumeric:'tabular-nums', fontWeight:700, minWidth:36,
-                        textAlign:'right', color:c.pct>=90?BV.verde:c.pct>=70?BV.ambar:BV.rojo}}>{c.pct}%</span>
+                        textAlign:'right', color:pctC(c.pct)}}>{c.pct}%</span>
                     </div>
                   )}
                 </td>
               </tr>
-            ))}
+            )})}
           </tbody>
         </table>
       </div>
+      <DetalleMes key={`${mes}|${suc}`} rows={dias} bodega={suc} mes={mes} esDir={esDir} onAbrir={onAbrir} onCambio={cargar}/>
 
       {/* Categorías observadas y hace cuántos días — la métrica de regularización */}
       <div style={{fontSize:10.5, fontWeight:700, letterSpacing:0.8, color:BV.slate,
@@ -1981,49 +2082,52 @@ function VistaCumpl({bodegas, esGlobal, scope = []}) {
           ))}
         </div>
       </>)}
+
+      <div style={{height:20}}/>
+      <PlazoEnvio esDir={esDir} flash={flash} onCambio={cargar}/>
+      <AprobadoresHHEE bodegas={bodegas} esDir={esDir}/>
     </>
   )
 }
 
 
 // ═══════════════════════ TABLERO SEMANAL (bodega × día) ════════════════════
-function SemanaGrid({bodegas = BODEGAS, esGlobal = true, scope = []}) {
-  const [datos, setDatos] = useState(null)
-
-  useEffect(() => { (async () => {
-    const d = new Date(); d.setDate(d.getDate() - 6)
-    const d0 = d.toLocaleDateString('en-CA', {timeZone:'America/Santiago'})
-    let q = supabase.from('v_log_bitacora_resumen')
-      .select('sucursal_codigo, fecha, estado, pct_cumplimiento').gte('fecha', d0).limit(200)
-    if (!esGlobal) q = q.in('sucursal_codigo', scope)
-    const { data } = await q
-    const m = {}
-    ;(data || []).forEach(r => { m[`${r.sucursal_codigo}|${r.fecha}`] = r })
-    setDatos(m)
-  })() }, [])
-
+function SemanaGrid({bodegas = BODEGAS, rows = [], onAbrir}) {
+  const datos = useMemo(() => Object.fromEntries(rows.map(r => [`${r.sucursal_codigo}|${r.fecha}`, r])), [rows])
   const dias = useMemo(() => {
-    const out = []
-    for (let i = 6; i >= 0; i--) {
-      const d = new Date(); d.setDate(d.getDate() - i)
-      out.push({
-        iso: d.toLocaleDateString('en-CA', {timeZone:'America/Santiago'}),
-        dow: d.toLocaleDateString('es-CL', {weekday:'short', timeZone:'America/Santiago'}).replace('.',''),
-        dm:  d.toLocaleDateString('es-CL', {day:'2-digit', month:'2-digit', timeZone:'America/Santiago'}),
-        domingo: d.getDay() === 0,
-      })
-    }
-    return out
-  }, [esGlobal, scope])
+    const base = new Date(`${hoyISO()}T12:00:00Z`).getTime()
+    return Array.from({length:7}, (_, i) => {
+      const d = new Date(base - (6 - i) * 864e5)
+      return {
+        iso: d.toISOString().slice(0, 10),
+        dow: d.toLocaleDateString('es-CL', {weekday:'short', timeZone:'UTC'}).replace('.',''),
+        dm:  d.toLocaleDateString('es-CL', {day:'2-digit', month:'2-digit', timeZone:'UTC'}),
+        domingo: d.getUTCDay() === 0,
+      }
+    })
+  }, [])
 
-  if (!datos) return null
+  // Qué se ve en cada celda. Solo una bitácora enviada muestra porcentaje.
+  const celda = (r, domingo) => {
+    if (!r) return {t:'', bg:'#FAFAFB', fg:BV.line, tip: domingo ? 'Domingo' : 'No se mide'}
+    const e = estadoDia(r), pct = r.cumplimiento_pct == null ? null : Number(r.cumplimiento_pct)
+    if (fueEnviada(r)) return {
+      t: pct === null ? '·' : `${String(pct).replace('.', ',')}%`, sub: r.estado_registro === 'TARDIO' ? 'tarde' : null, tip: e.texto,
+      bg: pct === null ? BV.lineSoft : pct >= 90 ? '#E8F2EC' : pct >= 70 ? '#F7EEE3' : '#FCE9E6',
+      fg: pct === null ? BV.slate : pct >= 90 ? BV.verde : pct >= 70 ? BV.ambar : BV.rojo,
+    }
+    if (e.tono === 'bad')  return {t: r.estado_registro === 'SIN_ENVIAR' ? 'Borrador' : '—', bg:'#FCF3F1', fg:BV.rojo, tip:e.texto}
+    if (e.tono === 'warn') return {t:'Tarde', bg:'#F7EEE3', fg:BV.ambar, tip:e.texto}
+    return {t:e.corto, bg:'#FAFAFB', fg:BV.slate, suave:true, tip: r.estado_registro === 'EN_PLAZO' ? `${e.texto}: hasta el ${fPlazo(r.plazo_local)}` : e.texto}
+  }
+
   return (
     <>
       <div style={{fontSize:10.5, fontWeight:700, letterSpacing:0.8, color:BV.slate,
         textTransform:'uppercase', marginBottom:8}}>Últimos 7 días</div>
       <div style={{border:`1px solid ${BV.line}`, borderRadius:4, background:'#fff',
         marginBottom:20, overflowX:'auto'}}>
-        <table style={{width:'100%', borderCollapse:'collapse', minWidth:640}}>
+        <table style={{width:'100%', borderCollapse:'collapse', minWidth:680}}>
           <thead><tr style={{background:BV.bgHead}}>
             <th style={thS()}>Bodega</th>
             {dias.map(d=>(
@@ -2035,21 +2139,13 @@ function SemanaGrid({bodegas = BODEGAS, esGlobal = true, scope = []}) {
               <tr key={b.k} style={{borderBottom:`1px solid ${BV.lineSoft}`}}>
                 <td style={{...tdS, fontWeight:700, whiteSpace:'nowrap'}}>{b.l}</td>
                 {dias.map(d=>{
-                  const r = datos[`${b.k}|${d.iso}`]
-                  const pct = r?.pct_cumplimiento === null || r?.pct_cumplimiento === undefined
-                    ? null : Number(r.pct_cumplimiento)
-                  const bg = !r ? (d.domingo ? '#FAFAFB' : '#FCF3F1')
-                    : pct === null ? BV.lineSoft
-                    : pct >= 90 ? '#E8F2EC' : pct >= 70 ? '#F7EEE3' : '#FCE9E6'
-                  const fg = !r ? (d.domingo ? BV.line : BV.rojo)
-                    : pct === null ? BV.slate
-                    : pct >= 90 ? BV.verde : pct >= 70 ? BV.ambar : BV.rojo
+                  const r = datos[`${b.k}|${d.iso}`], c = celda(r, d.domingo)
                   return (
-                    <td key={d.iso} title={r ? `${r.estado}` : (d.domingo ? 'Domingo' : 'Sin bitácora')}
-                      style={{...tdS, textAlign:'center', background:bg, color:fg,
-                        fontWeight:700, fontVariantNumeric:'tabular-nums', fontSize:11.5,
+                    <td key={d.iso} title={c.tip} onClick={r && onAbrir ? ()=>onAbrir(b.k, d.iso) : undefined}
+                      style={{...tdS, textAlign:'center', background:c.bg, color:c.fg, cursor: r && onAbrir ? 'pointer' : 'default',
+                        fontWeight:c.suave ? 500 : 700, fontVariantNumeric:'tabular-nums', fontSize:c.suave ? 11 : 11.5,
                         borderLeft:`1px solid ${BV.lineSoft}`}}>
-                      {r ? (pct === null ? '·' : pct + '%') : (d.domingo ? '' : '—')}
+                      {c.t}{c.sub && <div style={{fontSize:9.5, fontWeight:600, color:BV.ambar}}>{c.sub}</div>}
                     </td>
                   )
                 })}
@@ -2058,7 +2154,7 @@ function SemanaGrid({bodegas = BODEGAS, esGlobal = true, scope = []}) {
           </tbody>
         </table>
         <div style={{padding:'7px 12px', fontSize:10.5, color:BV.slate, borderTop:`1px solid ${BV.lineSoft}`}}>
-          Verde ≥ 90 · Ámbar ≥ 70 · Rojo &lt; 70 · Fondo rojo claro sin porcentaje = día sin bitácora
+          Verde ≥ 90 · Ámbar ≥ 70 · Rojo &lt; 70 · Fondo rojo claro = vencida sin enviar (un borrador no cuenta) · Gris = no se mide
         </div>
       </div>
     </>
