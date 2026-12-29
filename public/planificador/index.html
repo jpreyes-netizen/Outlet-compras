@@ -11,14 +11,19 @@
   --bg:#F2F2F7; --card:#FFFFFF; --card2:#F7F7FA; --ink:#1C1C1E; --ink2:#6E6E73; --line:#E5E5EA; --azul:#007AFF;
   --rojo:#D70015; --rojo-bg:#FFE9E7; --ambar:#B25F00; --ambar-bg:#FFF1DC; --verde:#1E7B34; --verde-bg:#E6F6EA; --gris-bg:#EFEFF4;
   --fuera:#F4F4F7; --sombra:0 1px 2px rgba(0,0,0,.04), 0 4px 16px rgba(0,0,0,.04); color-scheme:light;
+  /* Contraste (22-12-2026): cuadros de texto en blanco con borde visible y botones de color sólido con texto legible.
+     --borde da 3:1 o más contra el fondo; --accion y --accion-t dan más de 4,5:1 con su texto. */
+  --campo:#FFFFFF; --borde:#85858C; --accion:#005BC4; --accion-t:#0055B8;
   box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
 }
 @media (prefers-color-scheme:dark){ :root:not([data-theme="light"]){
   --bg:#000000; --card:#1C1C1E; --card2:#2C2C2E; --ink:#F2F2F7; --ink2:#A1A1A6; --line:#38383A; --azul:#0A84FF;
-  --rojo:#FF6961; --rojo-bg:#3A1A1A; --ambar:#FFB340; --ambar-bg:#3A2A12; --verde:#4CD964; --verde-bg:#13301B; --gris-bg:#2C2C2E; --fuera:#141416; --sombra:none; color-scheme:dark; } }
+  --rojo:#FF6961; --rojo-bg:#3A1A1A; --ambar:#FFB340; --ambar-bg:#3A2A12; --verde:#4CD964; --verde-bg:#13301B; --gris-bg:#2C2C2E; --fuera:#141416; --sombra:none; color-scheme:dark;
+  --campo:#1C1C1E; --borde:#8A8A91; --accion:#0A6CDB; --accion-t:#6CB4FF; } }
 :root[data-theme="dark"]{
   --bg:#000000; --card:#1C1C1E; --card2:#2C2C2E; --ink:#F2F2F7; --ink2:#A1A1A6; --line:#38383A; --azul:#0A84FF;
-  --rojo:#FF6961; --rojo-bg:#3A1A1A; --ambar:#FFB340; --ambar-bg:#3A2A12; --verde:#4CD964; --verde-bg:#13301B; --gris-bg:#2C2C2E; --fuera:#141416; --sombra:none; color-scheme:dark; }
+  --rojo:#FF6961; --rojo-bg:#3A1A1A; --ambar:#FFB340; --ambar-bg:#3A2A12; --verde:#4CD964; --verde-bg:#13301B; --gris-bg:#2C2C2E; --fuera:#141416; --sombra:none; color-scheme:dark;
+  --campo:#1C1C1E; --borde:#8A8A91; --accion:#0A6CDB; --accion-t:#6CB4FF; }
 *,*::before,*::after{box-sizing:inherit}
 [hidden]{display:none!important}
 html{scroll-padding-top:env(safe-area-inset-top,0px)}
@@ -31,12 +36,12 @@ h1,h2,h3{margin:0;font-weight:700;letter-spacing:-.01em} h1{font-size:1.7rem} h2
 /* Controles segmentados */
 .segmento{display:inline-flex;flex-wrap:wrap;gap:2px;background:var(--gris-bg);padding:3px;border-radius:10px}
 .segmento button{font:600 .88rem inherit;font-family:inherit;border:0;background:transparent;color:var(--ink);padding:6px 12px;border-radius:8px;cursor:pointer}
-.segmento button[aria-selected="true"]{background:var(--card);box-shadow:0 1px 3px rgba(0,0,0,.12)}
+.segmento button[aria-selected="true"]{background:var(--accion);color:#fff}
 .segmento button:disabled{opacity:.4;cursor:not-allowed}
 button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid color-mix(in srgb,var(--azul) 50%,transparent);outline-offset:1px}
-.btn{font:600 .9rem inherit;font-family:inherit;border:0;border-radius:10px;padding:8px 14px;cursor:pointer;background:var(--gris-bg);color:var(--azul)}
-.btn.principal{background:var(--azul);color:#fff} .btn.suave{background:transparent;color:var(--rojo);padding:6px 8px}
-.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn{font:600 .9rem inherit;font-family:inherit;border:1.5px solid var(--accion-t);border-radius:10px;padding:7px 14px;cursor:pointer;background:var(--card);color:var(--accion-t)}
+.btn.principal{background:var(--accion);border-color:var(--accion);color:#fff} .btn.suave{background:transparent;border-color:transparent;color:var(--rojo);padding:6px 8px}
+.btn:disabled{opacity:.55;cursor:not-allowed}
 .fila-botones{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .card{background:var(--card);border-radius:16px;padding:16px;margin-top:14px;box-shadow:var(--sombra)}
 .card.vacio{text-align:center;padding:36px 16px} .card.vacio p{color:var(--ink2);max-width:60ch;margin:.6rem auto 1rem}
@@ -45,10 +50,10 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 .grid-2>.card,.grid-2>.kpis{margin-top:14px}
 .barra-semana{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;background:var(--card);border-radius:16px;padding:10px 12px;box-shadow:var(--sombra)}
 .nav-semana{display:flex;align-items:center;gap:6px} .nav-semana b{font-size:1.02rem;min-width:16ch;text-align:center}
-.nav-semana button{width:34px;height:34px;border-radius:50%;border:0;background:var(--gris-bg);color:var(--azul);font-size:1.1rem;cursor:pointer}
+.nav-semana button{width:36px;height:36px;border-radius:50%;border:1.5px solid var(--accion-t);background:var(--card);color:var(--accion-t);font-size:1.1rem;cursor:pointer}
 .pill{display:inline-block;font-size:.78rem;font-weight:600;padding:3px 10px;border-radius:999px;white-space:nowrap}
 .pill.verde{background:var(--verde-bg);color:var(--verde)} .pill.rojo{background:var(--rojo-bg);color:var(--rojo)} .pill.ambar{background:var(--ambar-bg);color:var(--ambar)}
-.pill.azul{background:color-mix(in srgb,var(--azul) 14%,transparent);color:var(--azul)} .pill.gris{background:var(--gris-bg);color:var(--ink2)}
+.pill.azul{background:color-mix(in srgb,var(--azul) 14%,transparent);color:var(--accion-t)} .pill.gris{background:var(--gris-bg);color:var(--ink2)}
 .banner{background:var(--verde-bg);color:var(--verde);border-radius:12px;padding:10px 14px;margin-top:14px;font-weight:600}
 .t-rojo{color:var(--rojo)} .t-ambar{color:var(--ambar)}
 .kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px} .kpis-4{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}
@@ -65,7 +70,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 .mapa th{font-weight:600;color:var(--ink2);text-align:left;white-space:nowrap;padding-right:6px;font-size:.78rem}
 .mapa thead th{text-align:left;font-weight:500}
 .mapa td{min-width:28px;height:26px;text-align:center;border-radius:6px;cursor:pointer;font-weight:600;color:#1C1C1E}
-.mapa tr.sel th{color:var(--azul)}
+.mapa tr.sel th{color:var(--accion-t)}
 .c-cubierto{background:#D8F3DF} .c-critico{background:#FFD1CC} .c-fragil{background:#FFE3B3} .c-extra{background:#FFF1D6;outline:1.5px solid #FF9500;outline-offset:-1.5px} .c-fuera{background:var(--fuera);color:var(--ink2)!important}
 .mapa td.feriado{background:var(--gris-bg);color:var(--ink2);font-weight:500;cursor:default}
 .leyenda{display:flex;flex-wrap:wrap;gap:14px;margin-top:10px;font-size:.8rem;color:var(--ink2)}
@@ -76,7 +81,9 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 .tabla th{text-align:left;font-weight:600;color:var(--ink2);font-size:.8rem;padding:8px;border-bottom:1px solid var(--line)}
 .tabla td{padding:8px;border-bottom:1px solid var(--line);vertical-align:middle} .tabla td small{display:block;color:var(--ink2);font-size:.78rem}
 .tabla input[type=text]{width:100%;min-width:14rem}
-select,input[type=text],input[type=number],input[type=date],textarea{font:inherit;color:var(--ink);background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:7px 10px}
+select,input[type=text],input[type=number],input[type=date],textarea{font:inherit;color:var(--ink);background:var(--campo);border:1.5px solid var(--borde);border-radius:10px;padding:7px 10px}
+select:disabled,input:disabled,textarea:disabled{background:var(--gris-bg);border-color:var(--line);color:var(--ink);opacity:1;-webkit-text-fill-color:currentColor}
+input::placeholder,textarea::placeholder{color:var(--ink2);opacity:1}
 textarea{width:100%}
 .campo{display:flex;flex-direction:column;gap:4px;margin:8px 0;font-size:.85rem} .campo>span:first-child{color:var(--ink2)}
 .check{display:flex;gap:8px;align-items:center;margin:10px 0}
@@ -85,9 +92,9 @@ textarea{width:100%}
 .motivos{list-style:none;padding:0;margin:0} .motivos li{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid var(--line)}
 /* Paleta de tareas */
 .paleta{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:10px 0 12px} .paleta .sec{width:100%}
-.paleta button{display:flex;align-items:center;gap:7px;font:500 .85rem inherit;font-family:inherit;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:999px;padding:5px 12px 5px 6px;cursor:pointer}
+.paleta button{display:flex;align-items:center;gap:7px;font:500 .85rem inherit;font-family:inherit;border:1.5px solid var(--borde);background:var(--card);color:var(--ink);border-radius:999px;padding:5px 12px 5px 6px;cursor:pointer}
 .paleta button i{width:18px;height:18px;border-radius:50%;border:1px solid rgba(0,0,0,.08)} .paleta i.borrar{background:repeating-linear-gradient(45deg,#ddd 0 3px,#fff 3px 6px)}
-.paleta button[aria-pressed="true"]{border-color:var(--azul);box-shadow:0 0 0 2px var(--azul)}
+.paleta button[aria-pressed="true"]{border-color:var(--accion);box-shadow:0 0 0 2px var(--accion);font-weight:700}
 .paleta button:disabled{opacity:.5;cursor:not-allowed}
 /* Editor: barras continuas por persona */
 .editor{--nombre:240px;--slot:52px;overflow-x:auto;border:1px solid var(--line);border-radius:12px}
@@ -128,11 +135,10 @@ textarea{width:100%}
 .contingencia p{margin:.35rem 0;font-size:.86rem} .contingencia p span{display:block;color:var(--ink2);font-size:.76rem;font-weight:600}
 .contingencia textarea,.contingencia input[type=text]{width:100%}
 /* Planificación general */
-.banner.azul-b{background:color-mix(in srgb,var(--azul) 12%,transparent);color:var(--azul);font-weight:500}
+.banner.azul-b{background:color-mix(in srgb,var(--azul) 12%,transparent);color:var(--accion-t);font-weight:500}
 .banner.ambar-b{background:var(--ambar-bg);color:var(--ambar);font-weight:500;margin-bottom:10px}
-.btn:disabled{opacity:.4}
 .calendario-cruzado th small{display:block;color:var(--rojo);font-weight:600}
-.calendario-cruzado td{vertical-align:top;min-width:150px} .calendario-cruzado tr.sel th{color:var(--azul)}
+.calendario-cruzado td{vertical-align:top;min-width:150px} .calendario-cruzado tr.sel th{color:var(--accion-t)}
 .calendario-cruzado td.feriado,.calendario-cruzado td.sin-jornada{background:var(--fuera)}
 .ev-cal{border-radius:8px;padding:4px 7px;margin:3px 0;font-size:.78rem;color:#1C1C1E;line-height:1.25}
 .ev-cal.choque{outline:2px solid #FF3B30}
@@ -140,11 +146,11 @@ textarea{width:100%}
 .regla{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:0 10px;background:var(--card2);border-radius:12px;padding:10px 12px} .regla .ancho{grid-column:1/-1}
 .regla input[type=text]{width:100%}
 .dias{display:flex;flex-wrap:wrap;gap:4px}
-.chip-dia{font:500 .78rem inherit;font-family:inherit;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:999px;padding:4px 10px;cursor:pointer}
-.chip-dia[aria-pressed="true"]{background:var(--azul);border-color:var(--azul);color:#fff}
+.chip-dia{font:500 .78rem inherit;font-family:inherit;border:1.5px solid var(--borde);background:var(--card);color:var(--ink);border-radius:999px;padding:4px 10px;cursor:pointer}
+.chip-dia[aria-pressed="true"]{background:var(--accion);border-color:var(--accion);color:#fff}
 /* Contingencias urgentes y ventas */
 .pill.morado{background:#EFE6FB;color:#6B2FB3}
-.btn.urgente-btn{background:#EFE6FB;color:#6B2FB3}
+.btn.urgente-btn{background:#6B2FB3;border-color:#6B2FB3;color:#fff}
 .eventos li.urgente{border-left-color:#8E44D6}
 .editor .evento.urgente{box-shadow:inset 0 0 0 2px #8E44D6}
 .ev-cal.urgente{outline:2px solid #8E44D6}
@@ -167,9 +173,9 @@ textarea{width:100%}
 .ajustes{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:flex-end} .ajustes label{display:flex;gap:6px;align-items:center}
 .ajustes #estadoGuardado{width:100%;text-align:right}
 .modos{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
-.modos button{font:inherit;text-align:left;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:16px;padding:12px 16px;cursor:pointer;box-shadow:var(--sombra)}
+.modos button{font:inherit;text-align:left;border:1.5px solid var(--borde);background:var(--card);color:var(--ink);border-radius:16px;padding:12px 16px;cursor:pointer;box-shadow:var(--sombra)}
 .modos button b{display:block;font-size:1.02rem} .modos button span{display:block;font-size:.8rem;color:var(--ink2)}
-.modos button[aria-selected="true"]{border-color:var(--azul);box-shadow:0 0 0 2px var(--azul)} .modos button[aria-selected="true"] b{color:var(--azul)}
+.modos button[aria-selected="true"]{border-color:var(--accion);box-shadow:0 0 0 2px var(--accion)} .modos button[aria-selected="true"] b{color:var(--accion-t)}
 @media (max-width:760px){ .modos{grid-template-columns:1fr} }
 .tabla.compacta td,.tabla.compacta th{padding:4px 6px} .tabla.compacta select,.tabla.compacta input{padding:3px 6px;font-size:.82rem;border-radius:8px}
 .tabla.compacta input[type=text]{min-width:10rem}
@@ -178,7 +184,7 @@ textarea{width:100%}
 .calendario-cruzado tr.centro-maipu .ev-cal{background:#E3F4E8!important;border-left:4px solid #4CAF73}
 .calendario-cruzado tr.centro-angeles .ev-cal{background:#FFF1DA!important;border-left:4px solid #E3A21A}
 .calendario-cruzado tr.centro-cd .ev-cal{background:#EFE7FA!important;border-left:4px solid #8E6BC8}
-.calendario-cruzado tr.atenuado{opacity:.45} .calendario-cruzado tr.sel th{color:var(--azul)}
+.calendario-cruzado tr.atenuado{opacity:.45} .calendario-cruzado tr.sel th{color:var(--accion-t)}
 .calendario-cruzado th .punto{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
 /* Turnos de la semana y etiqueta del bloque */
 .tabla.turnos td.turno{cursor:pointer;border-radius:10px;min-width:120px;vertical-align:top}
@@ -200,7 +206,7 @@ dialog#ayuda::backdrop{background:rgba(0,0,0,.35)}
 .ayuda-caja{display:grid;grid-template-columns:260px 1fr;max-height:88vh}
 .ayuda-caja aside{background:var(--card);padding:16px;overflow:auto;display:flex;flex-direction:column;gap:4px;border-right:1px solid var(--line)}
 .ayuda-caja aside button[data-s]{font:inherit;text-align:left;border:0;background:transparent;color:var(--ink);padding:8px 10px;border-radius:10px;cursor:pointer;font-size:.9rem}
-.ayuda-caja aside button[aria-selected="true"]{background:color-mix(in srgb,var(--azul) 12%,transparent);color:var(--azul);font-weight:600}
+.ayuda-caja aside button[aria-selected="true"]{background:color-mix(in srgb,var(--azul) 12%,transparent);color:var(--accion-t);font-weight:600}
 .ayuda-caja aside .btn{margin-top:10px}
 .ayuda-caja section{padding:18px 22px;overflow:auto}
 .pasos{padding-left:1.3rem;line-height:1.55} .pasos li{margin:.5rem 0}
@@ -216,7 +222,10 @@ dialog#dialogo::backdrop{background:rgba(0,0,0,.35)}
 /* Aviso flotante */
 #toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom,0px));transform:translateX(-50%) translateY(20px);background:rgba(28,28,30,.92);color:#fff;padding:10px 16px;border-radius:12px;font-size:.9rem;opacity:0;pointer-events:none;transition:.25s;z-index:20;max-width:90vw}
 #toast.show{opacity:1;transform:translateX(-50%)}
-@media (max-width:640px){ h1{font-size:1.35rem} .editor{--nombre:170px;--slot:44px} .kpis{grid-template-columns:1fr 1fr} }
+@media (max-width:640px){ h1{font-size:1.35rem} .editor{--nombre:170px;--slot:44px} .kpis{grid-template-columns:1fr 1fr}
+  .btn{padding:10px 14px} select,input[type=text],input[type=number],input[type=date],textarea{font-size:16px;padding:9px 10px} .segmento button{padding:9px 12px}
+  .form-evento .ancho{grid-column:1/-1} .grid-2{grid-template-columns:minmax(0,1fr)} .fila-botones .btn{flex:1 1 auto}
+  .nav-semana{flex-wrap:wrap} .nav-semana b{min-width:0;flex:1 1 12ch} .estado-centro .pill{white-space:normal;text-align:left} }
 @media (prefers-reduced-motion:reduce){ *{transition:none!important} }
 </style>
 </head>
@@ -315,7 +324,8 @@ const CARGOS = ["Jefe de bodega","Coordinador de bodega","Operador de grúa","Bo
 // Estado de cada persona en la dotación: solo las activas se planifican; las demás quedan como historial.
 const ESTADOS = ["Activo","No pertenece a operaciones","Dado de baja"];
 const JEFATURA = new Set(["Jefe de bodega","Coordinador de bodega"]);
-const ASISTENCIA = ["Trabaja","Vacaciones","Licencia médica","Permiso","Día libre","Sin contrato"];
+const AUS_INJUST = "Ausencia injustificada", AUS_JUST = "Ausencia justificada";
+const ASISTENCIA = ["Trabaja","Vacaciones","Licencia médica","Permiso",AUS_INJUST,AUS_JUST,"Día libre","Sin contrato"];
 const MOTIVOS = ["Sin diferencia","Camión atrasado","Camión adelantado o fuera de ventana","Contenedor atrasado","Falta de personal","Peak de ventas","Falla de equipo o grúa","Tarea mal estimada","Sin mercadería","Prioridad del cliente","Licencia o ausencia","Otra contingencia (describir en comentario)"];
 
 /* ---------- Eventos del día: hechos que necesitan personas en una franja ---------- */
@@ -546,7 +556,39 @@ function centroInicial(cid){
 }
 
 /* ---------- Dotación: lista completa y personas activas ---------- */
+/* ---------- Horario oficial (22-12-2026) ----------
+   Un solo lugar: Personas › Asistencia › Configuración › Horarios (tabla asis_turno_reglas), el mismo con que se
+   calculan atrasos y horas extra. Aquí se lee para la semana que se está viendo. Los días sin horario oficial
+   siguen con el propio del centro, que es lo único que se guarda en el documento. */
+const OFICIAL = {};                                        // centro → reglas, la más nueva primero
+const esDia = k => /^[1-7]$/.test(String(k));
+function reglaOficial(cid, d){
+  const lunes = UI.monday || mondayOf(hoyIso()), f = addDays(lunes, (Number(d) + 6) % 7);
+  return (OFICIAL[cid] || []).find(r => r.dias.includes(Number(d)) && f >= r.desde && (!r.hasta || f <= r.hasta)) || null;
+}
+function vincularHorario(cfg){
+  if (!cfg.horario || cfg.horario.__propio) return cfg;
+  const oficial = k => esDia(k) ? reglaOficial(cfg.id, k) : null;
+  cfg.horario = new Proxy(cfg.horario, {
+    get(t, k){ if (k === "toJSON") return () => t; if (k === "__propio") return t; const r = oficial(k); return r ? [r.entrada, r.salida] : t[k]; },
+    has: (t, k) => k in t || !!oficial(k),
+    ownKeys: t => [...new Set([...Reflect.ownKeys(t), ...["1","2","3","4","5","6"].filter(oficial)])],
+    getOwnPropertyDescriptor(t, k){ const r = oficial(k); return r ? {value:[r.entrada, r.salida], writable:true, enumerable:true, configurable:true} : Reflect.getOwnPropertyDescriptor(t, k); }
+  });
+  return cfg;
+}
+// La grilla usa bloques de 30 minutos entre las 08:00 y las 24:00.
+const aBloque = h => { const m = Math.min(24 * 60, Math.max(T0, Math.round(toMin(h) / 30) * 30)); return pad(Math.floor(m / 60)) + ":" + pad(m % 60); };
+async function cargarHorarioOficial(sb){
+  const [{data:centros}, {data:reglas, error}] = await Promise.all([sb.from("planificador_centros").select("centro, sucursal_erp"),
+    sb.from("asis_turno_reglas").select("id, sucursales, dias, entrada, salida, vigente_desde, vigente_hasta").eq("activo", true)]);
+  if (error || !centros || !reglas) return;                // sin acceso: sigue rigiendo el horario del centro
+  for (const c of centros) OFICIAL[c.centro] = reglas.filter(r => (r.sucursales || []).includes(c.sucursal_erp))
+    .sort((a, b) => a.vigente_desde < b.vigente_desde ? 1 : a.vigente_desde > b.vigente_desde ? -1 : b.id - a.id)
+    .map(r => ({dias:(r.dias || []).map(Number), entrada:aBloque(r.entrada), salida:aBloque(r.salida), desde:r.vigente_desde, hasta:r.vigente_hasta}));
+}
 function refrescarDotacion(cfg){
+  vincularHorario(cfg);
   if (!Array.isArray(cfg.dotacion)) cfg.dotacion = (cfg.personas || []).map(p => ({estado:"Activo", organigrama:"", ...p}));
   cfg.personas = cfg.dotacion.filter(p => (p.estado || "Activo") === "Activo");
   return cfg;
@@ -1850,11 +1892,11 @@ function renderDotacion(){
     <input type="file" id="archivoDotacion" accept=".xlsx" hidden></div>
   ${htmlNovedades(cfg)}
   <div class="grid-2">
-  <div class="card"><h3>Horario del centro</h3><p class="nota">Lo que se planifique fuera de este horario se cuenta como hora extra.</p>
+  <div class="card"><h3>Horario del centro</h3><p class="nota">Lo que se planifique fuera de este horario se cuenta como hora extra. ${[1,2,3,4,5,6].some(d => reglaOficial(cfg.id, d)) ? "Los días marcados como oficiales se cambian en Personas › Asistencia › Configuración › Horarios: es el mismo horario con que se calculan atrasos y horas extra." : "Este centro no tiene horario oficial en Personas › Asistencia › Configuración › Horarios: rige el que se define aquí."}</p>
     <table class="tabla"><thead><tr><th>Día</th><th>Entrada</th><th>Salida</th></tr></thead><tbody>
-    ${[1,2,3,4,5,6].map(d => { const h = cfg.horario[d]; return `<tr><td>${capital(DIAS[d])}</td>
-      <td><select data-hd="${d}" data-pos="0">${horasOpciones(0, N - 1, h ? h[0] : "", `<option value="" ${h ? "" : "selected"}>No se trabaja</option>`)}</select></td>
-      <td><select data-hd="${d}" data-pos="1" ${h ? "" : "disabled"}>${horasOpciones(0, N, h ? h[1] : "")}</select></td></tr>`; }).join("")}</tbody></table>
+    ${[1,2,3,4,5,6].map(d => { const h = cfg.horario[d], of = reglaOficial(cfg.id, d); return `<tr><td>${capital(DIAS[d])}${of ? ` <span class="pill azul">Oficial</span>` : ""}</td>
+      <td><select data-hd="${d}" data-pos="0" ${of ? "disabled" : ""}>${horasOpciones(0, N - 1, h ? h[0] : "", `<option value="" ${h ? "" : "selected"}>No se trabaja</option>`)}</select></td>
+      <td><select data-hd="${d}" data-pos="1" ${h && !of ? "" : "disabled"}>${horasOpciones(0, N, h ? h[1] : "")}</select></td></tr>`; }).join("")}</tbody></table>
     <label class="campo"><span>Ventana permitida para colación</span><span class="fila-botones"><select data-v="0">${horasOpciones(t2i("11:00"), t2i("16:00"), cfg.ventanaColacion[0])}</select> a <select data-v="1">${horasOpciones(t2i("12:00"), t2i("17:00"), cfg.ventanaColacion[1])}</select></span></label>
   </div>
   <div class="card"><h3>Horas extra</h3>
@@ -3015,7 +3057,7 @@ function resumenSemana(cid, w){
 
 async function renderInformes(){
   const box = $("#vista-informes"); UI.informe = UI.informe || "centro";
-  const sub = [["centro","Informe semanal del centro"],["gerencia","Consolidado para gerencia"],["trabajador","Ficha por trabajador"]].filter(([k]) => k !== "gerencia" || verCostos());
+  const sub = [["centro","Informe semanal del centro"],["gerencia","Consolidado para gerencia"],["trabajador","Ficha por trabajador"],["ausencias","Ausencias"]].filter(([k]) => k !== "gerencia" || verCostos());
   if (!sub.some(([k]) => k === UI.informe)) UI.informe = "centro";
   box.innerHTML = `<div class="card"><div class="card-head"><div class="segmento" id="subInforme">${sub.map(([k, n]) => `<button data-i="${k}" aria-selected="${k === UI.informe}">${n}</button>`).join("")}</div>
     <div class="fila-botones">${UI.informe === "centro" && verCostos() ? `<button class="btn" id="bajarJefe" ${dl ? "" : "hidden"}>Versión para el jefe, sin costos (Excel)</button>` : ""}<button class="btn" id="bajarPDF" ${dl ? "" : "hidden"}>Descargar en PDF</button><button class="btn principal" id="bajarInforme" ${dl ? "" : "hidden"}>Descargar en Excel</button></div></div><div id="cuerpoInforme"><p class="nota">Preparando el informe…</p></div></div>`;
@@ -3023,6 +3065,7 @@ async function renderInformes(){
   let tablas = [];
   if (UI.informe === "centro") tablas = informeCentro();
   else if (UI.informe === "gerencia") tablas = await informeGerencia();
+  else if (UI.informe === "ausencias") tablas = await informeAusencias();
   else tablas = informeTrabajador();
   $("#bajarInforme").onclick = () => exportarTablas(tablas);
   $("#bajarPDF").onclick = () => exportarPDF(UI.rol === "jefatura" ? sinCostos(tablas) : tablas);
@@ -3135,6 +3178,33 @@ function informeTrabajador(){
       {titulo:"Indicadores", enc:["Indicador","Valor"], filas:[["Horas extra planificadas", y.extraPlan],["Horas extra realizadas", r.conReal ? y.extraReal : "Sin registro"],["Horas extra no planificadas", y.np],["Días presente", `${y.presente} de ${y.dias}`],["Atrasos", y.atraso],["Tareas realizadas", pct(y.tareas.realizadas, y.tareas.total)]]},
       {titulo:"Volumen real", enc:["Tarea","Cantidad","Unidad","Horas en la tarea"], filas:Object.entries(y.volumen).map(([t, v]) => [TAREAS[t].nombre, v.cantidad, v.unidad, y.horasTarea[t] || 0])},
       {titulo:"Comentarios", enc:["Comentario"], filas:y.comentarios.map(c => [c])}]}))];
+}
+
+// Días de ausencia por trabajador y período. Sale del control de asistencia de Personas: un día con turno y sin marcas.
+// Lo que nadie ha clasificado se muestra aparte, porque para el sueldo cuenta como injustificado mientras siga así.
+const CLASE_AUS = {falta_injustificada:"Injustificada", otro:"Justificada", pendiente:"Por clasificar", licencia_medica:"Licencia médica", permiso_con_goce:"Permiso con goce", permiso_sin_goce:"Permiso sin goce", vacaciones:"Vacaciones"};
+async function informeAusencias(){
+  const el = $("#cuerpoInforme"), cfg = CFG[UI.cid], per = periodoDe(UI.monday); UI.aus = UI.aus || {desde:per.desde, hasta:per.hasta};
+  const cab = `<h2>Ausencias por trabajador · ${esc(cfg.nombre)}</h2><p class="nota">Días con turno y sin marcas, según el control de asistencia de Personas. Se clasifican en Personas › Asistencia › Por validar.</p>
+    <div class="fila-botones" style="margin-bottom:10px"><label class="campo"><span>Desde</span><input type="date" id="ausDesde" value="${UI.aus.desde}"></label><label class="campo"><span>Hasta</span><input type="date" id="ausHasta" value="${UI.aus.hasta}"></label></div>`;
+  const activar = () => { for (const [id, k] of [["#ausDesde","desde"],["#ausHasta","hasta"]]) $(id).onchange = e => { if (!e.target.value) return; UI.aus = {...UI.aus, [k]:e.target.value}; renderInformes(); }; };
+  if (UI.aus.hasta < UI.aus.desde){ el.innerHTML = cab + `<p class="t-rojo">La fecha de término es anterior a la de inicio.</p>`; activar(); return []; }
+  const {data, error} = await ERP.sb.rpc("planificador_ausencias", {p_desde:UI.aus.desde, p_hasta:UI.aus.hasta});
+  if (UI.informe !== "ausencias") return [];
+  if (error){ el.innerHTML = cab + `<p class="t-rojo">${/planificador_ausencias/.test(error.message) ? "Falta aplicar la actualización de la base de datos para este informe." : esc(error.message)}</p>`; activar(); return []; }
+  const filas = (data || []).filter(f => f.centro === UI.cid), por = {};
+  for (const f of filas){ const p = por[f.cod_contaline] || (por[f.cod_contaline] = {nombre:formatoNombre(f.nombre), falta_injustificada:0, otro:0, pendiente:0, licencia_medica:0, permiso:0, vacaciones:0, total:0});
+    p[f.clasificacion.startsWith("permiso") ? "permiso" : f.clasificacion]++; p.total++; }
+  const enc = ["Trabajador","Injustificadas","Justificadas","Por clasificar","Licencia médica","Permiso","Vacaciones","Total de días"];
+  const personas = Object.values(por).sort((a, b) => (b.falta_injustificada + b.pendiente) - (a.falta_injustificada + a.pendiente) || b.total - a.total || a.nombre.localeCompare(b.nombre, "es"));
+  const tabla = personas.map(p => [p.nombre, p.falta_injustificada, p.otro, p.pendiente, p.licencia_medica, p.permiso, p.vacaciones, p.total]);
+  const suma = k => personas.reduce((t, p) => t + p[k], 0), dias = n => n === 1 ? "1 día" : n + " días";
+  const encD = ["Fecha","Trabajador","Clasificación","Motivo","Quién y cuándo"];
+  const detalle = filas.sort((a, b) => a.fecha < b.fecha ? 1 : a.fecha > b.fecha ? -1 : 0).map(f => [f.fecha.split("-").reverse().join("-"), formatoNombre(f.nombre), CLASE_AUS[f.clasificacion] || f.clasificacion, f.motivo || "—", f.gestionado_por ? `${f.gestionado_por}${f.gestionado_at ? ", " + new Date(f.gestionado_at).toLocaleString("es-CL") : ""}` : "—"]);
+  el.innerHTML = cab + `<div class="kpis kpis-4">${kpi("Injustificadas", dias(suma("falta_injustificada")), "clasificadas por la jefatura", suma("falta_injustificada") ? "t-rojo" : "")}${kpi("Justificadas", dias(suma("otro")), "con motivo registrado")}${kpi("Por clasificar", dias(suma("pendiente")), "cuentan como injustificadas mientras sigan así", suma("pendiente") ? "t-ambar" : "")}${kpi("Licencias, permisos y vacaciones", dias(suma("licencia_medica") + suma("permiso") + suma("vacaciones")), "no son ausencias por justificar")}</div>
+    <h3 class="sub">Por trabajador</h3>${tablaHTML(enc, tabla)}<h3 class="sub">Detalle por día</h3>${tablaHTML(encD, detalle)}`;
+  activar();
+  return [{nombre:"Ausencias", titulo:`Ausencias de ${cfg.nombre}, ${UI.aus.desde.split("-").reverse().join("-")} al ${UI.aus.hasta.split("-").reverse().join("-")}`, bloques:[{titulo:"Por trabajador", enc, filas:tabla},{titulo:"Detalle por día", enc:encD, filas:detalle}]}];
 }
 
 // Exporta cualquier informe: una hoja por bloque de tablas, con títulos y formato claro.
@@ -3566,7 +3636,7 @@ function htmlCategorias(cid, desde, hasta){
    Turnos de la semana: el Director planifica personas y turnos; el jefe asigna tareas
    dentro de los turnos y puede ajustar un día (informado) o solicitar cambios de varios días.
    ===================================================================== */
-const ESTADOS_DIA = ["Trabaja","Vacaciones","Licencia médica","Permiso","Día libre"];
+const ESTADOS_DIA = ["Trabaja","Vacaciones","Licencia médica","Permiso",AUS_INJUST,AUS_JUST,"Día libre"];
 const MINUTOS_EXTRA = [0, 30, 60, 90, 120];
 // Turno del día deducido de la grilla (semanas creadas antes de esta versión o editadas en el día a día).
 function inferirTurno(cfg, dia, p, d){
@@ -3747,8 +3817,8 @@ function renderPuntuales(cfg, w, dia){
 function cincoMinutos(a, b, val){ let o = ""; for (let m = toMin(a); m <= toMin(b); m += 5){ const t = pad(Math.floor(m / 60)) + ":" + pad(m % 60); o += `<option value="${t}" ${t === val ? "selected" : ""}>${t}</option>`; } return o; }
 
 /* ---------- Novedades de dotación con fechas: licencias, vacaciones, ingresos, desvinculaciones y traslados ---------- */
-const TIPOS_NOVEDAD = ["Licencia médica","Vacaciones","Permiso","Ingreso","Desvinculación","Traslado a otro centro"];
-const AUSENCIAS = ["Licencia médica","Vacaciones","Permiso"];
+const TIPOS_NOVEDAD = ["Licencia médica","Vacaciones","Permiso",AUS_INJUST,AUS_JUST,"Ingreso","Desvinculación","Traslado a otro centro"];
+const AUSENCIAS = ["Licencia médica","Vacaciones","Permiso",AUS_INJUST,AUS_JUST];
 function estadoPorNovedad(cfg, p, f){
   if (p.fechaIngreso && f < p.fechaIngreso) return "Sin contrato";
   if (p.fechaBaja && f >= p.fechaBaja) return "Sin contrato";
@@ -3776,10 +3846,15 @@ function htmlNovedades(cfg){
       <label class="campo" data-n="destino" hidden><span>Centro de destino</span><select name="destino">${CENTRO_ORDEN.filter(c => c !== UI.cid).map(c => `<option value="${c}">${esc(CFG[c].nombre)}</option>`).join("")}</select></label>
       <label class="campo"><span id="lblDesde">Desde</span><input type="date" name="desde" required></label>
       <label class="campo" data-n="hasta"><span>Hasta</span><input type="date" name="hasta"></label>
-      <label class="campo ancho"><span>Comentario</span><input type="text" name="comentario" maxlength="160"></label>
+      <label class="campo ancho"><span id="lblComentario">Comentario</span><input type="text" name="comentario" maxlength="160"></label>
+      <label class="campo ancho" data-n="respaldo" hidden><span>Respaldo (opcional)</span><input type="text" name="respaldo" maxlength="300" placeholder="Enlace o nombre del documento"></label>
       <div class="fila-botones"><button class="btn principal" type="submit">Registrar novedad</button><span class="sec" id="msgNov"></span></div></form>
-    ${tablaHTML(["Tipo","Persona","Desde","Hasta","Registrada"], lista.map(n => [n.tipo, n.nombre || nombre(n.pid), fechaCorta(n.desde) + " de " + n.desde.slice(0, 4), n.hasta ? fechaCorta(n.hasta) + " de " + n.hasta.slice(0, 4) : "—", new Date(n.registrada).toLocaleString("es-CL")]))}
-    <p class="nota">Las ausencias se aplican solas a las semanas que cruzan esas fechas. El ingreso aparece desde su fecha y la desvinculación deja de aparecer desde la suya, sin borrar su historial.</p></div>`;
+    <div class="scroll"><table class="tabla"><thead><tr>${["Tipo","Persona","Desde","Hasta","Motivo y respaldo","Registrada",""].map(h => `<th>${h}</th>`).join("")}</tr></thead><tbody>${lista.map(n => `<tr>
+      <td>${esc(n.tipo)}${(n.historial || []).map(h => `<small>Antes: ${esc(h.tipo)}. Cambió ${esc(h.por)} el ${new Date(h.fecha).toLocaleString("es-CL")}: ${esc(h.motivo)}</small>`).join("")}</td>
+      <td>${esc(n.nombre || nombre(n.pid))}</td><td>${fechaCorta(n.desde)} de ${n.desde.slice(0, 4)}</td><td>${n.hasta ? fechaCorta(n.hasta) + " de " + n.hasta.slice(0, 4) : "—"}</td>
+      <td>${esc(n.comentario || "—")}${n.respaldo ? `<small>Respaldo: ${esc(n.respaldo)}</small>` : ""}</td><td>${new Date(n.registrada).toLocaleString("es-CL")}<small>${esc(n.por || "")}</small></td>
+      <td>${n.tipo === AUS_INJUST && !soloLectura ? `<button class="btn" data-justificar="${esc(n.id)}">Pasar a justificada</button>` : ""}</td></tr>`).join("") || `<tr><td colspan="7">Sin novedades.</td></tr>`}</tbody></table></div>
+    <p class="nota">Las ausencias se aplican solas a las semanas que cruzan esas fechas. El ingreso aparece desde su fecha y la desvinculación deja de aparecer desde la suya, sin borrar su historial. La clasificación que vale para el sueldo se hace en Personas › Asistencia › Por validar; el informe de ausencias sale de ahí.</p></div>`;
 }
 function activarNovedades(cfg){
   const f = $("#formNovedad"); if (!f) return;
@@ -3788,13 +3863,17 @@ function activarNovedades(cfg){
     f.querySelectorAll('[data-n="nuevo"]').forEach(x => x.hidden = t !== "Ingreso");
     f.querySelectorAll('[data-n="destino"]').forEach(x => x.hidden = t !== "Traslado a otro centro");
     f.querySelectorAll('[data-n="hasta"]').forEach(x => x.hidden = !AUSENCIAS.includes(t));
+    { const a = t === AUS_INJUST || t === AUS_JUST; f.querySelectorAll('[data-n="respaldo"]').forEach(x => x.hidden = !a); $("#lblComentario").textContent = a ? "Motivo" : "Comentario"; }
     $("#lblDesde").textContent = AUSENCIAS.includes(t) ? "Desde" : t === "Ingreso" ? "Fecha de ingreso" : t === "Desvinculación" ? "Último día + 1 (desde cuándo ya no está)" : "Fecha del traslado"; };
   f.tipo.onchange = sync; sync();
+  f.closest(".card").querySelectorAll("[data-justificar]").forEach(b => b.onclick = () => justificarAusencia(cfg, b.dataset.justificar));
   f.onsubmit = async e => {
     e.preventDefault(); const x = Object.fromEntries(new FormData(f).entries());
+    if ((x.tipo === AUS_INJUST || x.tipo === AUS_JUST) && x.comentario.trim().length < 5){ $("#msgNov").textContent = "Escribe el motivo de la ausencia."; return; }
     if (!x.desde){ $("#msgNov").textContent = "Falta la fecha."; return; }
     if (AUSENCIAS.includes(x.tipo) && x.hasta && x.hasta < x.desde){ $("#msgNov").textContent = "La fecha de término es anterior a la de inicio."; return; }
     const nov = {id:uid(), tipo:x.tipo, desde:x.desde, hasta:AUSENCIAS.includes(x.tipo) ? (x.hasta || x.desde) : "", comentario:x.comentario, registrada:new Date().toISOString(), por:ROLES_VISTA[UI.rol]};
+    if (x.respaldo && x.respaldo.trim() && (x.tipo === AUS_INJUST || x.tipo === AUS_JUST)) nov.respaldo = x.respaldo.trim();
     if (x.tipo === "Ingreso"){
       if (x.nombre.trim().split(/\s+/).length < 2){ $("#msgNov").textContent = "Escribe el nombre completo."; return; }
       const id = "p" + uid(); cfg.dotacion.push({id, nombre:formatoNombre(x.nombre), cargo:x.cargo, colacion:cfg.tipo === "cd" ? "13:00" : "13:30", estado:"Activo", organigrama:"Ingreso registrado en el planificador", fechaIngreso:x.desde});
@@ -3816,6 +3895,25 @@ function activarNovedades(cfg){
   };
 }
 
+// Una ausencia injustificada se puede justificar después: queda quién lo cambió, cuándo, por qué y cómo estaba antes.
+function justificarAusencia(cfg, id){
+  const n = (cfg.novedades || []).find(x => x.id === id), dlg = $("#dialogo"); if (!n) return;
+  dlg.innerHTML = `<div class="dialogo-caja"><h2>Pasar a ausencia justificada</h2><p class="nota">${esc(n.nombre || "")} · ${fechaCorta(n.desde)}${n.hasta && n.hasta !== n.desde ? " al " + fechaCorta(n.hasta) : ""}</p>
+    <label class="campo"><span>Por qué se justifica</span><input type="text" id="jusMotivo" maxlength="160"></label>
+    <label class="campo"><span>Respaldo (opcional)</span><input type="text" id="jusRespaldo" maxlength="300" placeholder="Enlace o nombre del documento" value="${esc(n.respaldo || "")}"></label>
+    <div class="fila-botones" style="justify-content:flex-end"><span class="sec" id="jusMsg"></span><button class="btn" id="jusNo">Cancelar</button><button class="btn principal" id="jusSi">Guardar</button></div></div>`;
+  dlg.onclick = null; dlg.showModal();
+  $("#jusNo").onclick = () => dlg.close();
+  $("#jusSi").onclick = () => {
+    const motivo = $("#jusMotivo").value.trim(); if (motivo.length < 5){ $("#jusMsg").textContent = "Escribe el motivo."; return; }
+    n.historial = [...(n.historial || []), {tipo:n.tipo, por:ROLES_VISTA[UI.rol], fecha:new Date().toISOString(), motivo}];
+    n.tipo = AUS_JUST; const r = $("#jusRespaldo").value.trim(); if (r) n.respaldo = r;
+    dlg.close(); guardarCentro(UI.cid); registrarAuditoria({centro:UI.cid, objeto:"Ausencia de " + (n.nombre || ""), accion:"Pasó de injustificada a justificada", detalle:`${fechaCorta(n.desde)}${n.hasta && n.hasta !== n.desde ? " al " + fechaCorta(n.hasta) : ""}`, motivo});
+    for (const [k, w] of Object.entries(WEEKS)) if (w && k.startsWith(UI.cid + "_") && aplicarNovedades(cfg, w)) guardarSemana(UI.cid, w.lunes);
+    avisar("La ausencia quedó justificada."); renderDotacion();
+  };
+}
+
 /* ---------- Estado de la planificación de todos los centros (semana actual y siguiente) ---------- */
 async function renderEstadoCentros(){
   const box = $("#estadoCentros"); if (!box) return;
@@ -3830,8 +3928,8 @@ async function renderEstadoCentros(){
   const porResolver = programadas().filter(a => avisosProgramada(a).some(t => /irrenunciable/.test(t))).length + conflictosCalendario(26).length;
   box.hidden = false;
   box.innerHTML = `<div class="card estado"><div class="card-head"><h3>Estado de la planificación</h3><small class="sec">${faltan ? `${faltan} ${faltan === 1 ? "semana" : "semanas"} sin planificar: revisar` : "Todos los centros tienen semana creada"}${porResolver ? ` · <b class="t-rojo">${porResolver} ${porResolver === 1 ? "actividad cae" : "actividades caen"} en feriado: resolver en Planificación general, Calendario</b>` : ""}</small></div>
-    <table class="tabla compacta"><thead><tr><th>Centro</th>${semanas.map(m => `<th>Semana del ${fechaCorta(m)}</th>`).join("")}</tr></thead><tbody>
-    ${CENTRO_ORDEN.map(cid => `<tr><td><span class="punto" style="background:${COLOR_CENTRO[cid]}"></span>${esc(CFG[cid].nombre)}</td>${semanas.map(m => `<td>${pill(cid, m)}</td>`).join("")}</tr>`).join("")}</tbody></table>
+    <div class="scroll"><table class="tabla compacta"><thead><tr><th>Centro</th>${semanas.map(m => `<th>Semana del ${fechaCorta(m)}</th>`).join("")}</tr></thead><tbody>
+    ${CENTRO_ORDEN.map(cid => `<tr><td><span class="punto" style="background:${COLOR_CENTRO[cid]}"></span>${esc(CFG[cid].nombre)}</td>${semanas.map(m => `<td>${pill(cid, m)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>
     ${proximas.length ? `<p class="sec" style="margin:.6rem 0 .2rem"><b>Próximas actividades programadas (90 días)</b></p><ul class="lista-cambios">${proximas.map(a => `<li><span class="pill ${a.estado === "Confirmada" ? "verde" : "programada"}">${esc(a.estado)}</span> ${fechaCorta(a.desde)}${a.hasta !== a.desde ? " al " + fechaCorta(a.hasta) : ""} · ${esc(a.nombre)} · ${a.centros.map(c => esc(CFG[c].nombre)).join(", ")} · ${textoFaltan(a)}</li>`).join("")}</ul>` : ""}</div>`;
   box.onclick = async e => { const b = e.target.closest("[data-c]"); if (!b) return; UI.cid = b.dataset.c; await irASemana(b.dataset.m); };
 }
@@ -4226,6 +4324,7 @@ async function iniciar(){
     if (UI.rol !== "jefatura") AUD_ERP.push(...await ERP.leerAuditoria());
   }
   try {
+    await cargarHorarioOficial(ERP.sb).catch(() => {});
     const g = await leer("centros/general"); if (g) GLOBAL = {...GLOBAL, ...g};
     for (const cid of CENTRO_ORDEN){
       let c = await leer("centros/" + cid);

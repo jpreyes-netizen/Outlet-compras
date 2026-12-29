@@ -196,16 +196,30 @@ const decidioHE = (f, noms) => [...new Set([f.valSal?.validado_por, f.valEnt?.va
 
 // ── Ausencias ──
 const AUS_CATS = {
-  falta_injustificada: { l:'Falta injustificada', c:'#FF3B30', ic:'', justificada:false },
+  falta_injustificada: { l:'Ausencia injustificada', c:'#C4281C', ic:'', justificada:false, d:'Se descuenta y cuenta como falta' },
+  otro:                { l:'Ausencia justificada', c:'#5B6270', ic:'', justificada:true, d:'Por otro motivo: escríbelo abajo' },
   licencia_medica:     { l:'Licencia médica',     c:'#0A84FF', ic:'', justificada:true  },
   permiso_con_goce:    { l:'Permiso con goce',     c:'#34C759', ic:'', justificada:true  },
   permiso_sin_goce:    { l:'Permiso sin goce',     c:'#FF9500', ic:'', justificada:true  },
   vacaciones:          { l:'Vacaciones',           c:'#AF52DE', ic:'', justificada:true  },
-  otro:                { l:'Otro (novedad)',       c:'#8E8E93', ic:'', justificada:true  },
 }
 // Estado en la cola: 'pendiente' (sin gestionar → cuenta como falta por defecto) o la clasificación
 const clasificarAus = (a, ges) => ges?.clasificacion || a.novedad_tipo || 'pendiente'
 const AUS_PEND = { l:'Pendiente (falta por defecto)', c:'#8E8E93', ic:'' }
+// Respaldo opcional de una ausencia: archivo privado, en la carpeta del trabajador.
+const BUCKET_AUS = 'rrhh-ausencias'
+async function subirRespaldoAus(cod, archivo) {
+  if (!archivo) return {}
+  const path = `${cod}/${Date.now()}_${archivo.name.normalize('NFD').replace(/[^\w.-]+/g, '_').slice(-80)}`
+  const { error } = await supabase.storage.from(BUCKET_AUS).upload(path, archivo)
+  if (error) throw new Error(/bucket/i.test(error.message) ? 'Todavía no se pueden adjuntar archivos: falta aplicar la actualización de la base de datos. Guarda sin archivo.' : error.message)
+  return { respaldo_path: path, respaldo_nombre: archivo.name }
+}
+async function abrirRespaldoAus(path) {
+  const { data, error } = await supabase.storage.from(BUCKET_AUS).createSignedUrl(path, 120)
+  if (error || !data?.signedUrl) return window.alert('No se pudo abrir el respaldo. Puede que no tengas permiso para verlo.')
+  window.open(data.signedUrl, '_blank', 'noopener')
+}
 
 // onCambio: avisa al contenedor tras validar/anular para que el contador de
 // pendientes de la pestaña se actualice sin recargar la página.
@@ -224,6 +238,7 @@ export function AsisHHEE({ cu, scopeSuc, scopeCods, areaScope, initDominio, init
   const [vals, setVals] = useState([])
   const [ausencias, setAusencias] = useState([])
   const [gestiones, setGestiones] = useState([])
+  const [previasAus, setPreviasAus] = useState([])   // clasificaciones anteriores, ya cambiadas o anuladas
   const [nomValidadores, setNomValidadores] = useState({})
   // Horas de una jefatura las valida su superior directo (usuarios.reporta_a).
   // La base de datos lo hace cumplir (tg_asis_hhee_validador_check); acá solo
@@ -346,8 +361,9 @@ export function AsisHHEE({ cu, scopeSuc, scopeCods, areaScope, initDominio, init
         .eq('estado_dia','sin_marcas')
         .gte('fecha', fil.desde).lte('fecha', fil.hasta < topeAus ? fil.hasta : topeAus)), [['fecha', false], 'cod_contaline'])
 
+      // También las anuladas: muestran cómo estaba clasificada antes y quién la cambió
       const qG = traerTodasRes(() => supabase.from('asis_ausencias')
-        .select('*').eq('activo', true)
+        .select('*')
         .gte('fecha', fil.desde).lte('fecha', fil.hasta), ['id'])
 
       const [{ data: j, error: e1 }, { data: v, error: e2 },
@@ -357,9 +373,9 @@ export function AsisHHEE({ cu, scopeSuc, scopeCods, areaScope, initDominio, init
       if (e2) throw e2
       if (e3) throw e3
       if (e4) throw e4
-      setJornadas(j||[]); setVals(v||[]); setAusencias(a||[]); setGestiones(g||[]); setSel(new Set())
+      setJornadas(j||[]); setVals(v||[]); setAusencias(a||[]); setGestiones((g||[]).filter(x=>x.activo)); setPreviasAus((g||[]).filter(x=>!x.activo && x.anulado_at)); setSel(new Set())
 
-      const ids = [...new Set([...(v||[]).map(x=>x.validado_por), ...(g||[]).map(x=>x.gestionado_por)])]
+      const ids = [...new Set([...(v||[]).map(x=>x.validado_por), ...(g||[]).flatMap(x=>[x.gestionado_por, x.anulado_por]).filter(Boolean)])]
       if (ids.length) {
         const { data: us } = await supabase.from('usuarios').select('id,nombre').in('id', ids)
         setNomValidadores(prev => ({ ...prev, ...Object.fromEntries((us||[]).map(u=>[u.id,u.nombre])) }))
@@ -425,13 +441,16 @@ export function AsisHHEE({ cu, scopeSuc, scopeCods, areaScope, initDominio, init
   const gesPor = useMemo(() => {
     const m = {}; for (const g of gestiones) m[`${g.cod_contaline}|${g.fecha}`] = g; return m
   }, [gestiones])
+  const prevPor = useMemo(() => {
+    const m = {}; for (const g of [...previasAus].sort((a, b) => String(a.anulado_at).localeCompare(String(b.anulado_at)))) (m[`${g.cod_contaline}|${g.fecha}`] ??= []).push(g); return m
+  }, [previasAus])
   const filasAus = useMemo(() => ausencias.filter(enArea).map(a => {
     const ges = gesPor[`${a.cod_contaline}|${a.fecha}`] || null
     return { ...a, nombre: a.empleado, sucursal_id: a.sucursal_nombre,
-      ges, porNovedad: !ges && !!a.novedad_tipo,
+      ges, previas: prevPor[`${a.cod_contaline}|${a.fecha}`] || [], porNovedad: !ges && !!a.novedad_tipo,
       cat: clasificarAus(a, ges), cerrado: !abierto(a.fecha),
       key:`${a.cod_contaline}|${a.fecha}` }
-  }), [ausencias, gesPor, enArea])
+  }), [ausencias, gesPor, prevPor, enArea])
   const ausPendientes = useMemo(() => filasAus.filter(f=>f.cat==='pendiente' && !f.cerrado), [filasAus])
 
   // ── Filtro común a las tres bandejas ──
@@ -630,11 +649,27 @@ export function AsisHHEE({ cu, scopeSuc, scopeCods, areaScope, initDominio, init
   const selItems = useMemo(() => pendientes.filter(p=>sel.has(p.key)), [pendientes, sel])
   const selAus   = useMemo(() => ausPendientes.filter(p=>sel.has(p.key)), [ausPendientes, sel])
 
-  async function gestionarAus(items, clasificacion, justificacion) {
+  // Cambiar una ausencia ya clasificada: la anterior queda anulada, con quién y cuándo, y se guarda la nueva.
+  async function reclasificarAus(f, clasificacion, justificacion, archivo) {
     try {
+      const respaldo = await subirRespaldoAus(f.cod_contaline, archivo)
+      const { data, error } = await supabase.from('asis_ausencias')
+        .update({ activo:false, anulado_por:cu.id, anulado_at:new Date().toISOString() }).eq('id', f.ges.id).eq('activo', true).select('id')
+      if (error) throw error
+      if (!data?.length) throw new Error('Otra persona la cambió recién. La lista se actualizó.')
+      const { error: e2 } = await supabase.from('asis_ausencias').insert({ cod_contaline:f.cod_contaline, fecha:f.fecha, workshift_name:f.workshift_name||null, clasificacion, justificacion, gestionado_por:cu.id, ...respaldo })
+      if (e2) { await supabase.from('asis_ausencias').update({ activo:true, anulado_por:null, anulado_at:null }).eq('id', f.ges.id); throw e2 }
+      setModal(null)
+      setMsg({ tipo:'ok', txt:`${f.nombre}, ${fFecha(f.fecha)}: ahora es ${AUS_CATS[clasificacion].l.toLowerCase()}.` })
+      await cargar(); onCambio?.()
+    } catch(e) { setModal(null); setMsg({tipo:'error', txt:e.message}); await cargar() }
+  }
+  async function gestionarAus(items, clasificacion, justificacion, archivo) {
+    try {
+      const respaldo = await subirRespaldoAus(items[0]?.cod_contaline, archivo)
       const payload = items.map(a => ({
         cod_contaline: a.cod_contaline, fecha: a.fecha, workshift_name: a.workshift_name || null,
-        clasificacion, justificacion, gestionado_por: cu.id,
+        clasificacion, justificacion, gestionado_por: cu.id, ...respaldo,
       }))
       const { guardadas, omitidas } = await insertarNuevas('asis_ausencias', payload, false)
       setModal(null); setSel(new Set())
@@ -728,7 +763,9 @@ export function AsisHHEE({ cu, scopeSuc, scopeCods, areaScope, initDominio, init
       Justificada: f.cat==='pendiente' ? 'No' : (AUS_CATS[f.cat].justificada ? 'Sí' : 'No'),
       Justificación: f.ges?.justificacion || (f.porNovedad ? 'Novedad registrada en Dotación' : ''), 'Gestionado por': f.ges?(nomValidadores[f.ges.gestionado_por]||f.ges.gestionado_por):(f.porNovedad?'Automático (Dotación)':''),
     })))
-    const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Ausencias')
+    const wsR = XLSX.utils.json_to_sheet(resumenAus(filasAus).map(r => ({ Trabajador:r.nombre, Sucursal:r.sucursal_id, Injustificadas:r.falta_injustificada, 'Por clasificar':r.pendiente, Justificadas:r.justificadas||0,
+      'Otro motivo':r.otro, Licencias:r.licencia_medica, 'Permiso con goce':r.permiso_con_goce, 'Permiso sin goce':r.permiso_sin_goce, Vacaciones:r.vacaciones, 'Total días':r.n })))
+    const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, wsR, 'Por trabajador'); XLSX.utils.book_append_sheet(wb, ws, 'Ausencias')
     XLSX.writeFile(wb, `ausencias_${fil.desde}_${fil.hasta}.xlsx`)
   }
   function exportAusPDF() {
@@ -745,8 +782,8 @@ export function AsisHHEE({ cu, scopeSuc, scopeCods, areaScope, initDominio, init
     doc.autoTable({ startY:27, theme:'grid', headStyles:{fillColor:azul,fontSize:8.5}, styles:{fontSize:8.5},
       head:[['Clasificación','Días']], body: cats.map(k=>[lbl(k), (kpisAus[k]?.n||0)]) })
     doc.autoTable({ startY:doc.lastAutoTable.finalY+4, theme:'grid', headStyles:{fillColor:azul,fontSize:8}, styles:{fontSize:7.5},
-      head:[['Trabajador','Suc.','Faltas injust.','Licencias','Perm. c/goce','Perm. s/goce','Pendientes','Total']],
-      body: resumenAus(filasAus).map(r=>[r.nombre, r.sucursal_id, r.falta_injustificada, r.licencia_medica, r.permiso_con_goce, r.permiso_sin_goce, r.pendiente, r.n]) })
+      head:[['Trabajador','Suc.','Injustificadas','Por clasificar','Justificadas','Otro motivo','Licencias','Perm. c/goce','Perm. s/goce','Vacaciones','Total']],
+      body: resumenAus(filasAus).map(r=>[r.nombre, r.sucursal_id, r.falta_injustificada, r.pendiente, r.justificadas||0, r.otro, r.licencia_medica, r.permiso_con_goce, r.permiso_sin_goce, r.vacaciones, r.n]) })
     doc.autoTable({ startY:doc.lastAutoTable.finalY+4, theme:'grid', headStyles:{fillColor:azul,fontSize:8}, styles:{fontSize:7},
       head:[['Fecha','Trabajador','Turno','Clasificación','Justificación','Gestionó']],
       body: filasAus.map(f=>[fFecha(f.fecha), f.nombre, f.workshift_name||'', f.cat==='pendiente'?AUS_PEND.l:AUS_CATS[f.cat].l, f.ges?.justificacion||'—', f.ges?(nomValidadores[f.ges.gestionado_por]||f.ges.gestionado_por):'—']) })
@@ -968,7 +1005,7 @@ export function AsisHHEE({ cu, scopeSuc, scopeCods, areaScope, initDominio, init
          vista === 'validacion'
           ? <VistaAusencias filas={filasAusV} pendientes={ausPendV} puede={puedeAusencia}
               sel={sel} toggleSel={toggleSel} selItems={selAus} setSel={setSel}
-              onGestionar={(items)=>setModal({ tipo:'aus', items })}
+              onGestionar={(items)=>setModal({ tipo:'aus', items })} onCambiar={f=>setModal({ tipo:'aus', items:[f], cambio:true })}
               onAnular={anularAus} noms={nomValidadores}
               onFicha={(cod,nom)=>setFicha({cod,nombre:nom})}
               onAcuse={(f)=>setAcuse({cod:f.cod_contaline, nombre:f.nombre, fecha:f.fecha, tipoAlerta:'sin_marcas'})}/>
@@ -994,9 +1031,9 @@ export function AsisHHEE({ cu, scopeSuc, scopeCods, areaScope, initDominio, init
           onConfirmar={(planes, just)=>decidirEntrada(planes, just)}/>
       )}
       {modal?.tipo==='aus' && (
-        <ModalAusencia items={modal.items}
+        <ModalAusencia items={modal.items} cambio={modal.cambio}
           onCerrar={()=>setModal(null)}
-          onConfirmar={(clasif,just)=>gestionarAus(modal.items, clasif, just)}/>
+          onConfirmar={(clasif,just,archivo)=>modal.cambio ? reclasificarAus(modal.items[0], clasif, just, archivo) : gestionarAus(modal.items, clasif, just, archivo)}/>
       )}
     </div>
   )
@@ -3516,7 +3553,7 @@ function B({ n, c='#FF9500' }) {
 }
 
 // ─── Vista: cola de ausencias ─────────────────────────────────────────────────
-function VistaAusencias({ filas, pendientes, puede, sel, toggleSel, selItems, setSel, onGestionar, onAnular, noms, onFicha, onAcuse }) {
+function VistaAusencias({ filas, pendientes, puede, sel, toggleSel, selItems, setSel, onGestionar, onCambiar, onAnular, noms, onFicha, onAcuse }) {
   const [verTodas, setVerTodas] = useState(false)
   const lista = verTodas ? filas : pendientes
   return (
@@ -3580,8 +3617,12 @@ function VistaAusencias({ filas, pendientes, puede, sel, toggleSel, selItems, se
                         <div style={{fontSize:10,color:'var(--text-muted)',marginTop:2}}>
                           {noms[f.ges.gestionado_por]||f.ges.gestionado_por} · {fFecha(f.ges.gestionado_at)}
                           <div style={{fontStyle:'italic'}}>"{f.ges.justificacion}"</div>
+                          {f.ges.respaldo_path && <button onClick={()=>abrirRespaldoAus(f.ges.respaldo_path)} style={{...btnMini,marginLeft:0,marginTop:3}}>Ver respaldo: {f.ges.respaldo_nombre}</button>}
                         </div>
                       )}
+                      {f.previas.map(p => (
+                        <div key={p.id} style={{fontSize:10,color:'var(--text-muted)',marginTop:2}}>Antes: {(AUS_CATS[p.clasificacion]||{}).l||p.clasificacion} ("{p.justificacion}"). La cambió {noms[p.anulado_por]||p.anulado_por} el {fFecha(p.anulado_at)}</div>
+                      ))}
                       {f.porNovedad && (
                         <div style={{fontSize:10,color:'var(--text-muted)',marginTop:2}}>Justificada automáticamente · novedad registrada en Dotación</div>
                       )}
@@ -3590,6 +3631,7 @@ function VistaAusencias({ filas, pendientes, puede, sel, toggleSel, selItems, se
                       {puede && f.cat==='pendiente' && <button onClick={()=>onGestionar([f])} style={btnMini}>Clasificar</button>}
                       {puede && <button onClick={()=>onAcuse?.(f)} style={btnMini}
                         title='Registrar qué acción tomaste y ver cuántas veces se repite'>Acuse</button>}
+                      {puede && f.ges && !f.cerrado && <button onClick={()=>onCambiar?.(f)} title='Cambiar la clasificación; la anterior queda registrada' style={btnMini}>Cambiar</button>}
                       {puede && f.ges && <button onClick={()=>onAnular(f)} title='Volver a dejarla pendiente' style={btnMini}>Deshacer</button>}
                     </td>
                   </tr>
@@ -3610,6 +3652,7 @@ function resumenAus(filas) {
     const r = (m[f.cod_contaline] ??= { nombre:f.nombre, sucursal_id:f.sucursal_id, n:0,
       pendiente:0, falta_injustificada:0, licencia_medica:0, permiso_con_goce:0, permiso_sin_goce:0, vacaciones:0, otro:0 })
     r.n++; r[f.cat] = (r[f.cat]||0) + 1
+    if (AUS_CATS[f.cat]?.justificada) r.justificadas = (r.justificadas||0) + 1
   }
   // faltas efectivas = pendientes (falta por defecto) + faltas injustificadas
   return Object.values(m).sort((a,b)=> (b.pendiente+b.falta_injustificada)-(a.pendiente+a.falta_injustificada))
@@ -3643,18 +3686,21 @@ function VistaReporteAus({ filas, noms, onXLSX, onPDF, catInicial }) {
       <div style={{background:'var(--bg-surface)',border:'1px solid var(--border)',borderRadius:12,overflow:'auto',marginBottom:16}}>
         <table style={{width:'100%',borderCollapse:'collapse',fontSize:12.5,minWidth:820}}>
           <thead><tr style={{borderBottom:'1px solid var(--border)'}}>
-            {['Trabajador','Sucursal','Pendientes','Faltas injust.','Licencias','Perm. c/goce','Perm. s/goce','Total días'].map(h=><th key={h} style={th}>{h}</th>)}
+            {['Trabajador','Sucursal','Injustificadas','Por clasificar','Justificadas','Otro motivo','Licencias','Perm. c/goce','Perm. s/goce','Vacaciones','Total días'].map(h=><th key={h} style={th}>{h}</th>)}
           </tr></thead>
           <tbody>
             {resumen.map(r=>(
               <tr key={r.nombre} style={{borderBottom:'1px solid var(--border)'}}>
                 <td style={{...td,fontWeight:600}}>{r.nombre}</td>
                 <td style={td}>{r.sucursal_id}</td>
-                <td style={{...td,color:'#8E8E93',fontWeight:600}}>{r.pendiente||'—'}</td>
-                <td style={{...td,color:'#FF3B30',fontWeight:700}}>{r.falta_injustificada||'—'}</td>
-                <td style={{...td,color:'#0A84FF'}}>{r.licencia_medica||'—'}</td>
-                <td style={{...td,color:'#34C759'}}>{r.permiso_con_goce||'—'}</td>
-                <td style={{...td,color:'#FF9500'}}>{r.permiso_sin_goce||'—'}</td>
+                <td style={{...td,color:'#C4281C',fontWeight:800}}>{r.falta_injustificada||'—'}</td>
+                <td style={{...td,color:'#B25E09',fontWeight:700}}>{r.pendiente||'—'}</td>
+                <td style={{...td,fontWeight:800}}>{r.justificadas||'—'}</td>
+                <td style={{...td,color:'var(--text-muted)'}}>{r.otro||'—'}</td>
+                <td style={{...td,color:'var(--text-muted)'}}>{r.licencia_medica||'—'}</td>
+                <td style={{...td,color:'var(--text-muted)'}}>{r.permiso_con_goce||'—'}</td>
+                <td style={{...td,color:'var(--text-muted)'}}>{r.permiso_sin_goce||'—'}</td>
+                <td style={{...td,color:'var(--text-muted)'}}>{r.vacaciones||'—'}</td>
                 <td style={{...td,fontWeight:800}}>{r.n}</td>
               </tr>
             ))}
@@ -3695,15 +3741,18 @@ function VistaReporteAus({ filas, noms, onXLSX, onPDF, catInicial }) {
 }
 
 // ─── Modal de clasificación de ausencia ───────────────────────────────────────
-function ModalAusencia({ items, onCerrar, onConfirmar }) {
+function ModalAusencia({ items, cambio, onCerrar, onConfirmar }) {
   const [clasif, setClasif] = useState(null)
+  const [archivo, setArchivo] = useState(null)
+  const unaPersona = new Set(items.map(i=>i.cod_contaline)).size === 1
   const [just, setJust] = useState('')
   const [enviando, setEnviando] = useState(false)
   const ok = clasif && just.trim().length >= 10
   return (
     <div onClick={onCerrar} style={{position:'fixed',inset:0,background:'rgba(0,0,0,0.45)',zIndex:1000,display:'flex',alignItems:'center',justifyContent:'center',padding:20}}>
       <div onClick={e=>e.stopPropagation()} style={{background:'var(--bg-surface)',borderRadius:14,padding:22,width:'100%',maxWidth:480,border:'1px solid var(--border)',maxHeight:'88vh',overflowY:'auto'}}>
-        <div style={{fontSize:16,fontWeight:700,marginBottom:4}}>Clasificar ausencia</div>
+        <div style={{fontSize:16,fontWeight:700,marginBottom:4}}>{cambio?'Cambiar la clasificación':'Clasificar ausencia'}</div>
+        {cambio && <div style={{fontSize:12,color:'var(--text-muted)',marginBottom:4}}>Hoy es {(AUS_CATS[items[0].cat]||{}).l?.toLowerCase()}. La clasificación anterior queda registrada.</div>}
         <div style={{fontSize:12,color:'var(--text-muted)',marginBottom:12}}>
           {items.length===1 ? <>{items[0].nombre} · {fFecha(items[0].fecha)}</> : <>{items.length} ausencias seleccionadas</>}
         </div>
@@ -3713,26 +3762,29 @@ function ModalAusencia({ items, onCerrar, onConfirmar }) {
           </div>
         )}
         <div style={{display:'grid',gap:7,marginBottom:12}}>
-          {Object.entries(AUS_CATS).map(([k,c])=>(
+          {Object.entries(AUS_CATS).filter(([k])=>!cambio||k!==items[0].cat).map(([k,c])=>(
             <button key={k} onClick={()=>setClasif(k)} style={{display:'flex',alignItems:'center',gap:10,padding:'9px 12px',borderRadius:10,cursor:'pointer',textAlign:'left',
               background: clasif===k?`${c.c}14`:'var(--bg-app)', border:`1.5px solid ${clasif===k?c.c:'var(--border)'}`}}>
               <span style={{fontSize:16}}>{c.ic}</span>
               <div>
                 <div style={{fontSize:13,fontWeight:700,color:clasif===k?c.c:'var(--text)'}}>{c.l}</div>
-                <div style={{fontSize:10.5,color:'var(--text-muted)'}}>{c.justificada?'Ausencia justificada':'Cuenta como falta'}</div>
+                <div style={{fontSize:10.5,color:'var(--text-muted)'}}>{c.d||'Ausencia justificada'}</div>
               </div>
             </button>
           ))}
         </div>
-        <label style={{display:'block',fontSize:11,fontWeight:700,color:'var(--text-muted)',textTransform:'uppercase',letterSpacing:'0.04em',marginBottom:4}}>Justificación / respaldo obligatorio</label>
+        <label style={{display:'block',fontSize:11,fontWeight:700,color:'var(--text-muted)',textTransform:'uppercase',letterSpacing:'0.04em',marginBottom:4}}>Motivo (obligatorio)</label>
         <textarea autoFocus value={just} onChange={e=>setJust(e.target.value)} rows={3}
           placeholder='Ej: Presentó licencia médica folio 12345 por 3 días / Permiso avisado con 48h / No avisó ni justificó...'
           style={{width:'100%',boxSizing:'border-box',padding:'8px 10px',border:'1px solid var(--border)',borderRadius:8,fontSize:13,background:'var(--bg-app)',color:'var(--text)',fontFamily:'inherit',resize:'vertical'}}/>
         <div style={{fontSize:10.5,marginTop:3,color:ok?'#34C759':'var(--text-muted)'}}>{just.trim().length}/10 caracteres mínimos</div>
+        {unaPersona && <label style={{display:'block',fontSize:12,fontWeight:600,marginTop:10}}>Respaldo (opcional, hasta 10 MB)
+          <input type='file' accept='.pdf,image/*' onChange={e=>setArchivo(e.target.files?.[0]||null)} style={{display:'block',marginTop:4,fontSize:12,maxWidth:'100%'}}/>
+          {archivo && archivo.size > 10485760 && <span style={{color:'#C4281C'}}>El archivo supera los 10 MB.</span>}</label>}
         <div style={{display:'flex',gap:8,justifyContent:'flex-end',marginTop:14}}>
           <button onClick={onCerrar} disabled={enviando} style={btnSec}>Cancelar</button>
-          <button disabled={!ok||enviando} onClick={async()=>{setEnviando(true); await onConfirmar(clasif, just.trim())}}
-            style={{...btnPri,opacity:(!ok||enviando)?0.5:1}}>{enviando?'Guardando...':`Clasificar ${items.length>1?`(${items.length})`:''}`}</button>
+          <button disabled={!ok||enviando||(archivo?.size > 10485760)} onClick={async()=>{setEnviando(true); await onConfirmar(clasif, just.trim(), archivo)}}
+            style={{...btnPri,opacity:(!ok||enviando)?0.5:1}}>{enviando?'Guardando...':cambio?'Guardar el cambio':`Clasificar ${items.length>1?`(${items.length})`:''}`}</button>
         </div>
       </div>
     </div>

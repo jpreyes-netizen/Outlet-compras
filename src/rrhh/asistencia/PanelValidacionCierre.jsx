@@ -25,8 +25,8 @@ const btn = (tono = 'gris') => ({
   background: tono === 'navy' ? C.navy : '#fff', color: tono === 'navy' ? '#fff' : tono === 'rojo' ? C.rojo : C.navy,
 })
 const AUS_OPC = [
-  ['falta_injustificada', 'Falta injustificada'], ['permiso_con_goce', 'Permiso con goce'], ['permiso_sin_goce', 'Permiso sin goce'],
-  ['licencia_medica', 'Licencia médica'], ['vacaciones', 'Vacaciones'], ['otro', 'Otro (justificada)'],
+  ['falta_injustificada', 'Ausencia injustificada'], ['permiso_con_goce', 'Permiso con goce'], ['permiso_sin_goce', 'Permiso sin goce'],
+  ['licencia_medica', 'Licencia médica'], ['vacaciones', 'Vacaciones'], ['otro', 'Ausencia justificada'],
 ]
 
 export function PanelValidacionCierre({ cu, fecha, onEstado, compacto = false }) {
