@@ -5,15 +5,19 @@
    entienda por qué.
 
      · Navegación (HTML)      → network-first (el deploy se ve al instante)
-     · /assets/* con hash     → cache-first (Vite versiona el nombre, es inmutable)
+     · /assets/* con hash     → cache-first (Vite versiona el nombre, es inmutable).
+                                Solo se guarda código: si el archivo ya no existe y el servidor
+                                contesta con una página, no se guarda. Se conservan los últimos
+                                LIMITE_ASSETS; antes quedaba en el disco cada versión publicada.
      · Resto del mismo origen → network-first con fallback a caché
      · Supabase y externos    → NUNCA se cachean (siempre a la red)
 
    Además deja listos los handlers de Web Push para la etapa de notificaciones.
    ═══════════════════════════════════════════════════════════════════════════ */
 
-const VERSION = 'v1'
+const VERSION = 'v2'
 const CACHE = 'outlet-erp-' + VERSION
+const LIMITE_ASSETS = 80   // unas tres versiones completas del ERP
 const SHELL = ['/', '/index.html', '/manifest.json', '/icon-192.png', '/icon-512.png']
 
 /* ── Instalación: precachea el shell mínimo ── */
@@ -38,6 +42,14 @@ self.addEventListener('activate', ev => {
 self.addEventListener('message', ev => {
   if (ev.data && ev.data.type === 'SKIP_WAITING') self.skipWaiting()
 })
+
+/* ── Guarda un archivo de la app y bota los más antiguos ── */
+async function guardarAsset(req, res) {
+  const c = await caches.open(CACHE)
+  await c.put(req, res)
+  const llaves = (await c.keys()).filter(k => new URL(k.url).pathname.startsWith('/assets/'))   // en orden de llegada
+  await Promise.all(llaves.slice(0, Math.max(0, llaves.length - LIMITE_ASSETS)).map(k => c.delete(k)))
+}
 
 /* ── Fetch ── */
 self.addEventListener('fetch', ev => {
@@ -72,10 +84,8 @@ self.addEventListener('fetch', ev => {
   if (url.pathname.startsWith('/assets/')) {
     ev.respondWith(
       caches.match(req).then(hit => hit || fetch(req).then(res => {
-        if (res && res.status === 200) {
-          const copia = res.clone()
-          caches.open(CACHE).then(c => c.put(req, copia)).catch(() => {})
-        }
+        const esPagina = (res.headers.get('content-type') || '').includes('text/html')
+        if (res.status === 200 && !esPagina) ev.waitUntil(guardarAsset(req, res.clone()).catch(() => {}))
         return res
       }))
     )

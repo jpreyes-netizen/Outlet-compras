@@ -22,6 +22,13 @@
   [headers.values]
     Cache-Control = "public, max-age=31536000, immutable"
 
+# Un archivo de una versión anterior ya no existe: se contesta 404 y no la página de inicio.
+# Así la app sabe que hay una versión nueva (src/core/cargaPorApp.jsx). Va antes que la regla general.
+[[redirects]]
+  from = "/assets/*"
+  to = "/index.html"
+  status = 404
+
 [[redirects]]
   from = "/*"
   to = "/index.html"
