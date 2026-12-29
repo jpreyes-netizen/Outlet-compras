@@ -397,7 +397,7 @@ export function AsisHHEE({ cu, scopeSuc, scopeCods, areaScope, initDominio, init
       val, valSal: val, valEnt, minAntes, entAutDia, entPendDia: valEnt ? 0 : minAntes,
       cat: clasificar(j, val, entAutDia), mesCerrado, reservadoA, cerrado: mesCerrado || !!reservadoA,
       key: `${j.cod_contaline}|${j.fecha}` }
-  }), [jornadas, valPor, enArea, jefaturas])
+  }), [jornadas, valPor, enArea, jefaturas, misOrg])
 
   // Pendiente = sin decisión Y dentro del mes en curso. Lo de meses cerrados
   // queda visible como historial, pero no engrosa la cola de trabajo.
@@ -416,7 +416,7 @@ export function AsisHHEE({ cu, scopeSuc, scopeCods, areaScope, initDominio, init
       mesCerrado: false,
       cerrado: !!reservaDe(j.cod_contaline),
       key: `E|${j.cod_contaline}|${j.fecha}` }
-  }), [jorEntrada, valPor, enArea, jefaturas])
+  }), [jorEntrada, valPor, enArea, jefaturas, misOrg])
   const entPendientes = useMemo(() => filasEnt.filter(f=>f.cat==='pendiente' && !f.cerrado), [filasEnt])
 
   // Horas extra del período por día, tal como las entrega la fuente única
