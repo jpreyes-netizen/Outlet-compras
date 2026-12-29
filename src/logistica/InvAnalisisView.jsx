@@ -360,7 +360,8 @@ function Seg({opciones, valor, onChange}) {
 export default function InvAnalisisView({cu, sucs = [], soloSuc = null, embedded = false, onBack, onPdfTrimestral}) {
   const rol = cu?.rol || ''
   const puedeVerCostos = ['admin','dir_general','dir_finanzas'].includes(rol)
-  const puedeVerBono   = ['admin','dir_general','dir_finanzas','jefe_logistica'].includes(rol)
+  // El bono es reservado (22-12-2026, D9): solo Dirección de Operaciones y Gerencia. Nadie más ve ni la palabra.
+  const puedeVerBono   = ['admin','dir_general','gerente'].includes(rol)
   const scope = Array.isArray(soloSuc) ? soloSuc : null
   const scopeKey = scope ? scope.join(',') : '*'
 
@@ -755,7 +756,7 @@ export function diagnosticar(D, riesgo, puedeVerCostos, nombreSuc, extra = {}) {
   }
   if (puedeVerCostos && M.pctPerd !== null && M.pctPerd > 1)
     H.push({sev:'rojo', tab:'valor', t:`Pérdida neta de ${fmtP(M.pctPerd, 2)} del valor contado`,
-      d:`${fmtCLP(M.perdNeta)}. Supera el 1% que bloquea el bono.`})
+      d:`${fmtCLP(M.perdNeta)}. Supera el límite de 1%.`})
   if (D.cruces && D.cruces.grupos.length) {
     const pct = M.faltVal > 0 ? D.cruces.valFalt / M.faltVal * 100 : null
     H.push({sev:pct !== null && pct >= 20 ? 'rojo' : 'ambar', tab:'valor',
@@ -2268,7 +2269,7 @@ export function InvFicha({invId, cu, sucs = [], soloSuc = null, onBack}) {
     if (acuerdo !== null && acuerdo < 85) rec.push({sev:'ambar', t:`Los contadores discreparon en el ${fmtP(100 - acuerdo, 0)} de las líneas`,
       d:'Reforzar el conteo ciego: los dos contadores no deben ver el número del otro ni el del sistema.'})
     if (valorOk && M.pctPerd !== null && M.pctPerd > 1) rec.push({sev:'rojo', t:`Pérdida neta de ${fmtP(M.pctPerd, 2)}: sobre el límite del 1%`,
-      d:'Si el conteo es cíclico del trimestre, esta diferencia bloquea el bono de la bodega.'})
+      d:'Partir por las diferencias más grandes de la tabla: confirmar el conteo y buscar el documento que las explica.'})
     if (M.eri !== null && M.eri < 70) {
       const peores = Object.entries(agrupar(contadas, d => d.tipo_producto || 'Sin categoría'))
         .map(([k, ds]) => ({k, e:ds.filter(d => Math.round(Number(d.diferencia) || 0) === 0).length / ds.length * 100, n:ds.length}))
@@ -3510,7 +3511,7 @@ export function TabPanorama(ctx) {
     </Seccion>
 
     <Guia titulo="CÓMO USAR ESTE ANÁLISIS">
-      El análisis está ordenado de lo general a lo particular. <strong>Panorama</strong> responde cómo estamos y qué hacer. <strong>Inventarios</strong> muestra cada conteo, en orden, con lo que desapareció, lo que apareció y el acumulado; cada fila se abre en categorías y la ficha trae el detalle completo. <strong>Profundizar</strong> reúne los análisis especializados: resultado en pesos, rebajas previas, exactitud, cobertura, clase ABC, comparación de conteos y bono.
+      El análisis está ordenado de lo general a lo particular. <strong>Panorama</strong> responde cómo estamos y qué hacer. <strong>Inventarios</strong> muestra cada conteo, en orden, con lo que desapareció, lo que apareció y el acumulado; cada fila se abre en categorías y la ficha trae el detalle completo. <strong>Profundizar</strong> reúne los análisis especializados: resultado en pesos, rebajas previas, exactitud, cobertura, clase ABC y comparación de conteos.
       <div style={{marginTop:6}}><strong>Exactitud</strong>: de cada 100 productos contados, cuántos cuadraron exacto con el sistema. <strong>Aparecen</strong>: había más de lo registrado. <strong>Desaparecen</strong>: había menos. <strong>Balance</strong>: aparecen menos desaparecen.</div>
     </Guia>
   </>)

@@ -345,7 +345,15 @@ export default function InvAjusteRespaldo({ inv, detalles = [], cu, onRefresh, o
   }).filter(m => m.puntaje > 0).sort((a, b) => b.puntaje - a.puntaje || a.dist - b.dist).slice(0, 4),
   [sugeridos, res.falt.unid, fechaInv])
 
-  const guardado = fresca => { onActualizado && onActualizado(fresca); onRefresh && onRefresh() }
+  // Con el respaldo completo, el documento ya no queda "pendiente de sincronizar"
+  const guardado = async fresca => {
+    let final = fresca
+    if (fresca?.pendiente_sync_bsale && evaluarRespaldo(fresca, res.sobr.lineas, res.falt.lineas).estado !== 'PENDIENTE') {
+      const { error } = await supabase.from('log_inv_cabeceras').update({ pendiente_sync_bsale: false }).eq('id', fresca.id)
+      if (!error) final = { ...fresca, pendiente_sync_bsale: false }
+    }
+    onActualizado && onActualizado(final); onRefresh && onRefresh()
+  }
 
   async function excepcion() {
     setErrorEx('')
