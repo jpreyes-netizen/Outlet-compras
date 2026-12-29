@@ -2111,6 +2111,8 @@ function SemanaGrid({bodegas = BODEGAS, rows = [], onAbrir}) {
   const celda = (r, domingo) => {
     if (!r) return {t:'', bg:'#FAFAFB', fg:BV.line, tip: domingo ? 'Domingo' : 'No se mide'}
     const e = estadoDia(r), pct = r.cumplimiento_pct == null ? null : Number(r.cumplimiento_pct)
+    // Se envió una bitácora de un día que no se mide (paseo, feriado, día excluido): se ve, pero en gris
+    if (fueEnviada(r) && !r.obligatorio) return {t: pct === null ? '·' : `${String(pct).replace('.', ',')}%`, sub:'no cuenta', subFg:BV.slate, bg:'#FAFAFB', fg:BV.slate, suave:true, tip:e.texto}
     if (fueEnviada(r)) return {
       t: pct === null ? '·' : `${String(pct).replace('.', ',')}%`, sub: r.estado_registro === 'TARDIO' ? 'tarde' : null, tip: e.texto,
       bg: pct === null ? BV.lineSoft : pct >= 90 ? '#E8F2EC' : pct >= 70 ? '#F7EEE3' : '#FCE9E6',
@@ -2145,7 +2147,7 @@ function SemanaGrid({bodegas = BODEGAS, rows = [], onAbrir}) {
                       style={{...tdS, textAlign:'center', background:c.bg, color:c.fg, cursor: r && onAbrir ? 'pointer' : 'default',
                         fontWeight:c.suave ? 500 : 700, fontVariantNumeric:'tabular-nums', fontSize:c.suave ? 11 : 11.5,
                         borderLeft:`1px solid ${BV.lineSoft}`}}>
-                      {c.t}{c.sub && <div style={{fontSize:9.5, fontWeight:600, color:BV.ambar}}>{c.sub}</div>}
+                      {c.t}{c.sub && <div style={{fontSize:9.5, fontWeight:600, color:c.subFg || BV.ambar}}>{c.sub}</div>}
                     </td>
                   )
                 })}
