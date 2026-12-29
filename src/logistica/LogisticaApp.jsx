@@ -132,6 +132,7 @@ import { calcVtaDiaria, calcVtaDiariaHist, PARAMS_CALC_DEFAULT, SUCS_MODO_RECIEN
 import { useAlertasReparto, AlertaReparto, LineaSugerido, EstadoAlertas, ModalAlertas, AlertasSolicitud, registrosAlertas, colorAlerta } from './AlertasReparto.jsx'
 import { registroAlertas } from './alertasReparto.js'
 import VincularOCPanel from './VincularRecepcionOC.jsx'
+import FacturasPorRecibir from './FacturasPorRecibir.jsx'
 // ── Librerías pesadas — lazy load bajo demanda ────────────────────────────
 // jsPDF (~500KB) + autotable (~100KB) + XLSX (~800KB) = ~1.4MB que NO se cargan
 // al iniciar la app. Solo se descargan la primera vez que el usuario genera un
@@ -23993,6 +23994,12 @@ function RecepcionView({cu, sucs, config, nav, onSub}) {
           <Bt v="pri" sm onClick={()=>setVista('nueva')}>+ Nueva</Bt>
         </div>
       </div>
+
+      {/* 28-dic-2026: facturas que no se pueden pagar porque su recepción no está en la OC */}
+      <FacturasPorRecibir familia={sucFiltroFam} onNueva={()=>setVista('nueva')} onAbrir={async id=>{
+        const r = recs.find(x=>x.id===id) || (await supabase.from('log_recepciones').select('*').eq('id',id).maybeSingle()).data
+        if (r) { setSelRec(r); setVista('detalle') }
+      }}/>
 
       {/* Banner solicitudes despachadas pendientes de recepción */}
       {solsPendientes.length>0&&(

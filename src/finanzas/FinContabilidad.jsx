@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, Fragment, useRef } from 'react'
 import { supabase } from '../supabase'
+import { VER, razonPago } from '../FacturasOC'
 import { toast } from 'sonner'
 import * as XLSX from 'xlsx'
 import { Comprobantes, PorClasificar, Tributario, Glosario, CuadraturaMotores, Auditoria } from './FinContabilidadOps'
@@ -908,6 +909,7 @@ function CuentasPorPagar() {
   const [aux, setAux] = useState([])
   const [aging, setAging] = useState({})
   const [detalle, setDetalle] = useState([])
+  const [verd, setVerd] = useState({}) // 28-12-2026: ¿se puede pagar?, según Facturas por OC
   const [sel, setSel] = useState(null)
   const [filtro, setFiltro] = useState('deuda')
   const [busca, setBusca] = useState('')
@@ -932,6 +934,9 @@ function CuentasPorPagar() {
     setSel(rut)
     const { data } = await supabase.from('v_aging_cxp_detalle').select('*').eq('rut', rut).order('fecha_emision').limit(500)
     setDetalle(data ?? [])
+    if (!data?.length) return
+    const { data: v } = await supabase.from('v_cmp_fact_factura').select('*').in('libro_id', data.map(f => f.factura_id))
+    if (v?.length) setVerd(m => ({ ...m, ...Object.fromEntries(v.map(x => [x.libro_id, x])) }))
   }
 
   const filas = useMemo(() => {
@@ -1025,6 +1030,7 @@ function CuentasPorPagar() {
                                   <td style={{ ...TDNUM, color: SLATE }}>pagado {fmt(f.pagado)}</td>
                                   <td style={{ ...TDNUM, fontWeight: 700 }}>saldo {fmt(f.saldo)}</td>
                                   <td style={{ ...TD, color: f.dias > 90 ? ROJO : f.dias > 60 ? AMBAR : SLATE, fontSize: 11, textAlign: 'right' }}>{f.dias} días</td>
+                                  <td style={{ ...TD, fontSize: 11.5, whiteSpace: 'normal', minWidth: 260 }}>{verd[f.factura_id] && <><b style={{ color: VER[verd[f.factura_id].veredicto]?.c }}>¿Se puede pagar? {VER[verd[f.factura_id].veredicto]?.l}.</b> <span style={{ color: SLATE }}>{razonPago(verd[f.factura_id])}</span></>}</td>
                                 </tr>
                               ))}
                               {!detalle.length && <tr><td style={{ ...TD, paddingLeft: 40, color: SLATE }}>Sin facturas abiertas (saldo por pagos directos o apertura)</td></tr>}

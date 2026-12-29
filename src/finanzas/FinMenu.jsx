@@ -66,7 +66,7 @@ export const MENU = [
     { l: 'Facturas de proveedores', items: [
       { l: 'Imputar facturas', hoja: 'compras_pagos', sub: 'imputar' },
       { l: 'Calzar facturas con pagos', hoja: 'compras_pagos', sub: 'calces' },
-      { l: 'Vincular a orden de compra', hoja: 'compras_pagos', sub: 'vincular_oc' },
+      { l: 'Facturas por orden de compra', hoja: 'compras_pagos', sub: 'vincular_oc' },
     ]},
     { l: 'Cuentas por pagar', items: [
       { l: 'Auxiliar de proveedores', hoja: 'contabilidad', sub: 'cxp' },

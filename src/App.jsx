@@ -20,6 +20,7 @@ import{ComprasOpApp}from'./compras_op/ComprasOpApp'
 import{OCFacturasLibro}from'./OCFacturasLibro'
 import{CostosRealesTab}from'./CostosRealesTab'
 import{QuiebresAbast,useQuiebresPendientes,useQuiebresSku,SENAL_COLOR}from'./QuiebresAbast'
+import{FacturasOC,useFacturasPorConfirmar}from'./FacturasOC'
 import{EquivalenciasAbast,EquivEnCalculo,MarcaEquiv,equivCubre,useEquivGrupos}from'./EquivalenciasAbast'
 import{eqControlLinea,eqPlan}from'./lib/equivalencias'
 import{detCosteo,nombreCosteo,guardarCosteoExcel,rutaCosteo}from'./lib/costeoExcel'
@@ -357,7 +358,7 @@ const MENU_CMP=[
     {l:"Proyectar",items:[{l:"Cobertura",hoja:"cobertura"},{l:"Forecast",hoja:"forecast"}]},
     {l:"Proveedores",items:[{l:"Rendimiento de proveedores",hoja:"proveedores"}]}]},
   {k:"ordenes",l:"Órdenes",grupos:[
-    {l:"Órdenes de compra",items:[{l:"Órdenes y aprobaciones",hoja:"ordenes"},{l:"Nueva OC",hoja:"nueva"}]},
+    {l:"Órdenes de compra",items:[{l:"Órdenes y aprobaciones",hoja:"ordenes"},{l:"Nueva OC",hoja:"nueva"},{l:"Facturas por OC",hoja:"facturas_oc"}]},
     {l:"Abastecimiento entrante",items:[{l:"Tránsito",hoja:"transito"},{l:"Llegadas",hoja:"llegadas"}]}]},
   {k:"costos",l:"Costos y pagos",grupos:[
     {l:"Importación",items:[{l:"Costeo de importación",hoja:"costeo"}]},
@@ -415,7 +416,7 @@ export default function App(){
   const[cart,setCart]=useState(()=>{try{const s=localStorage.getItem("erp_cart");return s?JSON.parse(s):{}}catch(e){return{}}})
   const[tab,setTab]=useState(()=>{try{
     // ⭐ Vigía OC: deep-link #go/compras/<modulo>/... desde correos (core/deeplink.js)
-    if(deepLink?.app==='compras'){const m={ordenes:'ordenes',transito:'transito',costeo:'costeo',finanzas:'finanzas',monitor:'monitor',repo:'repo',reposicion:'repo',equivalencias:'equiv',cobertura:'cobertura',llegadas:'llegadas',forecast:'forecast',config:'config'};if(m[deepLink.modulo])return m[deepLink.modulo]}
+    if(deepLink?.app==='compras'){const m={ordenes:'ordenes',transito:'transito',costeo:'costeo',finanzas:'finanzas',monitor:'monitor',repo:'repo',reposicion:'repo',equivalencias:'equiv',facturas_oc:'facturas_oc',cobertura:'cobertura',llegadas:'llegadas',forecast:'forecast',config:'config'};if(m[deepLink.modulo])return m[deepLink.modulo]}
     return localStorage.getItem("erp_tab")||"monitor"}catch(e){return"monitor"}})
   const[det,setDet]=useState(null)
   // ⭐ Vigía OC: si el deep-link trae ?oc=..., abrir el detalle apenas carguen las OC (una sola vez)
@@ -700,6 +701,7 @@ export default function App(){
 
   const pend=ocs.filter(o=>estadoVis(o)?.startsWith("Pend.")).length
   const nQuiebres=useQuiebresPendientes(!!cu) // 21-dic-2026: reportes de quiebre de las tiendas sin tomar
+  const nFacturas=useFacturasPorConfirmar(cu) // 28-dic-2026: lo urgente del área de cada uno y las OC por confirmar
 
   if(bootErr)return<div style={{minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",background:"#F4F5F7",padding:20}}><div style={{textAlign:"center",maxWidth:480,background:"#fff",borderRadius:16,padding:28,border:"2px solid #B42318"}}><div style={{fontSize:26,marginBottom:8}}>⚠️</div><div style={{fontSize:18,fontWeight:700,color:"#1C1C1E"}}>No se pudo iniciar la aplicación</div><div style={{fontSize:12,color:"#3A3A3C",marginTop:10,lineHeight:1.5,textAlign:"left",background:"#FFF5F5",borderRadius:8,padding:12}}>{bootErr}</div><button onClick={()=>{setBootErr("");setLoading(true);loadUsers()}} style={{marginTop:16,padding:"10px 24px",borderRadius:10,border:"none",background:"#1D4E89",color:"#fff",fontSize:14,fontWeight:700,cursor:"pointer"}}>🔄 Reintentar</button><div style={{fontSize:11,color:"#6E6E73",marginTop:10}}>Si persiste: revisa la pestaña Network (F12) buscando el request a "usuarios", y en Netlify usa "Clear cache and deploy site".</div></div></div>
   if(loading)return<div style={{minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",background:"#F4F5F7"}}><div style={{textAlign:"center"}}><div style={{fontSize:26,marginBottom:8}}>📦</div><div style={{fontSize:18,fontWeight:700,color:"#1C1C1E"}}>Outlet de Puertas</div><div style={{fontSize:13,color:"#6E6E73",marginTop:4}}>Conectando...</div></div></div>
@@ -727,7 +729,7 @@ export default function App(){
   const rd=rl(cu)
   const menuCmp=menuVisible(MENU_CMP.map(m=>({...m,grupos:m.grupos.map(g=>({...g,items:g.items.map(i=>i.hoja==="nueva"?{...i,si:()=>h("crear_oc")}:i.hoja==="finanzas"?{...i,si:()=>h("ver_fin")||cu.rol==="admin"}:i.hoja==="config"?{...i,si:()=>h("config")||cu.rol==="admin"}:i)}))})),cu,()=>true)
   const salirCmp=async()=>{try{await signOut()}catch(e){}localStorage.removeItem("erp_cu_id");setCu(null)}
-  const propsMenuCmp={menu:menuCmp,hoja:tab,sub:null,onIr:(hj)=>setTab(hj),usuario:cu,rolNombre:rd.l,rolColor:"#16213E",marca:"Abastecimiento",ayuda:[{l:"Flujograma del proceso",hoja:"flujograma"}],badges:{"ordenes|":pend,"quiebres|":nQuiebres},
+  const propsMenuCmp={menu:menuCmp,hoja:tab,sub:null,onIr:(hj)=>setTab(hj),usuario:cu,rolNombre:rd.l,rolColor:"#16213E",marca:"Abastecimiento",ayuda:[{l:"Flujograma del proceso",hoja:"flujograma"}],badges:{"ordenes|":pend,"quiebres|":nQuiebres,"facturas_oc|":nFacturas},
     contexto:<span style={{display:"inline-flex",alignItems:"center",gap:10,fontSize:11.5,color:"#6E6E73",flexWrap:"wrap"}}>{v2Pendiente&&<span title="Hay cambios en Política de compra posteriores al último cálculo; el sistema recalcula solo en 1 a 2 minutos" style={{color:"#B25E09",fontWeight:700}}>⟳ Aplicando cambios de parámetros…</span>}{v2App.length?<span style={{display:"inline-flex",alignItems:"center",gap:6}}>Cálculo de reposición al <b style={{color:"#1C1C1E"}}>{(()=>{const d=new Date(v2App[0]?.calculado_at);return isNaN(d)?String(v2App[0]?.calculado_at||"").slice(0,10):d.toLocaleString("es-CL",{timeZone:"America/Santiago",day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit",hour12:false})+" h"})()}</b><button title="Recargar el cálculo de reposición" onClick={()=>recargarV2("Cálculo recargado")} style={{border:"1px solid #D1D5DB",background:"#fff",borderRadius:5,padding:"0 6px",height:20,minHeight:0,lineHeight:"18px",cursor:"pointer",fontSize:12,color:"#16213E"}}>↻</button>{v2Aviso&&<span style={{color:"#1E7A44",fontWeight:700}}>{v2Aviso}</span>}</span>:null}<a href="/Manual_ERP_Compras_v1.pdf" target="_blank" rel="noopener" style={{color:"#16213E",fontWeight:600,textDecoration:"none"}}>Manual</a></span>,
     onApps:()=>{setAppActual(null);try{localStorage.removeItem("outlet_app_actual")}catch(e){}},onSalir:salirCmp}
 
@@ -763,6 +765,7 @@ export default function App(){
     {tab==="proveedores"&&<ProveedoresRendimientoView ocs={ocs} setDet={setDet} cu={cu} addFirma={addFirma}/>}
     {tab==="quiebres"&&<QuiebresAbast cu={cu} irRepo={sku=>{try{localStorage.setItem("erp_repo_q",JSON.stringify(sku))}catch(e){}setTab("repo")}}/>}
     {tab==="equiv"&&<EquivalenciasAbast cu={cu} v2App={v2App} recargar={recargarV2} irRepo={sku=>{try{localStorage.setItem("erp_repo_q",JSON.stringify(sku))}catch(e){}setTab("repo")}}/>}
+    {tab==="facturas_oc"&&<ErrBound zona="Facturas por OC"><FacturasOC abrirOC={id=>{const o=ocs.find(x=>x.id===id);if(o)setDet(o)}}/></ErrBound>}
     {tab==="plan"&&<PlanComprasView setCart={setCart} setTab={setTab} cart={cart}/>}
     {tab==="transito"&&<TransitoView ocs={ocs} provs={provs} config={config} setDet={setDet}/>}
     {tab==="finanzas"&&<FinanzasView ocs={ocs} provs={provs} pagos={pagos} setPagos={setPagos} addFirma={addFirma} config={config} cu={cu} h={h}/>}

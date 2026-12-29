@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react'
 import { supabase } from './supabase'
+import { EnviosOC } from './FacturasOC'
 
 // ════════════════════════════════════════════════════════════════════════
 // OCFacturasLibro — bloque para el detalle de OC (OCDetView)
@@ -8,6 +9,8 @@ import { supabase } from './supabase'
 // - Permite vincular facturas candidatas del proveedor (fn_vincular_factura_oc)
 // - Permite conciliar una factura con un cargo del banco (tabla conciliaciones,
 //   protegida por el trigger trg_validar_conciliacion — mismo riel que Finanzas)
+// - 28-dic-2026: en OC nacionales muestra cada envío con su guía y su factura (EnviosOC) y las OC que propone
+//   el agente de facturas, con su explicación
 // Estilo App.jsx: helpers propios, mensajes inline, sin librerías externas.
 // ════════════════════════════════════════════════════════════════════════
 
@@ -55,7 +58,23 @@ export function OCFacturasLibro({ oc, prov, cu }) {
         const { data: sg } = await supabase.from('v_cmp_sugerencias_factura_oc')
           .select('factura_id, folio, fecha_emision, monto_total, razon_social, criterio, confianza, dias_desde_oc')
           .eq('oc_id', oc.id).limit(30)
-        const sgOrden = (sg ?? []).sort((a, b) => (a.confianza === b.confianza ? 0 : a.confianza === 'Alta' ? -1 : 1) || (a.dias_desde_oc - b.dias_desde_oc))
+        // Primero lo que propone el agente. De lo anterior queda solo lo de confianza alta que él no haya resuelto.
+        const { data: ag, error: sinAgente } = await supabase.from('cmp_fact_sugerencia').select('libro_id, nivel, evidencia').eq('oc_id', oc.id).eq('estado', 'pendiente')
+        let otras = sg ?? []
+        const delAgente = []
+        if (!sinAgente) {
+          otras = otras.filter(x => x.confianza === 'Alta')
+          const idsF = [...new Set([...ag.map(x => x.libro_id), ...otras.map(x => x.factura_id)])]
+          if (idsF.length) {
+            const [{ data: libro }, { data: vistas }] = await Promise.all([
+              supabase.from('libro_compras').select('id, folio, fecha_emision, monto_total, razon_social').in('id', idsF),
+              supabase.from('cmp_fact_sugerencia').select('libro_id').in('libro_id', idsF).in('estado', ['pendiente', 'descartada', 'desasociada'])])
+            const resueltas = new Set((vistas ?? []).map(x => x.libro_id))
+            otras = otras.filter(x => !resueltas.has(x.factura_id))
+            ag.forEach(x => { const l = (libro ?? []).find(y => y.id === x.libro_id); if (l) delAgente.push({ factura_id: l.id, folio: l.folio, fecha_emision: l.fecha_emision, monto_total: l.monto_total, razon_social: l.razon_social, criterio: (x.evidencia ?? []).map(e => (e.ok ? '' : 'Ojo: ') + e.t).join(' · '), confianza: x.nivel === 'alta' ? 'Alta' : x.nivel === 'media' ? 'Media' : 'Baja', dias_desde_oc: 0 }) })
+          }
+        }
+        const sgOrden = [...delAgente, ...otras].sort((a, b) => (a.confianza === b.confianza ? 0 : a.confianza === 'Alta' ? -1 : 1) || (a.dias_desde_oc - b.dias_desde_oc))
         if (!cancel) { setVinculadas(lista); setEstadoConc(estado); setSugeridas(sgOrden) }
       } catch (e) {
         if (!cancel) setMsg('Error: ' + e.message)
@@ -94,6 +113,10 @@ export function OCFacturasLibro({ oc, prov, cu }) {
 
   return (
     <div style={{ marginTop: 16, borderTop: '2px solid #E5E5EA', paddingTop: 16 }}>
+      {oc.tipo_oc === 'Nacional' && <div style={{ background: '#fff', border: '1px solid #E5E7EB', borderRadius: 10, padding: '14px 16px', marginBottom: 18 }}>
+        <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 10 }}>Envíos y facturas de esta OC</div>
+        <EnviosOC ocId={oc.id} sello={reloadKey} />
+      </div>}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
         <div style={{ fontSize: 14, fontWeight: 700 }}>🧾 Facturas del libro de compras</div>
         <button onClick={() => setShowBuscar(true)} style={{
