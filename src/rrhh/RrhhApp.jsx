@@ -210,7 +210,9 @@ export function RrhhApp({ cu, setAppActual }) {
       setAccesos(acc)
       setEx({ costo: cos, dotacion: dot, restringido, gestor: ges, aprobSel: apr })
       supabase.rpc('fn_rrhh_sel_pendientes').then(r => { if (!cancel && !r.error) setSelPend(r.data) }, () => {})
-      if (ges) supabase.from('v_rrhh_integridad').select('id', { count: 'exact', head: true }).eq('severidad', 'alta')
+      // Si se entra directo a Integridad, esa pantalla ya informa el número (onConteo): pedirlo
+      // aquí calculaba dos veces la vista más pesada del ERP (5 a 8 segundos).
+      if (ges && hoja && hoja !== 'integridad') supabase.from('v_rrhh_integridad').select('id', { count: 'exact', head: true }).eq('severidad', 'alta')
         .then(r => { if (!cancel) setNIntegridad(r.count || 0) }, () => {})
       setVerificando(false)
     }

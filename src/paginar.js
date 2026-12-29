@@ -9,7 +9,10 @@
 // orden: columnas que dan un orden ÚNICO y estable ('col' ascendente o
 //        ['col', false] descendente); sin orden único una página puede repetir
 //        o saltarse filas.
-// Sigue pidiendo hasta recibir una página vacía, así funciona con cualquier tope.
+// Una página corta (menos de `pagina` filas) es la última, salvo que la API tenga un
+// tope menor. Ese tope sería un número redondo, así que solo en ese caso se confirma con
+// otra consulta. 29-12-2026: antes se confirmaba siempre y cada vista pesada de Asistencia
+// se calculaba dos veces por pantalla (parte de la caída de ese día).
 // ═══════════════════════════════════════════════════════════════════════════
 export async function traerTodas(armar, orden = [], { pagina = 1000, maxPaginas = 300 } = {}) {
   const out = []
@@ -23,6 +26,7 @@ export async function traerTodas(armar, orden = [], { pagina = 1000, maxPaginas 
     if (error) throw error
     if (!data || !data.length) return out
     out.push(...data)
+    if (data.length < pagina && data.length % 50 !== 0) return out
     desde += data.length
   }
   throw new Error('La consulta supera el máximo de páginas previsto; acota el rango de fechas.')
